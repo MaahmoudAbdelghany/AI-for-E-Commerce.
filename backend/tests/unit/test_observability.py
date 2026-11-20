@@ -1,0 +1,581 @@
+"""Offline unit tests for Feature 4.1 observability adapters, pricing, logging, and secrets."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import io
+import json
+import logging
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import structlog
+from pydantic import SecretStr, ValidationError
+
+from commerce_ai.adapters.observability import (
+    DEFAULT_SERPER_COST_PER_CALL_USD,
+    FALLBACK_MODEL_RATE,
+    LangfuseTracer,
+    NoOpTracer,
+    bind_request_id,
+    calculate_search_cost,
+    calculate_turn_cost,
+    clear_request_context,
+    configure_logging,
+    create_telemetry_tracer,
+)
+from commerce_ai.api.errors import scrub_error_text
+from commerce_ai.config.settings import AppSettings
+from commerce_ai.domain.models import (
+    CatalogSourceMode,
+    CountryCode,
+    LLMCallUsage,
+    SearchIntent,
+    SearchTraceRecord,
+    StoreFilter,
+    TurnAction,
+    TurnStatus,
+    TurnTraceRecord,
+)
+from commerce_ai.domain.ports import TelemetryTracer
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+def _make_settings(**overrides: Any) -> AppSettings:
+    defaults: dict[str, Any] = {
+        "_env_file": None,
+        "observability_mode": "auto",
+        "langfuse_public_key": None,
+        "langfuse_secret_key": None,
+        "langfuse_host": "https://cloud.langfuse.com",
+        "langfuse_timeout_seconds": 1.5,
+        "log_json": True,
+        "log_level": "INFO",
+    }
+    defaults.update(overrides)
+    return AppSettings(**defaults)
+
+
+def _sample_turn_trace(**overrides: Any) -> TurnTraceRecord:
+    payload: dict[str, Any] = {
+        "request_id": "req-obs-001",
+        "session_id": "sess-obs-001",
+        "user_input": "عايز سماعة أنكر في مصر",
+        "action": TurnAction.SEARCH,
+        "status": TurnStatus.OK,
+        "language": "ar",
+        "country": CountryCode.EG,
+        "intent": SearchIntent(
+            query="سماعة أنكر",
+            country=CountryCode.EG,
+            store=StoreFilter.BOTH,
+            language="ar",
+        ),
+        "llm_calls": (
+            LLMCallUsage(
+                task_name="intent_extraction",
+                provider="gemini",
+                model="gemini-2.5-flash",
+                input_tokens=450,
+                output_tokens=60,
+                latency_ms=120.5,
+            ),
+            LLMCallUsage(
+                task_name="offer_explanation",
+                provider="gemini",
+                model="gemini-2.5-flash",
+                input_tokens=650,
+                output_tokens=180,
+                latency_ms=210.0,
+            ),
+        ),
+        "catalog_called": True,
+        "catalog_cache_hit": False,
+        "catalog_source_mode": CatalogSourceMode.LIVE,
+        "catalog_candidates_count": 8,
+        "top_offers_count": 3,
+        "filtered_accessories_count": 2,
+        "filtered_outliers_count": 1,
+        "used_rule_intent_fallback": False,
+        "used_template_summary": False,
+        "degraded_reason": None,
+        "guardrail_reason_code": None,
+        "latency_ms": 480.0,
+    }
+    payload.update(overrides)
+    return TurnTraceRecord(**payload)
+
+
+def test_tracer_protocol_factory_and_hexagonal_boundary() -> None:
+    """T1.1 — TelemetryTracer protocol, factory selection, and strict INV-02 boundaries."""
+    noop = NoOpTracer()
+    assert isinstance(noop, TelemetryTracer)
+
+    lf = LangfuseTracer(
+        public_key=SecretStr("pk-lf-test-123"),
+        secret_key=SecretStr("sk-lf-test-456"),
+    )
+    assert isinstance(lf, TelemetryTracer)
+
+    # Unset keys or observability_mode="noop" always produce NoOpTracer.
+    assert isinstance(create_telemetry_tracer(_make_settings()), NoOpTracer)
+    assert isinstance(
+        create_telemetry_tracer(_make_settings(langfuse_public_key=SecretStr("pk-lf-only"))),
+        NoOpTracer,
+    )
+    assert isinstance(
+        create_telemetry_tracer(
+            _make_settings(
+                observability_mode="noop",
+                langfuse_public_key=SecretStr("pk-lf-123"),
+                langfuse_secret_key=SecretStr("sk-lf-456"),
+            )
+        ),
+        NoOpTracer,
+    )
+    assert isinstance(
+        create_telemetry_tracer(_make_settings(observability_mode="langfuse")),
+        NoOpTracer,
+    )
+
+    # Both keys present with auto or langfuse -> LangfuseTracer.
+    for mode in ("auto", "langfuse"):
+        created = create_telemetry_tracer(
+            _make_settings(
+                observability_mode=mode,
+                langfuse_public_key=SecretStr("pk-lf-123"),
+                langfuse_secret_key=SecretStr("sk-lf-456"),
+            )
+        )
+        assert isinstance(created, LangfuseTracer)
+
+    # Hexagonal AST boundary: domain/ and agent/ never import structlog, httpx, or adapters.
+    forbidden = {
+        "structlog",
+        "httpx",
+        "langfuse",
+        "redis",
+        "sqlalchemy",
+        "fastapi",
+        "boto3",
+        "serper",
+        "openai",
+        "groq",
+        "google",
+        "litellm",
+    }
+    for subpkg in ("config", "domain", "agent"):
+        pkg_dir = BACKEND_DIR / "src" / "commerce_ai" / subpkg
+        for py_file in pkg_dir.rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        assert top not in forbidden, f"{py_file} imports {alias.name}"
+                        assert not alias.name.startswith("commerce_ai.adapters")
+                elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                    top = node.module.split(".")[0]
+                    assert top not in forbidden, f"{py_file} imports {node.module}"
+                    assert not node.module.startswith("commerce_ai.adapters")
+
+
+def test_deterministic_decimal_cost_accounting() -> None:
+    """T1.2 — Exact Decimal USD math for primary, fallback, fake, unknown, and Serper calls."""
+    gemini_calls = (
+        LLMCallUsage(
+            task_name="intent_extraction",
+            provider="gemini",
+            model="gemini-2.5-flash",
+            input_tokens=450,
+            output_tokens=60,
+        ),
+        LLMCallUsage(
+            task_name="offer_explanation",
+            provider="gemini",
+            model="gemini/gemini-2.5-flash",
+            input_tokens=650,
+            output_tokens=180,
+        ),
+    )
+    live_cost = calculate_turn_cost(
+        gemini_calls,
+        catalog_called=True,
+        catalog_source_mode=CatalogSourceMode.LIVE,
+        catalog_cache_hit=False,
+    )
+    # 1100 * 0.15/1M = 0.000165 ; 240 * 0.60/1M = 0.000144 ; Serper = 0.0005 -> 0.000809
+    assert live_cost.llm_input_cost_usd == Decimal("0.000165")
+    assert live_cost.llm_output_cost_usd == Decimal("0.000144")
+    assert live_cost.llm_total_cost_usd == Decimal("0.000309")
+    assert live_cost.catalog_search_cost_usd == DEFAULT_SERPER_COST_PER_CALL_USD
+    assert live_cost.total_cost_usd == Decimal("0.000809")
+    assert live_cost.total_cost_usd <= Decimal("0.002")
+    assert live_cost.pricing_fallback is False
+    assert len(live_cost.per_call_costs_usd) == 2
+
+    # Cache hit or SEED catalog incurs $0 search cost.
+    cached_cost = calculate_turn_cost(
+        gemini_calls[:1],
+        catalog_called=True,
+        catalog_source_mode=CatalogSourceMode.LIVE,
+        catalog_cache_hit=True,
+    )
+    assert cached_cost.catalog_search_cost_usd == Decimal("0")
+
+    seed_cost = calculate_turn_cost(
+        gemini_calls,
+        catalog_called=True,
+        catalog_source_mode=CatalogSourceMode.SEED,
+        catalog_cache_hit=False,
+    )
+    assert seed_cost.catalog_search_cost_usd == Decimal("0")
+
+    # Groq & OpenAI mini exact rates.
+    groq_cost = calculate_turn_cost(
+        (
+            LLMCallUsage(
+                task_name="intent_extraction",
+                provider="groq",
+                model="llama-3.3-70b-versatile",
+                input_tokens=1000,
+                output_tokens=200,
+            ),
+        ),
+        catalog_called=False,
+        catalog_source_mode=None,
+        catalog_cache_hit=False,
+    )
+    assert groq_cost.llm_input_cost_usd == Decimal("0.00059")
+    assert groq_cost.llm_output_cost_usd == Decimal("0.000158")
+    assert groq_cost.total_cost_usd == Decimal("0.000748")
+    assert groq_cost.pricing_fallback is False
+
+    openai_cost = calculate_turn_cost(
+        (
+            LLMCallUsage(
+                task_name="offer_explanation",
+                provider="openai",
+                model="gpt-4o-mini",
+                input_tokens=1000,
+                output_tokens=500,
+            ),
+        ),
+        catalog_called=False,
+        catalog_source_mode=None,
+        catalog_cache_hit=False,
+    )
+    assert openai_cost.llm_input_cost_usd == Decimal("0.00015")
+    assert openai_cost.llm_output_cost_usd == Decimal("0.0003")
+    assert openai_cost.total_cost_usd == Decimal("0.00045")
+    assert openai_cost.pricing_fallback is False
+
+    # Fake LLM -> $0.00
+    fake_cost = calculate_turn_cost(
+        (
+            LLMCallUsage(
+                task_name="intent_extraction",
+                provider="fake",
+                model="fake/deterministic",
+                input_tokens=50,
+                output_tokens=20,
+            ),
+        ),
+        catalog_called=True,
+        catalog_source_mode=CatalogSourceMode.SEED,
+        catalog_cache_hit=False,
+    )
+    assert fake_cost.total_cost_usd == Decimal("0")
+    assert fake_cost.pricing_fallback is False
+
+    # Unknown model -> Tier-1 fallback rate + pricing_fallback=True
+    unknown_cost = calculate_turn_cost(
+        (
+            LLMCallUsage(
+                task_name="intent_extraction",
+                provider="custom",
+                model="unknown-model-v9",
+                input_tokens=1000,
+                output_tokens=1000,
+            ),
+        ),
+        catalog_called=False,
+        catalog_source_mode=None,
+        catalog_cache_hit=False,
+    )
+    expected_unknown = (
+        Decimal("1000") * FALLBACK_MODEL_RATE.input_usd_per_1m
+        + Decimal("1000") * FALLBACK_MODEL_RATE.output_usd_per_1m
+    ) / Decimal("1000000")
+    assert unknown_cost.total_cost_usd == expected_unknown
+    assert unknown_cost.pricing_fallback is True
+
+    # Direct search cost
+    assert (
+        calculate_search_cost(
+            source_mode=CatalogSourceMode.LIVE,
+            cache_hit=False,
+        ).total_cost_usd
+        == DEFAULT_SERPER_COST_PER_CALL_USD
+    )
+    assert calculate_search_cost(
+        source_mode=CatalogSourceMode.LIVE,
+        cache_hit=True,
+    ).total_cost_usd == Decimal("0")
+    assert calculate_search_cost(
+        source_mode=CatalogSourceMode.SEED,
+        cache_hit=False,
+    ).total_cost_usd == Decimal("0")
+
+
+async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None:
+    """T1.3 — LangfuseTracer posts Basic Auth batch ingestion events and redacts REFUSED input."""
+    captured_requests: list[tuple[httpx.Request, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((request, body))
+        return httpx.Response(207, json={"successes": [{"id": "1"}], "errors": []})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    tracer = LangfuseTracer(
+        public_key=SecretStr("pk-lf-pub-999"),
+        secret_key=SecretStr("sk-lf-sec-888"),
+        host="https://langfuse.internal:8443/",
+        timeout_seconds=1.5,
+        http_client=http_client,
+    )
+
+    try:
+        turn_trace = _sample_turn_trace()
+        await tracer.record_chat_turn(turn_trace)
+
+        assert len(captured_requests) == 1
+        req, payload = captured_requests[0]
+        assert str(req.url) == "https://langfuse.internal:8443/api/public/ingestion"
+        expected_auth = base64.b64encode(b"pk-lf-pub-999:sk-lf-sec-888").decode("ascii")
+        assert req.headers["authorization"] == f"Basic {expected_auth}"
+
+        events = payload["batch"]
+        event_types = [evt["type"] for evt in events]
+        assert event_types == [
+            "trace-create",
+            "generation-create",
+            "generation-create",
+            "span-create",
+        ]
+        trace_evt = events[0]["body"]
+        assert trace_evt["id"] == "req-obs-001"
+        assert trace_evt["sessionId"] == "sess-obs-001"
+        assert trace_evt["metadata"]["cost_usd"] == pytest.approx(0.000809)
+
+        gen0 = events[1]["body"]
+        assert gen0["traceId"] == "req-obs-001"
+        assert gen0["name"] == "intent_extraction"
+        assert gen0["usage"]["input"] == 450
+        assert gen0["usage"]["output"] == 60
+        assert gen0["costDetails"]["total"] > 0
+
+        # REFUSED turn redacts raw PII input even if passed directly to LangfuseTracer.
+        refused_trace = _sample_turn_trace(
+            request_id="req-obs-refused",
+            user_input="my visa card is 4111111111111111 and sk-lf-sec-888",
+            action=TurnAction.REFUSE,
+            status=TurnStatus.REFUSED,
+            intent=None,
+            llm_calls=(),
+            catalog_called=False,
+            catalog_source_mode=None,
+            top_offers_count=0,
+            guardrail_reason_code="sensitive_pii_payment",
+        )
+        await tracer.record_chat_turn(refused_trace)
+        _, refused_payload = captured_requests[1]
+        refused_body = refused_payload["batch"][0]["body"]
+        assert refused_body["input"]["message"] == "[REDACTED_REFUSED_INPUT]"
+        assert "4111111111111111" not in json.dumps(refused_payload)
+        assert "sk-lf-sec-888" not in json.dumps(refused_payload)
+
+        # Direct search trace
+        search_trace = SearchTraceRecord(
+            request_id="req-search-01",
+            intent=SearchIntent(query="Anker earbuds", country=CountryCode.SA, language="en"),
+            source_mode=CatalogSourceMode.LIVE,
+            cache_hit=False,
+            total_candidates=10,
+            returned_offers_count=3,
+            filtered_accessories_count=2,
+            filtered_outliers_count=0,
+            degraded_fewer_than_k=False,
+            latency_ms=85.2,
+        )
+        await tracer.record_direct_search(search_trace)
+        _, search_payload = captured_requests[2]
+        assert [e["type"] for e in search_payload["batch"]] == ["trace-create", "span-create"]
+        assert search_payload["batch"][0]["body"]["metadata"]["cost_usd"] == pytest.approx(0.0005)
+    finally:
+        await tracer.aclose()
+        # Caller-injected http_client stays open until caller closes it.
+        assert not http_client.is_closed
+        await http_client.aclose()
+
+
+def test_structlog_json_and_secret_scrubbing_and_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1.4 — structlog JSON lines, request_id contextvars, secret scrubbing, AppSettings."""
+    settings = _make_settings(
+        serper_api_key=SecretStr("serper-raw-secret-123"),
+        gemini_api_key=SecretStr("AIzaTestGeminiSecretKey999"),
+        groq_api_key=SecretStr("gsk_TestGroqSecretKey888"),
+        openai_api_key=SecretStr("sk-TestOpenAISecretKey777"),
+        langfuse_public_key=SecretStr("pk-lf-secret-pub-111"),
+        langfuse_secret_key=SecretStr("sk-lf-secret-priv-222"),
+        redis_url="redis://:redispass123@redis:6379/0",
+        database_url="postgresql+asyncpg://user:dbpass456@db:5432/commerce_ai",
+        log_json=True,
+    )
+
+    # AppSettings validation & masking
+    summary = settings.safe_summary()
+    assert summary["observability_mode"] == "auto"
+    assert summary["langfuse_public_key"] == "***"
+    assert summary["langfuse_secret_key"] == "***"
+    assert summary["langfuse_host"] == "https://cloud.langfuse.com"
+    assert summary["langfuse_timeout_seconds"] == 1.5
+    assert summary["log_json"] is True
+    for raw_secret in (
+        "pk-lf-secret-pub-111",
+        "sk-lf-secret-priv-222",
+        "AIzaTestGeminiSecretKey999",
+        "gsk_TestGroqSecretKey888",
+        "sk-TestOpenAISecretKey777",
+        "serper-raw-secret-123",
+    ):
+        assert raw_secret not in repr(settings)
+        assert raw_secret not in str(settings)
+        assert raw_secret not in settings.model_dump_json()
+        assert raw_secret not in scrub_error_text(f"err {raw_secret}", settings=settings)
+
+    # Invalid settings rejected
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, observability_mode="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_host="ftp://bad.host")
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_host="https://user:pass@cloud.langfuse.com")
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_host="   ")
+
+    # Inline comment & trailing slash trimming
+    monkeypatch.setenv("LANGFUSE_HOST", "https://eu.cloud.langfuse.com/  # eu region")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "  # empty comment")
+    monkeypatch.setenv("LOG_JSON", "false  # console mode")
+    env_loaded = AppSettings(_env_file=None)
+    assert env_loaded.langfuse_host == "https://eu.cloud.langfuse.com"
+    assert env_loaded.langfuse_public_key is None
+    assert env_loaded.log_json is False
+
+    # structlog JSON output with request_id and secret scrubbing
+    stream = io.StringIO()
+    configure_logging(settings, stream=stream)
+    try:
+        clear_request_context()
+        bind_request_id("req-json-777")
+        slogger = structlog.get_logger("commerce_ai.test")
+        slogger.info(
+            "turn_completed",
+            api_key="raw-kw-secret",
+            detail=(
+                "failed AIzaAnotherKey1234567 sk-AnotherOpenAI123 "
+                "gsk_AnotherGroq123456 pk-lf-abc123 sk-lf-xyz789 "
+                "redis://:redispass123@redis:6379/0"
+            ),
+        )
+        clear_request_context()
+    finally:
+        # Reset root handler cleanly to avoid holding closed StringIO across later tests.
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    lines = [line for line in stream.getvalue().strip().splitlines() if line.strip()]
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    assert parsed["event"] == "turn_completed"
+    assert parsed["level"] == "info"
+    assert parsed["request_id"] == "req-json-777"
+    assert "timestamp" in parsed
+    assert parsed["api_key"] == "***"
+    for leaked in (
+        "raw-kw-secret",
+        "AIzaAnotherKey1234567",
+        "sk-AnotherOpenAI123",
+        "gsk_AnotherGroq123456",
+        "pk-lf-abc123",
+        "sk-lf-xyz789",
+        "redispass123",
+    ):
+        assert leaked not in lines[0]
+
+
+async def test_langfuse_outage_timeout_and_401_secret_scrubbing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """T3.1 & T3.2 — Langfuse network/500/401/malformed host degrade silently with scrubbed logs."""
+    caplog.set_level(logging.WARNING)
+    pub_key = "pk-lf-secretkey-111"
+    sec_key = "sk-lf-secretkey-222"
+
+    scenarios: list[httpx.MockTransport] = [
+        httpx.MockTransport(
+            lambda req: (_ for _ in ()).throw(
+                httpx.ConnectTimeout(f"timeout reaching {req.url} with {sec_key}")
+            )
+        ),
+        httpx.MockTransport(
+            lambda req: (_ for _ in ()).throw(httpx.ConnectError(f"refused with {pub_key}"))
+        ),
+        httpx.MockTransport(
+            lambda _req: httpx.Response(500, text=f"server error secret={sec_key}")
+        ),
+        httpx.MockTransport(
+            lambda _req: httpx.Response(
+                401,
+                text=f"Unauthorized for {pub_key} and {sec_key}",
+            )
+        ),
+    ]
+
+    trace = _sample_turn_trace()
+    for transport in scenarios:
+        async with httpx.AsyncClient(transport=transport) as client:
+            tracer = LangfuseTracer(
+                public_key=SecretStr(pub_key),
+                secret_key=SecretStr(sec_key),
+                host="https://cloud.langfuse.com",
+                http_client=client,
+            )
+            await tracer.record_chat_turn(trace)
+
+    # Malformed host also degrades silently without raising.
+    bad_host_tracer = LangfuseTracer(
+        public_key=SecretStr(pub_key),
+        secret_key=SecretStr(sec_key),
+        host="not-a-valid-url",
+    )
+    await bad_host_tracer.record_chat_turn(trace)
+    await bad_host_tracer.aclose()
+
+    assert pub_key not in caplog.text
+    assert sec_key not in caplog.text
+    assert "Langfuse" in caplog.text

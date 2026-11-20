@@ -10,11 +10,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from commerce_ai.agent.guardrails import detect_message_language
+from commerce_ai.agent.guardrails import detect_message_language, validate_llm_output_prose
+from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import (
     MAX_BUDGET_DECIMAL,
     CountryCode,
+    LLMCallUsage,
     LLMMessage,
     LLMRequest,
     SearchIntent,
@@ -212,6 +214,7 @@ class IntentExtractionResult(BaseModel):
     clarification_question: str | None = None
     used_rule_fallback: bool = False
     llm_calls_used: int = Field(default=0, ge=0, le=1)
+    llm_usage: LLMCallUsage | None = None
     degraded_reason: str | None = None
 
 
@@ -385,6 +388,7 @@ def _parse_with_rules(
     prior_intent: SearchIntent | None,
     degraded_reason: str | None,
     llm_calls_used: int,
+    llm_usage: LLMCallUsage | None = None,
 ) -> IntentExtractionResult:
     language: Literal["ar", "en"] = language_hint or detect_message_language(message)
     folded = _normalize_digits_and_arabic(message)
@@ -403,6 +407,7 @@ def _parse_with_rules(
             language=language,
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -434,6 +439,7 @@ def _parse_with_rules(
             language=language,
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -486,6 +492,7 @@ def _parse_with_rules(
             language=language,
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -519,6 +526,7 @@ def _parse_with_rules(
             language=language,
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -530,6 +538,7 @@ def _parse_with_rules(
         clarification_question=_localized_clarification(language),
         used_rule_fallback=True,
         llm_calls_used=llm_calls_used,
+        llm_usage=llm_usage,
         degraded_reason=degraded_reason,
     )
 
@@ -649,6 +658,7 @@ async def extract_turn_intent(
     recent_turns: Sequence[SessionTurn] = (),
     has_saved_offers: bool = False,
     llm_client: LLMClient | None = None,
+    settings: AppSettings | None = None,
 ) -> IntentExtractionResult:
     """Classify turn action and extract validated SearchIntent (Call #1 or rule fallback)."""
     if llm_client is None:
@@ -686,7 +696,19 @@ async def extract_turn_intent(
             prior_intent=prior_intent,
             degraded_reason=f"llm_provider_error:{exc.provider}",
             llm_calls_used=1,
+            llm_usage=None,
         )
+
+    call_usage = LLMCallUsage(
+        task_name=request.task_name,
+        provider=response.provider,
+        model=response.model,
+        input_tokens=response.input_tokens,
+        output_tokens=response.output_tokens,
+        latency_ms=response.latency_ms,
+        used_fallback_model=response.used_fallback_model,
+        guardrail_fallback=False,
+    )
 
     cleaned_json = _strip_markdown_fences(response.content)
     try:
@@ -704,6 +726,7 @@ async def extract_turn_intent(
             prior_intent=prior_intent,
             degraded_reason="llm_invalid_intent_json",
             llm_calls_used=1,
+            llm_usage=call_usage,
         )
 
     detected_lang = detect_message_language(message)
@@ -728,6 +751,7 @@ async def extract_turn_intent(
                 prior_intent=prior_intent,
                 degraded_reason="llm_invalid_search_intent",
                 llm_calls_used=1,
+                llm_usage=call_usage,
             )
 
         if merged_intent is None:
@@ -740,6 +764,7 @@ async def extract_turn_intent(
                 prior_intent=prior_intent,
                 degraded_reason="llm_missing_search_query",
                 llm_calls_used=1,
+                llm_usage=call_usage,
             )
 
         final_intent = _apply_overrides(
@@ -754,6 +779,7 @@ async def extract_turn_intent(
             language=final_language,
             used_rule_fallback=False,
             llm_calls_used=1,
+            llm_usage=call_usage,
         )
 
     if action == TurnAction.COMPARE:
@@ -769,14 +795,31 @@ async def extract_turn_intent(
             language=final_language,
             used_rule_fallback=False,
             llm_calls_used=1,
+            llm_usage=call_usage,
         )
 
     if action == TurnAction.CLARIFY:
-        question = (
+        raw_question = (
             payload.clarification_question.strip()
             if payload.clarification_question and payload.clarification_question.strip()
-            else _localized_clarification(final_language)
+            else ""
         )
+        degraded_reason: str | None = None
+        clarify_usage = call_usage
+        if raw_question:
+            output_check = validate_llm_output_prose(
+                raw_question,
+                mode="clarify",
+                settings=settings,
+            )
+            if output_check.allowed:
+                question = raw_question
+            else:
+                question = _localized_clarification(final_language)
+                degraded_reason = "llm_output_guardrail_fallback"
+                clarify_usage = call_usage.model_copy(update={"guardrail_fallback": True})
+        else:
+            question = _localized_clarification(final_language)
         return IntentExtractionResult(
             action=TurnAction.CLARIFY,
             intent=None,
@@ -784,6 +827,8 @@ async def extract_turn_intent(
             clarification_question=question,
             used_rule_fallback=False,
             llm_calls_used=1,
+            llm_usage=clarify_usage,
+            degraded_reason=degraded_reason,
         )
 
     return IntentExtractionResult(
@@ -792,4 +837,5 @@ async def extract_turn_intent(
         language=final_language,
         used_rule_fallback=False,
         llm_calls_used=1,
+        llm_usage=call_usage,
     )

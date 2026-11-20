@@ -450,3 +450,79 @@ class ChatTurnResult(BaseModel):
     @classmethod
     def _validate_session_id(cls, value: str) -> str:
         return _require_non_empty_text(value, field_name="session_id")
+
+
+class LLMCallUsage(BaseModel):
+    """Internal per-call LLM token, latency, and routing metadata for LLMOps tracing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_name: str
+    provider: str
+    model: str
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    used_fallback_model: bool = False
+    guardrail_fallback: bool = False
+
+
+class CostBreakdown(BaseModel):
+    """Deterministic Decimal USD cost breakdown across LLM calls and live catalog search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    llm_input_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    llm_output_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    llm_total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    catalog_search_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    pricing_fallback: bool = False
+    per_call_costs_usd: tuple[Decimal, ...] = ()
+
+
+class TurnTraceRecord(BaseModel):
+    """Internal telemetry trace payload emitted after one conversational turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    session_id: str
+    user_input: str
+    action: TurnAction
+    status: TurnStatus
+    language: Literal["ar", "en"]
+    country: CountryCode
+    intent: SearchIntent | None = None
+    llm_calls: tuple[LLMCallUsage, ...] = ()
+    catalog_called: bool = False
+    catalog_cache_hit: bool = False
+    catalog_source_mode: CatalogSourceMode | None = None
+    catalog_candidates_count: int = Field(default=0, ge=0)
+    top_offers_count: int = Field(default=0, ge=0)
+    filtered_accessories_count: int = Field(default=0, ge=0)
+    filtered_outliers_count: int = Field(default=0, ge=0)
+    used_rule_intent_fallback: bool = False
+    used_template_summary: bool = False
+    degraded_reason: str | None = None
+    guardrail_reason_code: str | None = None
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    cost: CostBreakdown | None = None
+
+
+class SearchTraceRecord(BaseModel):
+    """Internal telemetry trace payload emitted after one direct zero-LLM search request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    intent: SearchIntent
+    source_mode: CatalogSourceMode
+    cache_hit: bool = False
+    total_candidates: int = Field(default=0, ge=0)
+    returned_offers_count: int = Field(default=0, ge=0)
+    filtered_accessories_count: int = Field(default=0, ge=0)
+    filtered_outliers_count: int = Field(default=0, ge=0)
+    degraded_fewer_than_k: bool = False
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    cost: CostBreakdown | None = None

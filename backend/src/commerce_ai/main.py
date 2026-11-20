@@ -14,6 +14,8 @@ from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
+from commerce_ai.adapters.observability.factory import create_telemetry_tracer
+from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.adapters.session.factory import create_session_repository
 from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.adapters.session.sqlalchemy_repo import SQLAlchemySessionRepository
@@ -23,7 +25,13 @@ from commerce_ai.api.middleware import configure_middleware
 from commerce_ai.api.routes import router as api_router
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import SessionStoreError
-from commerce_ai.domain.ports import CacheStore, CatalogProvider, LLMClient, SessionRepository
+from commerce_ai.domain.ports import (
+    CacheStore,
+    CatalogProvider,
+    LLMClient,
+    SessionRepository,
+    TelemetryTracer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +88,11 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     settings: AppSettings = application.state.settings
     shared_http_client: httpx.AsyncClient | None = (
         httpx.AsyncClient()
-        if (application.state._owns_catalog_provider or application.state._owns_llm_client)
+        if (
+            application.state._owns_catalog_provider
+            or application.state._owns_llm_client
+            or application.state._owns_telemetry_tracer
+        )
         else None
     )
 
@@ -111,6 +123,14 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 http_client=shared_http_client,
             )
             await _safe_close_resource(previous_llm, settings=settings)
+
+        if application.state._owns_telemetry_tracer:
+            previous_tracer = application.state.telemetry_tracer
+            application.state.telemetry_tracer = create_telemetry_tracer(
+                settings,
+                http_client=shared_http_client,
+            )
+            await _safe_close_resource(previous_tracer, settings=settings)
 
         repo: SessionRepository = application.state.session_repository
         init_fn = getattr(repo, "initialize", None)
@@ -145,6 +165,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 session_repository=application.state.session_repository,
                 llm_client=application.state.llm_client,
                 scoring_config=settings.scoring,
+                telemetry_tracer=application.state.telemetry_tracer,
             )
 
         yield
@@ -155,6 +176,8 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             await _safe_close_resource(application.state.cache_store, settings=settings)
         if application.state._owns_llm_client:
             await _safe_close_resource(application.state.llm_client, settings=settings)
+        if application.state._owns_telemetry_tracer:
+            await _safe_close_resource(application.state.telemetry_tracer, settings=settings)
         if shared_http_client is not None:
             await _safe_close_resource(shared_http_client, settings=settings)
         if application.state._owns_session_repository:
@@ -168,15 +191,18 @@ def create_app(
     llm_client: LLMClient | None = None,
     session_repository: SessionRepository | None = None,
     workflow: ShoppingAssistantWorkflow | None = None,
+    telemetry_tracer: TelemetryTracer | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
     resolved_settings = settings if settings is not None else AppSettings()
+    configure_logging(resolved_settings)
 
     owns_cache_store = catalog_provider is None
     owns_catalog_provider = catalog_provider is None
     owns_llm_client = llm_client is None and workflow is None
     owns_session_repository = session_repository is None
     owns_workflow = workflow is None
+    owns_telemetry_tracer = telemetry_tracer is None
 
     resolved_cache_store: CacheStore | None
     resolved_catalog_provider: CatalogProvider
@@ -210,6 +236,12 @@ def create_app(
         resolved_settings,
     )
 
+    resolved_tracer = (
+        telemetry_tracer
+        if telemetry_tracer is not None
+        else create_telemetry_tracer(resolved_settings)
+    )
+
     resolved_workflow = (
         workflow
         if workflow is not None
@@ -219,6 +251,7 @@ def create_app(
             session_repository=resolved_session_repo,
             llm_client=resolved_llm_client,
             scoring_config=resolved_settings.scoring,
+            telemetry_tracer=resolved_tracer,
         )
     )
 
@@ -242,12 +275,14 @@ def create_app(
     application.state.session_repository = resolved_session_repo
     application.state.session_backend = session_backend
     application.state.session_degraded = session_degraded
+    application.state.telemetry_tracer = resolved_tracer
     application.state.workflow = resolved_workflow
 
     application.state._owns_cache_store = owns_cache_store
     application.state._owns_catalog_provider = owns_catalog_provider
     application.state._owns_llm_client = owns_llm_client
     application.state._owns_session_repository = owns_session_repository
+    application.state._owns_telemetry_tracer = owns_telemetry_tracer
     application.state._owns_workflow = owns_workflow
 
     register_exception_handlers(application)

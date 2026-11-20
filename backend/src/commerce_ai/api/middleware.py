@@ -9,6 +9,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 
+import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -114,13 +115,31 @@ class RequestIDMiddleware:
         else:
             scope["state"] = {"request_id": request_id}
 
+        started = time.perf_counter()
+        status_code: int | None = None
+
         async def _send_wrapper(message: Message) -> None:
+            nonlocal status_code
             if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 200))
                 headers = MutableHeaders(scope=message)
                 headers["X-Request-ID"] = request_id
             await send(message)
 
-        await self.app(scope, receive, _send_wrapper)
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+        with structlog.contextvars.bound_contextvars(request_id=request_id):
+            try:
+                await self.app(scope, receive, _send_wrapper)
+            finally:
+                latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+                structlog.get_logger("commerce_ai.http").info(
+                    "http_request_completed",
+                    method=method,
+                    path=path,
+                    status_code=status_code if status_code is not None else 500,
+                    latency_ms=latency_ms,
+                )
 
 
 class SlidingWindowRateLimiter:

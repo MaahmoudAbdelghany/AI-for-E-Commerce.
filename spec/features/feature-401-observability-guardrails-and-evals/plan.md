@@ -4,7 +4,7 @@
 - **Folder**: `spec/features/feature-401-observability-guardrails-and-evals/`
 - **Phase branch**: `phase/4-llmops-evals-and-aws-deployment`
 - **Size**: Medium (5 execution groups across observability adapters, settings/logging, post-LLM output prose guardrails, workflow/FastAPI wiring, and golden evaluation suite)
-- **Status**: Approved (Gate 1) → Implementing
+- **Status**: Committed
 
 ---
 
@@ -24,7 +24,7 @@ Specifically, this feature proves and continuously monitors:
 
 ### In scope
 - **Hexagonal Observability Port & Models**:
-  - Typed internal telemetry/trace models (`LLMCallTelemetry`, `TurnTraceRecord`, `SearchTraceRecord`, `CostBreakdown`) in `backend/src/commerce_ai/domain/models.py` (internal only — zero breaking changes to public REST contracts).
+  - Typed internal telemetry/trace models (`LLMCallUsage`, `TurnTraceRecord`, `SearchTraceRecord`, `CostBreakdown`) in `backend/src/commerce_ai/domain/models.py` (internal only — zero breaking changes to public REST contracts).
   - Abstract `TelemetryTracer` protocol in `backend/src/commerce_ai/domain/ports.py`.
 - **Observability Adapters (`backend/src/commerce_ai/adapters/observability/`)**:
   - Deterministic model & Serper USD pricing calculator (`pricing.py`) with configurable defaults for `gemini/gemini-2.5-flash`, `groq/llama-3.3-70b-versatile`, `openai/gpt-4o-mini`, `fake`, and `serper` calls, computing exact `Decimal` / rounded float USD unit costs.
@@ -143,6 +143,7 @@ sequenceDiagram
 | `backend/uv.lock` | Modify | Re-lock dependencies cleanly (`uv lock --check` green) |
 | `backend/.env.example` | Modify | Document `OBSERVABILITY_MODE`, `LANGFUSE_TIMEOUT_SECONDS`, `LOG_JSON` alongside existing `LANGFUSE_*` vars |
 | `backend/src/commerce_ai/config/settings.py` | Modify | Add observability/Langfuse typed settings, `SecretStr` validation, `safe_summary()` redaction |
+| `backend/src/commerce_ai/domain/__init__.py` | Modify | Export internal trace & cost models (`LLMCallUsage`, `CostBreakdown`, `TurnTraceRecord`, `SearchTraceRecord`) |
 | `backend/src/commerce_ai/domain/models.py` | Modify | Add internal trace & cost models (`LLMCallUsage`, `CostBreakdown`, `TurnTraceRecord`, `SearchTraceRecord`) |
 | `backend/src/commerce_ai/domain/ports.py` | Modify | Add `@runtime_checkable class TelemetryTracer(Protocol)` |
 | `backend/src/commerce_ai/adapters/observability/__init__.py` | Create | Package exports |

@@ -1,6 +1,6 @@
 # Requirements: Feature 4.1 — LLMOps Observability, Post-LLM Prose Guardrails & Golden Evaluation Suite
 
-> Status: Approved (Gate 1)
+> Status: Committed
 > Decisions and behaviours, not implementation micro-details. Every requirement must be testable and map to at least one check in `validation.md`.
 
 ## 1. Functional Requirements

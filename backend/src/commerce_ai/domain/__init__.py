@@ -12,8 +12,10 @@ from commerce_ai.domain.models import (
     CatalogSearchResult,
     CatalogSourceMode,
     ChatTurnResult,
+    CostBreakdown,
     CountryCode,
     CurrencyCode,
+    LLMCallUsage,
     LLMMessage,
     LLMRequest,
     LLMResponse,
@@ -21,6 +23,7 @@ from commerce_ai.domain.models import (
     RankedOffer,
     RankingResult,
     SearchIntent,
+    SearchTraceRecord,
     SessionState,
     SessionTurn,
     StoreFilter,
@@ -28,6 +31,7 @@ from commerce_ai.domain.models import (
     TurnAction,
     TurnStatus,
     TurnTelemetry,
+    TurnTraceRecord,
 )
 
 __all__ = [
@@ -36,9 +40,11 @@ __all__ = [
     "CatalogSearchResult",
     "CatalogSourceMode",
     "ChatTurnResult",
+    "CostBreakdown",
     "CountryCode",
     "CurrencyCode",
     "DomainError",
+    "LLMCallUsage",
     "LLMMessage",
     "LLMProviderError",
     "LLMRequest",
@@ -48,6 +54,7 @@ __all__ = [
     "RankedOffer",
     "RankingResult",
     "SearchIntent",
+    "SearchTraceRecord",
     "SessionState",
     "SessionStoreError",
     "SessionTurn",
@@ -56,4 +63,5 @@ __all__ = [
     "TurnAction",
     "TurnStatus",
     "TurnTelemetry",
+    "TurnTraceRecord",
 ]

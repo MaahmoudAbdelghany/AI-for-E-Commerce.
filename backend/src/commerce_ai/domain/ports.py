@@ -7,7 +7,9 @@ from commerce_ai.domain.models import (
     LLMRequest,
     LLMResponse,
     SearchIntent,
+    SearchTraceRecord,
     SessionState,
+    TurnTraceRecord,
 )
 
 
@@ -60,4 +62,21 @@ class SessionRepository(Protocol):
 
     async def delete_session(self, session_id: str) -> None:
         """Delete a session by identifier if present."""
+        ...
+
+
+@runtime_checkable
+class TelemetryTracer(Protocol):
+    """Abstract asynchronous LLMOps trace and cost recording port."""
+
+    async def record_chat_turn(self, trace: TurnTraceRecord) -> None:
+        """Emit structured trace and cost telemetry for one conversational turn."""
+        ...
+
+    async def record_direct_search(self, trace: SearchTraceRecord) -> None:
+        """Emit structured trace and cost telemetry for one direct search request."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying transport resources cleanly."""
         ...

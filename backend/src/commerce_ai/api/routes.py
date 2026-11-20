@@ -1,5 +1,6 @@
 """Versioned FastAPI REST routes for chat, zero-LLM search, markets, and health."""
 
+import logging
 import time
 from typing import Annotated, Any, Literal
 
@@ -10,8 +11,10 @@ from commerce_ai.api.dependencies import (
     get_catalog_provider,
     get_request_id,
     get_settings,
+    get_telemetry_tracer,
     get_workflow,
 )
+from commerce_ai.api.errors import scrub_error_text
 from commerce_ai.api.schemas import (
     ChatRequest,
     ChatResponse,
@@ -25,10 +28,11 @@ from commerce_ai.api.schemas import (
 )
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.models import CountryCode, SearchIntent, StoreId
-from commerce_ai.domain.ports import CatalogProvider
+from commerce_ai.domain.models import CountryCode, SearchIntent, SearchTraceRecord, StoreId
+from commerce_ai.domain.ports import CatalogProvider, TelemetryTracer
 from commerce_ai.domain.ranking import rank_top_offers
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _MARKET_DISPLAY_METADATA: dict[CountryCode, dict[str, str]] = {
@@ -90,6 +94,7 @@ async def chat_turn(
         store_override=payload.store,
         max_budget_override=payload.max_budget,
         language_hint=payload.language,
+        request_id=request_id,
     )
     return ChatResponse(
         session_id=turn_result.session_id,
@@ -115,6 +120,7 @@ async def direct_search(
     payload: SearchRequest,
     settings: Annotated[AppSettings, Depends(get_settings)],
     catalog_provider: Annotated[CatalogProvider, Depends(get_catalog_provider)],
+    telemetry_tracer: Annotated[TelemetryTracer, Depends(get_telemetry_tracer)],
     request_id: Annotated[str, Depends(get_request_id)],
 ) -> SearchResponse:
     """Search regional Noon/Amazon offers and rank Top-3 deterministically with 0 LLM calls."""
@@ -135,6 +141,25 @@ async def direct_search(
         config=settings.scoring,
     )
     latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+    search_trace = SearchTraceRecord(
+        request_id=request_id,
+        intent=intent,
+        source_mode=catalog_result.source_mode,
+        cache_hit=catalog_result.cache_hit,
+        total_candidates=ranking_result.total_candidates,
+        returned_offers_count=len(ranking_result.ranked_offers),
+        filtered_accessories_count=ranking_result.filtered_accessories_count,
+        filtered_outliers_count=ranking_result.filtered_outliers_count,
+        degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
+        latency_ms=latency_ms,
+    )
+    try:
+        await telemetry_tracer.record_direct_search(search_trace)
+    except Exception as exc:
+        logger.warning(
+            "Telemetry tracer failed cleanly during direct search: %s",
+            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
     return SearchResponse(
         intent=intent,
         ranking_result=ranking_result,

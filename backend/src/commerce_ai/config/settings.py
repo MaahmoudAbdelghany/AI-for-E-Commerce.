@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Iterator
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import Field, SecretStr, ValidationInfo, field_serializer, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -17,6 +17,16 @@ _FALLBACK_URL_SECRET_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]*):([
 _QUERY_SECRET_RE = re.compile(
     r"([?&](?:password|passwd|pwd|pass|token|secret|api[_-]?key)=)([^&#\s]+)",
     re.IGNORECASE,
+)
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
+_KV_SECRET_RE = re.compile(
+    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\b(\s*[:=]\s*)([^\s,;'\"]+)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"\b(Bearer)\s+([^\s,;'\"]+)", re.IGNORECASE)
+API_KEY_PREFIX_RE = re.compile(
+    r"\b(?:AIza[0-9A-Za-z_-]{10,}|pk-lf-[0-9A-Za-z_-]{3,}|sk-lf-[0-9A-Za-z_-]{3,}"
+    r"|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,})\b"
 )
 
 
@@ -96,6 +106,77 @@ def redact_url_password(url: str | None) -> str | None:
     return urlunsplit((raw_scheme, masked_netloc, raw_path, masked_query, raw_fragment))
 
 
+def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
+    """Collect non-empty secret strings and URL passwords from AppSettings for scrubbing."""
+    if settings is None:
+        return ()
+    secrets: list[str] = []
+    for attr in (
+        "serper_api_key",
+        "gemini_api_key",
+        "groq_api_key",
+        "openai_api_key",
+        "langfuse_public_key",
+        "langfuse_secret_key",
+    ):
+        secret_obj = getattr(settings, attr, None)
+        if secret_obj is not None:
+            raw = secret_obj.get_secret_value()
+            if raw:
+                secrets.append(raw)
+    for url_attr in ("redis_url", "database_url", "langfuse_host"):
+        raw_url = getattr(settings, url_attr, None)
+        if isinstance(raw_url, str) and raw_url:
+            try:
+                parsed = urlsplit(raw_url)
+                if parsed.password:
+                    secrets.append(parsed.password)
+                    decoded = unquote(parsed.password)
+                    if decoded:
+                        secrets.append(decoded)
+            except ValueError:
+                pass
+    return tuple(secrets)
+
+
+def scrub_sensitive_text(
+    text: str,
+    *,
+    settings: "AppSettings | None" = None,
+    extra_secrets: tuple[str, ...] = (),
+    strip_traceback: bool = False,
+) -> str:
+    """Redact URL passwords, key-value tokens, Bearer headers, API keys, and configured secrets."""
+    if not text:
+        return ""
+
+    def _mask_url(match: re.Match[str]) -> str:
+        raw_url = match.group(0)
+        return redact_url_password(raw_url) or "***"
+
+    sanitized = text
+    for url_attr in ("redis_url", "database_url"):
+        raw_url = getattr(settings, url_attr, None) if settings is not None else None
+        if isinstance(raw_url, str) and raw_url:
+            redacted = redact_url_password(raw_url)
+            if redacted:
+                sanitized = sanitized.replace(raw_url, redacted)
+
+    sanitized = _EMBEDDED_URL_RE.sub(_mask_url, sanitized)
+    sanitized = _KV_SECRET_RE.sub(r"\1\2***", sanitized)
+    sanitized = _BEARER_RE.sub(r"\1 ***", sanitized)
+    sanitized = API_KEY_PREFIX_RE.sub("***", sanitized)
+
+    for secret in (*collect_settings_secrets(settings), *extra_secrets):
+        if secret:
+            sanitized = sanitized.replace(secret, "***")
+
+    if strip_traceback and "Traceback (most recent call last):" in sanitized:
+        sanitized = sanitized.split("Traceback (most recent call last):", 1)[0].strip()
+
+    return sanitized.strip()
+
+
 class AppSettings(BaseSettings):
     """Application settings loaded from environment variables or .env without secret leaks."""
 
@@ -136,11 +217,20 @@ class AppSettings(BaseSettings):
         default_factory=lambda: ["127.0.0.1/32", "::1/128"]
     )
 
+    observability_mode: Literal["auto", "noop", "langfuse"] = "auto"
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_timeout_seconds: float = Field(default=1.5, gt=0.0, allow_inf_nan=False)
+    log_json: bool = True
+
     @field_validator(
         "serper_api_key",
         "gemini_api_key",
         "groq_api_key",
         "openai_api_key",
+        "langfuse_public_key",
+        "langfuse_secret_key",
         mode="before",
     )
     @classmethod
@@ -190,6 +280,29 @@ class AppSettings(BaseSettings):
             validated.append(str(network))
         return validated
 
+    @field_validator("langfuse_host", mode="before")
+    @classmethod
+    def _clean_and_validate_langfuse_host(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        cleaned = _strip_inline_comment(value)
+        if not cleaned:
+            raise ValueError("langfuse_host must not be empty")
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise ValueError("langfuse_host must not contain whitespace or control characters")
+        try:
+            parsed = urlsplit(cleaned)
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("langfuse_host must be a valid HTTP(S) URL") from exc
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("langfuse_host must be a valid http:// or https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("langfuse_host must not contain embedded credentials")
+        if parsed.query or parsed.fragment:
+            raise ValueError("langfuse_host must not contain query parameters or fragments")
+        return cleaned.rstrip("/")
+
     @field_validator(
         "app_env",
         "log_level",
@@ -203,6 +316,9 @@ class AppSettings(BaseSettings):
         "session_ttl_seconds",
         "session_max_turns",
         "rate_limit_rpm",
+        "observability_mode",
+        "langfuse_timeout_seconds",
+        "log_json",
         mode="before",
     )
     @classmethod
@@ -247,5 +363,11 @@ class AppSettings(BaseSettings):
             "cors_allowed_origins": list(self.cors_allowed_origins),
             "rate_limit_rpm": self.rate_limit_rpm,
             "trusted_proxy_cidrs": list(self.trusted_proxy_cidrs),
+            "observability_mode": self.observability_mode,
+            "langfuse_public_key": "***" if self.langfuse_public_key is not None else None,
+            "langfuse_secret_key": "***" if self.langfuse_secret_key is not None else None,
+            "langfuse_host": redact_url_password(self.langfuse_host),
+            "langfuse_timeout_seconds": self.langfuse_timeout_seconds,
+            "log_json": self.log_json,
             "scoring": self.scoring.model_dump(),
         }
