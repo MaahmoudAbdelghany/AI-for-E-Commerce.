@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/4-llmops-evals-and-aws-deployment`
 - **Roadmap section**: `spec/roadmap.md` → Phase 4
 - **Execution mode**: Hybrid — **Feature 4.1** first on the phase branch, followed by **Feature 4.2** in dedicated **Feature mode** (`sdd-feature-spec` → Gate 1 → `sdd-implement` → `sdd-review` with mandatory 4-lens deep review → Gate 2) because Feature 4.2 touches `spec/sdd-profile.md` Sensitive Areas (`infra/aws/**`, `.github/workflows/**`)
-- **Status**: Validated & Committed (Ready to Merge)
+- **Status**: Merged
 
 ---
 
