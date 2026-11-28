@@ -2,7 +2,7 @@
 
 - **Date**: 2026-11-15
 - **Raised during**: Phase 2 Deep Review (`phase/2-agent-and-api`)
-- **Status**: Open
+- **Status**: Done (Phase 4 — Features 4.1 & 4.2)
 - **Type**: Tech debt / Risk
 
 ## Question / Idea

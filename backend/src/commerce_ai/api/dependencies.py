@@ -7,7 +7,7 @@ from fastapi import Request
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.ports import CatalogProvider
+from commerce_ai.domain.ports import CatalogProvider, TelemetryTracer
 
 
 def get_settings(request: Request) -> AppSettings:
@@ -32,6 +32,14 @@ def get_catalog_provider(request: Request) -> CatalogProvider:
     if provider is None:
         raise RuntimeError("CatalogProvider is not initialized on app.state")
     return cast(CatalogProvider, provider)
+
+
+def get_telemetry_tracer(request: Request) -> TelemetryTracer:
+    """Return the TelemetryTracer attached to app.state."""
+    tracer = getattr(request.app.state, "telemetry_tracer", None)
+    if tracer is None:
+        raise RuntimeError("TelemetryTracer is not initialized on app.state")
+    return cast(TelemetryTracer, tracer)
 
 
 def get_request_id(request: Request) -> str:

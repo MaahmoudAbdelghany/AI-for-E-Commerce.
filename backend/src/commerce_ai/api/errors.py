@@ -4,7 +4,6 @@ import logging
 import re
 import uuid
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -12,7 +11,11 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from commerce_ai.api.schemas import ErrorResponse
-from commerce_ai.config.settings import AppSettings, redact_url_password
+from commerce_ai.config.settings import (
+    AppSettings,
+    collect_settings_secrets,
+    scrub_sensitive_text,
+)
 from commerce_ai.domain.errors import (
     CatalogProviderError,
     DomainError,
@@ -23,72 +26,16 @@ from commerce_ai.domain.errors import (
 logger = logging.getLogger(__name__)
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$", re.ASCII)
-_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
-_KV_SECRET_RE = re.compile(
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\b(\s*[:=]\s*)([^\s,;'\"]+)",
-    re.IGNORECASE,
-)
-_BEARER_RE = re.compile(r"\b(Bearer)\s+([^\s,;'\"]+)", re.IGNORECASE)
-_API_KEY_PREFIX_RE = re.compile(
-    r"\b(?:AIza[0-9A-Za-z_-]{10,}|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,})\b"
-)
 
 
 def _settings_secrets(settings: AppSettings | None) -> tuple[str, ...]:
     """Collect non-empty secret strings from AppSettings for defensive scrubbing."""
-    if settings is None:
-        return ()
-    secrets: list[str] = []
-    for attr in ("serper_api_key", "gemini_api_key", "groq_api_key", "openai_api_key"):
-        secret_obj = getattr(settings, attr, None)
-        if secret_obj is not None:
-            raw = secret_obj.get_secret_value()
-            if raw:
-                secrets.append(raw)
-    for url_attr in ("redis_url", "database_url"):
-        raw_url = getattr(settings, url_attr, None)
-        if isinstance(raw_url, str) and raw_url:
-            try:
-                parsed = urlsplit(raw_url)
-                if parsed.password:
-                    secrets.append(parsed.password)
-                    decoded = unquote(parsed.password)
-                    if decoded:
-                        secrets.append(decoded)
-            except ValueError:
-                pass
-    return tuple(secrets)
+    return collect_settings_secrets(settings)
 
 
 def scrub_error_text(text: str, *, settings: AppSettings | None = None) -> str:
     """Redact URLs, passwords, API keys, and stack-trace markers from diagnostic text."""
-    if not text:
-        return ""
-
-    def _mask_url(match: re.Match[str]) -> str:
-        raw_url = match.group(0)
-        return redact_url_password(raw_url) or "***"
-
-    sanitized = text
-    for url_attr in ("redis_url", "database_url"):
-        raw_url = getattr(settings, url_attr, None) if settings is not None else None
-        if isinstance(raw_url, str) and raw_url:
-            redacted = redact_url_password(raw_url)
-            if redacted:
-                sanitized = sanitized.replace(raw_url, redacted)
-
-    sanitized = _EMBEDDED_URL_RE.sub(_mask_url, sanitized)
-    sanitized = _KV_SECRET_RE.sub(r"\1\2***", sanitized)
-    sanitized = _BEARER_RE.sub(r"\1 ***", sanitized)
-    sanitized = _API_KEY_PREFIX_RE.sub("***", sanitized)
-
-    for secret in _settings_secrets(settings):
-        sanitized = sanitized.replace(secret, "***")
-
-    if "Traceback (most recent call last):" in sanitized:
-        sanitized = sanitized.split("Traceback (most recent call last):", 1)[0].strip()
-
-    return sanitized.strip()
+    return scrub_sensitive_text(text, settings=settings, strip_traceback=True)
 
 
 def _settings_from_request(request: Request) -> AppSettings | None:

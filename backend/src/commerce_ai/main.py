@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
+import structlog
 from fastapi import FastAPI
 
 from commerce_ai.adapters.cache.factory import create_cache_store
@@ -14,16 +15,27 @@ from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
+from commerce_ai.adapters.observability.factory import create_telemetry_tracer
+from commerce_ai.adapters.observability.logging import configure_logging
+from commerce_ai.adapters.ratelimit.factory import create_rate_limiter
+from commerce_ai.adapters.ratelimit.redis_limiter import RedisSlidingWindowRateLimiter
 from commerce_ai.adapters.session.factory import create_session_repository
 from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.adapters.session.sqlalchemy_repo import SQLAlchemySessionRepository
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.errors import register_exception_handlers, scrub_error_text
-from commerce_ai.api.middleware import configure_middleware
+from commerce_ai.api.middleware import SlidingWindowRateLimiter, configure_middleware
 from commerce_ai.api.routes import router as api_router
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import SessionStoreError
-from commerce_ai.domain.ports import CacheStore, CatalogProvider, LLMClient, SessionRepository
+from commerce_ai.domain.ports import (
+    CacheStore,
+    CatalogProvider,
+    LLMClient,
+    RateLimiter,
+    SessionRepository,
+    TelemetryTracer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +46,15 @@ _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "markets", "description": "Supported regional markets, currencies, and stores."},
     {"name": "system", "description": "Operational health and readiness probes."},
 ]
+
+
+def _describe_rate_limiter(limiter: RateLimiter) -> tuple[str, bool]:
+    """Return non-sensitive rate-limiter backend label and degradation status."""
+    if isinstance(limiter, RedisSlidingWindowRateLimiter):
+        return "redis", limiter.is_degraded
+    if isinstance(limiter, SlidingWindowRateLimiter):
+        return "memory", False
+    return "custom", bool(getattr(limiter, "is_degraded", False))
 
 
 def _describe_session_repository(
@@ -80,7 +101,11 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     settings: AppSettings = application.state.settings
     shared_http_client: httpx.AsyncClient | None = (
         httpx.AsyncClient()
-        if (application.state._owns_catalog_provider or application.state._owns_llm_client)
+        if (
+            application.state._owns_catalog_provider
+            or application.state._owns_llm_client
+            or application.state._owns_telemetry_tracer
+        )
         else None
     )
 
@@ -112,6 +137,14 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             )
             await _safe_close_resource(previous_llm, settings=settings)
 
+        if application.state._owns_telemetry_tracer:
+            previous_tracer = application.state.telemetry_tracer
+            application.state.telemetry_tracer = create_telemetry_tracer(
+                settings,
+                http_client=shared_http_client,
+            )
+            await _safe_close_resource(previous_tracer, settings=settings)
+
         repo: SessionRepository = application.state.session_repository
         init_fn = getattr(repo, "initialize", None)
         if callable(init_fn):
@@ -138,6 +171,38 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 application.state.session_backend = backend_name
                 application.state.session_degraded = is_degraded
 
+        if application.state._owns_rate_limiter:
+            previous_rate_limiter = application.state.rate_limiter
+            shared_redis_client = (
+                application.state.cache_store._client
+                if isinstance(application.state.cache_store, RedisCacheStore)
+                else None
+            )
+            upgraded_rate_limiter = await create_rate_limiter(
+                settings,
+                redis_client=shared_redis_client,
+            )
+            application.state.rate_limiter = upgraded_rate_limiter
+            if isinstance(upgraded_rate_limiter, RedisSlidingWindowRateLimiter):
+                application.state.rate_limiter_backend = "redis"
+                application.state.rate_limiter_degraded = upgraded_rate_limiter.is_degraded
+            else:
+                application.state.rate_limiter_backend = "memory"
+                application.state.rate_limiter_degraded = bool(
+                    settings.redis_url and settings.rate_limit_rpm > 0
+                )
+            await _safe_close_resource(previous_rate_limiter, settings=settings)
+
+        active_rate_limiter: RateLimiter = application.state.rate_limiter
+        structlog.get_logger("commerce_ai.ratelimit").info(
+            "rate_limiter_initialized",
+            backend=application.state.rate_limiter_backend,
+            degraded=application.state.rate_limiter_degraded,
+            limit_rpm=active_rate_limiter.limit_rpm,
+            key_prefix=settings.rate_limit_key_prefix,
+            cooldown_seconds=settings.rate_limit_redis_cooldown_seconds,
+        )
+
         if application.state._owns_workflow:
             application.state.workflow = ShoppingAssistantWorkflow(
                 settings=settings,
@@ -145,16 +210,21 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 session_repository=application.state.session_repository,
                 llm_client=application.state.llm_client,
                 scoring_config=settings.scoring,
+                telemetry_tracer=application.state.telemetry_tracer,
             )
 
         yield
     finally:
+        if application.state._owns_rate_limiter:
+            await _safe_close_resource(application.state.rate_limiter, settings=settings)
         if application.state._owns_catalog_provider:
             await _safe_close_resource(application.state.catalog_provider, settings=settings)
         if application.state._owns_cache_store:
             await _safe_close_resource(application.state.cache_store, settings=settings)
         if application.state._owns_llm_client:
             await _safe_close_resource(application.state.llm_client, settings=settings)
+        if application.state._owns_telemetry_tracer:
+            await _safe_close_resource(application.state.telemetry_tracer, settings=settings)
         if shared_http_client is not None:
             await _safe_close_resource(shared_http_client, settings=settings)
         if application.state._owns_session_repository:
@@ -168,15 +238,20 @@ def create_app(
     llm_client: LLMClient | None = None,
     session_repository: SessionRepository | None = None,
     workflow: ShoppingAssistantWorkflow | None = None,
+    telemetry_tracer: TelemetryTracer | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
     resolved_settings = settings if settings is not None else AppSettings()
+    configure_logging(resolved_settings)
 
     owns_cache_store = catalog_provider is None
     owns_catalog_provider = catalog_provider is None
     owns_llm_client = llm_client is None and workflow is None
     owns_session_repository = session_repository is None
     owns_workflow = workflow is None
+    owns_telemetry_tracer = telemetry_tracer is None
+    owns_rate_limiter = rate_limiter is None
 
     resolved_cache_store: CacheStore | None
     resolved_catalog_provider: CatalogProvider
@@ -210,6 +285,19 @@ def create_app(
         resolved_settings,
     )
 
+    resolved_tracer = (
+        telemetry_tracer
+        if telemetry_tracer is not None
+        else create_telemetry_tracer(resolved_settings)
+    )
+
+    resolved_rate_limiter: RateLimiter = (
+        rate_limiter
+        if rate_limiter is not None
+        else SlidingWindowRateLimiter(limit_rpm=resolved_settings.rate_limit_rpm)
+    )
+    rate_limiter_backend, rate_limiter_degraded = _describe_rate_limiter(resolved_rate_limiter)
+
     resolved_workflow = (
         workflow
         if workflow is not None
@@ -219,6 +307,7 @@ def create_app(
             session_repository=resolved_session_repo,
             llm_client=resolved_llm_client,
             scoring_config=resolved_settings.scoring,
+            telemetry_tracer=resolved_tracer,
         )
     )
 
@@ -242,16 +331,22 @@ def create_app(
     application.state.session_repository = resolved_session_repo
     application.state.session_backend = session_backend
     application.state.session_degraded = session_degraded
+    application.state.telemetry_tracer = resolved_tracer
+    application.state.rate_limiter = resolved_rate_limiter
+    application.state.rate_limiter_backend = rate_limiter_backend
+    application.state.rate_limiter_degraded = rate_limiter_degraded
     application.state.workflow = resolved_workflow
 
     application.state._owns_cache_store = owns_cache_store
     application.state._owns_catalog_provider = owns_catalog_provider
     application.state._owns_llm_client = owns_llm_client
     application.state._owns_session_repository = owns_session_repository
+    application.state._owns_telemetry_tracer = owns_telemetry_tracer
+    application.state._owns_rate_limiter = owns_rate_limiter
     application.state._owns_workflow = owns_workflow
 
     register_exception_handlers(application)
-    configure_middleware(application, resolved_settings)
+    configure_middleware(application, resolved_settings, rate_limiter=resolved_rate_limiter)
     application.include_router(api_router)
     return application
 

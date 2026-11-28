@@ -1,0 +1,418 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AI for E-Commerce — Topology A: AWS App Runner MVP Stack (Target Region: eu-central-1).
+  Provisions ECR repositories, least-privilege IAM AccessRole and scoped InstanceRoles,
+  private VPC Connector with DNS egress, VPC Interface Endpoint and VpcIngressConnection
+  for private backend routing, capped AutoScalingConfiguration, and backend/frontend
+  App Runner services backed by AWS Secrets Manager.
+
+Metadata:
+  TargetRegion: eu-central-1
+  Topology: AppRunner-MVP
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: commerce-ai
+    Description: Logical project prefix for resource naming.
+
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues:
+      - staging
+      - production
+    Description: Deployment environment name.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Target VPC ID hosting private RDS PostgreSQL and ElastiCache Redis subnets.
+
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two private subnet IDs for the App Runner VPC Connector and VPC Endpoint.
+
+  VpcCidrBlock:
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
+    Description: VPC CIDR block trusted by FastAPI alongside loopback for App Runner Envoy hop alignment.
+
+  BackendImageUri:
+    Type: String
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/.+[:@].+$"
+    Description: Pre-pushed immutable git-SHA or digest ECR image URI for the backend container.
+
+  FrontendImageUri:
+    Type: String
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/.+[:@].+$"
+    Description: Pre-pushed immutable git-SHA or digest ECR image URI for the frontend container.
+
+  CorsAllowedOrigins:
+    Type: String
+    Default: https://app.example.com
+    Description: Comma-separated allowed browser origins for backend CORS policy.
+
+  RateLimitRpm:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 10000
+    Description: Per-client distributed sliding-window RPM ceiling enforced via Redis.
+
+  DatabaseUrlSecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing DATABASE_URL (no wildcards).
+
+  RedisUrlSecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing REDIS_URL (no wildcards).
+
+  SerperApiKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing SERPER_API_KEY (no wildcards).
+
+  GeminiApiKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing GEMINI_API_KEY (no wildcards).
+
+  GroqApiKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing GROQ_API_KEY (no wildcards).
+
+  LangfusePublicKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing LANGFUSE_PUBLIC_KEY (no wildcards).
+
+  LangfuseSecretKeySecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    Description: Exact AWS Secrets Manager ARN storing LANGFUSE_SECRET_KEY (no wildcards).
+
+Resources:
+  BackendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-${Environment}-backend"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
+          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
+          "countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}
+
+  FrontendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-${Environment}-frontend"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
+          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
+          "countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}
+
+  AppRunnerEcrAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-ecr-access"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: build.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScopedEcrImagePull
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrAuthToken
+                Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PullProjectRepositoriesOnly
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                  - ecr:DescribeImages
+                Resource:
+                  - !GetAtt BackendEcrRepository.Arn
+                  - !GetAtt FrontendEcrRepository.Arn
+
+  AppRunnerBackendInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-backend-instance"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScopedSecretsManagerRead
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadApprovedRuntimeSecretsOnly
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DatabaseUrlSecretArn
+                  - !Ref RedisUrlSecretArn
+                  - !Ref SerperApiKeySecretArn
+                  - !Ref GeminiApiKeySecretArn
+                  - !Ref GroqApiKeySecretArn
+                  - !Ref LangfusePublicKeySecretArn
+                  - !Ref LangfuseSecretKeySecretArn
+
+  AppRunnerFrontendInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-frontend-instance"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+
+  AppRunnerVpcConnectorSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private egress security group for App Runner VPC Connector (no public ingress)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidrBlock
+          Description: Route 53 VPC DNS resolution (UDP)
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidrBlock
+          Description: Route 53 VPC DNS resolution (TCP)
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref VpcCidrBlock
+          Description: PostgreSQL access inside VPC
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: !Ref VpcCidrBlock
+          Description: Redis access inside VPC
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS to VPC Interface Endpoint and external LLM, Search, and Observability APIs
+
+  AppRunnerVpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private security group for App Runner VPC Interface Endpoint (no public ingress)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref AppRunnerVpcConnectorSecurityGroup
+          Description: Allow private HTTPS exclusively from App Runner VPC Connector
+
+  AppRunnerVpcConnector:
+    Type: AWS::AppRunner::VpcConnector
+    Properties:
+      VpcConnectorName: !Sub "${ProjectName}-${Environment}-vpc-connector"
+      Subnets: !Ref PrivateSubnetIds
+      SecurityGroups:
+        - !Ref AppRunnerVpcConnectorSecurityGroup
+
+  AppRunnerRequestsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.apprunner.requests"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !Ref AppRunnerVpcEndpointSecurityGroup
+
+  AppRunnerAutoScalingConfiguration:
+    Type: AWS::AppRunner::AutoScalingConfiguration
+    Properties:
+      AutoScalingConfigurationName: !Sub "${ProjectName}-${Environment}-autoscale"
+      MaxConcurrency: 100
+      MinSize: 1
+      MaxSize: 5
+
+  BackendAppRunnerService:
+    Type: AWS::AppRunner::Service
+    Properties:
+      ServiceName: !Sub "${ProjectName}-${Environment}-backend"
+      AutoScalingConfigurationArn: !GetAtt AppRunnerAutoScalingConfiguration.AutoScalingConfigurationArn
+      SourceConfiguration:
+        AutoDeploymentsEnabled: false
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerEcrAccessRole.Arn
+        ImageRepository:
+          ImageRepositoryType: ECR
+          ImageIdentifier: !Ref BackendImageUri
+          ImageConfiguration:
+            Port: "8000"
+            RuntimeEnvironmentVariables:
+              - Name: APP_ENV
+                Value: !Ref Environment
+              - Name: LOG_LEVEL
+                Value: INFO
+              - Name: LOG_JSON
+                Value: "true"
+              - Name: CATALOG_MODE
+                Value: auto
+              - Name: LLM_MODE
+                Value: auto
+              - Name: OBSERVABILITY_MODE
+                Value: auto
+              - Name: RATE_LIMIT_RPM
+                Value: !Sub "${RateLimitRpm}"
+              - Name: RATE_LIMIT_KEY_PREFIX
+                Value: commerce_ai:rl
+              - Name: RATE_LIMIT_REDIS_COOLDOWN_SECONDS
+                Value: "30.0"
+              - Name: TRUSTED_PROXY_CIDRS
+                Value: !Sub "${VpcCidrBlock},127.0.0.1/32,::1/128"
+              - Name: CORS_ALLOWED_ORIGINS
+                Value: !Ref CorsAllowedOrigins
+            RuntimeEnvironmentSecrets:
+              - Name: DATABASE_URL
+                Value: !Ref DatabaseUrlSecretArn
+              - Name: REDIS_URL
+                Value: !Ref RedisUrlSecretArn
+              - Name: SERPER_API_KEY
+                Value: !Ref SerperApiKeySecretArn
+              - Name: GEMINI_API_KEY
+                Value: !Ref GeminiApiKeySecretArn
+              - Name: GROQ_API_KEY
+                Value: !Ref GroqApiKeySecretArn
+              - Name: LANGFUSE_PUBLIC_KEY
+                Value: !Ref LangfusePublicKeySecretArn
+              - Name: LANGFUSE_SECRET_KEY
+                Value: !Ref LangfuseSecretKeySecretArn
+      InstanceConfiguration:
+        Cpu: "1 vCPU"
+        Memory: "2 GB"
+        InstanceRoleArn: !GetAtt AppRunnerBackendInstanceRole.Arn
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: /health
+        Interval: 10
+        Timeout: 5
+        HealthyThreshold: 1
+        UnhealthyThreshold: 5
+      NetworkConfiguration:
+        EgressConfiguration:
+          EgressType: VPC
+          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+        IngressConfiguration:
+          IsPubliclyAccessible: false
+
+  BackendVpcIngressConnection:
+    Type: AWS::AppRunner::VpcIngressConnection
+    Properties:
+      VpcIngressConnectionName: !Sub "${ProjectName}-${Environment}-backend-ingress"
+      ServiceArn: !GetAtt BackendAppRunnerService.ServiceArn
+      IngressVpcConfiguration:
+        VpcId: !Ref VpcId
+        VpcEndpointId: !Ref AppRunnerRequestsVpcEndpoint
+
+  FrontendAppRunnerService:
+    Type: AWS::AppRunner::Service
+    Properties:
+      ServiceName: !Sub "${ProjectName}-${Environment}-frontend"
+      AutoScalingConfigurationArn: !GetAtt AppRunnerAutoScalingConfiguration.AutoScalingConfigurationArn
+      SourceConfiguration:
+        AutoDeploymentsEnabled: false
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerEcrAccessRole.Arn
+        ImageRepository:
+          ImageRepositoryType: ECR
+          ImageIdentifier: !Ref FrontendImageUri
+          ImageConfiguration:
+            Port: "3000"
+            RuntimeEnvironmentVariables:
+              - Name: NODE_ENV
+                Value: production
+              - Name: HOSTNAME
+                Value: 0.0.0.0
+              - Name: PORT
+                Value: "3000"
+              - Name: BACKEND_API_URL
+                Value: !Sub "https://${BackendVpcIngressConnection.DomainName}"
+              - Name: TRUST_PROXY_HEADERS
+                Value: "true"
+      InstanceConfiguration:
+        Cpu: "1 vCPU"
+        Memory: "2 GB"
+        InstanceRoleArn: !GetAtt AppRunnerFrontendInstanceRole.Arn
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: /
+        Interval: 10
+        Timeout: 5
+        HealthyThreshold: 1
+        UnhealthyThreshold: 5
+      NetworkConfiguration:
+        EgressConfiguration:
+          EgressType: VPC
+          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+        IngressConfiguration:
+          IsPubliclyAccessible: true
+
+Outputs:
+  BackendEcrRepositoryUri:
+    Description: ECR URI for the backend container image.
+    Value: !GetAtt BackendEcrRepository.RepositoryUri
+
+  FrontendEcrRepositoryUri:
+    Description: ECR URI for the frontend container image.
+    Value: !GetAtt FrontendEcrRepository.RepositoryUri
+
+  BackendVpcIngressDomainName:
+    Description: Private VPC Ingress domain name used by frontend BACKEND_API_URL.
+    Value: !GetAtt BackendVpcIngressConnection.DomainName
+
+  FrontendServiceUrl:
+    Description: Public App Runner frontend HTTPS URL.
+    Value: !GetAtt FrontendAppRunnerService.ServiceUrl
+
+  VpcConnectorArn:
+    Description: App Runner VPC Connector ARN for private DB/Redis connectivity.
+    Value: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+
+  AutoScalingConfigurationArn:
+    Description: Capped App Runner AutoScalingConfiguration ARN (MinSize 1, MaxSize 5).
+    Value: !GetAtt AppRunnerAutoScalingConfiguration.AutoScalingConfigurationArn

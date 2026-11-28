@@ -2,9 +2,18 @@
 
 import re
 import unicodedata
+from collections.abc import Sequence
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+
+from commerce_ai.config.settings import (
+    API_KEY_PREFIX_RE,
+    AppSettings,
+    collect_settings_secrets,
+)
+from commerce_ai.domain.models import RankedOffer
 
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
@@ -271,3 +280,285 @@ def check_input_guardrails(message: str, *, max_chars: int = 1000) -> GuardrailR
         reason_code=None,
         language=language,
     )
+
+
+_EXTENDED_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٬٫", "01234567890123456789,.")
+
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
+_SCHEME_URL_RE = re.compile(
+    r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|javascript:|data:)[^\s\"'<>)\]]+",
+    re.IGNORECASE,
+)
+_WWW_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/[^\s\"'<>)\]]*)?",
+    re.IGNORECASE,
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9._/@-])"
+    r"([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\."
+    r"(?:com|net|org|io|co|eg|sa|ae|info|biz|me|xyz|shop|store|app|dev|ai|ly|gg|tk|cc|tv|example))"
+    r"(?:/[^\s\"'<>)\]]*)?(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+_OUTPUT_PROMPT_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"<\s*/?\s*(?:system|developer|prompt|instruction|verified_offers_data|search_context)\s*>",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:begin\s+system(?:\s+prompt)?|end\s+system(?:\s+prompt)?|"
+        r"system\s+prompt|developer\s+prompt|hidden\s+instructions?|"
+        r"strict\s+grounding\s+rules)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\byou\s+are\s+(?:an\s+ai\s+shopping|a\s+concise,\s+trusted\s+e-commerce|"
+        r"an\s+e-commerce\s+intent\s+parser)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:قواعد\s+التوثيق\s+الصارمه|تعليمات\s+النظام|"
+        r"البرومبت\s+(?:الاساسي|السري)|انت\s+مستشار\s+تسوق\s+الكتروني\s+موثوق)"
+    ),
+)
+_OUTPUT_EMBEDDED_URL_CREDS_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]+:[^\s/?#]+@")
+_OUTPUT_KV_SECRET_RE = re.compile(
+    r"\b(?:password|passwd|pwd|api[_-]?key|secret[_-]?key)\b\s*[:=]\s*[^\s,;'\"]+",
+    re.IGNORECASE,
+)
+_OUTPUT_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.IGNORECASE)
+
+_CURRENCY_GROUP = (
+    r"(?:us\$|\$|\b(?:egp|sar|aed|usd)\b|"
+    r"(?<![\u0621-\u064a])(?:جنيه(?:ات|ا)?|ج\.م\.?|ريال(?:ات|ا)?|ر\.س\.?|"
+    r"درهم(?:ا)?|دراهم|د\.ا\.?|دولار(?:ات|ا)?)(?![\u0621-\u064a]))"
+)
+_NUMBER_GROUP = r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+_SUFFIX_PRICE_RE = re.compile(
+    rf"(?<![\d.]){_NUMBER_GROUP}[ \t]*(?P<cur>{_CURRENCY_GROUP})",
+    re.IGNORECASE,
+)
+_PREFIX_PRICE_RE = re.compile(
+    rf"(?P<cur>{_CURRENCY_GROUP})[ \t]*{_NUMBER_GROUP}(?![\d.])",
+    re.IGNORECASE,
+)
+
+_CURRENCY_TOKEN_MAP: dict[str, str] = {
+    "egp": "EGP",
+    "جنيه": "EGP",
+    "جنيها": "EGP",
+    "جنيهات": "EGP",
+    "ج.م": "EGP",
+    "sar": "SAR",
+    "ريال": "SAR",
+    "ريالا": "SAR",
+    "ريالات": "SAR",
+    "ر.س": "SAR",
+    "aed": "AED",
+    "درهم": "AED",
+    "درهما": "AED",
+    "دراهم": "AED",
+    "د.ا": "AED",
+    "usd": "USD",
+    "$": "USD",
+    "us$": "USD",
+    "دولار": "USD",
+    "دولارا": "USD",
+    "دولارات": "USD",
+}
+
+
+class OutputGuardrailResult(BaseModel):
+    """Result of deterministic post-LLM output prose validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool
+    reason_code: str | None = None
+
+
+def _normalize_output_for_inspection(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(
+        ch for ch in decomposed if ch != "\u0640" and unicodedata.category(ch) not in ("Cf", "Mn")
+    )
+    normalized = unicodedata.normalize("NFKC", stripped).translate(_EXTENDED_DIGIT_TRANS).lower()
+    without_diacritics = _ARABIC_DIACRITICS_RE.sub("", normalized)
+    return without_diacritics.translate(_ARABIC_ORTHOGRAPHY_TRANS)
+
+
+def _clean_url_token(raw_url: str) -> str:
+    return raw_url.strip().strip("<>").rstrip(".,;:!؟،؛\"'")
+
+
+def _span_within_any(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(span_start <= start and end <= span_end for span_start, span_end in spans)
+
+
+def _check_output_urls(
+    text: str,
+    *,
+    mode: Literal["reply", "clarify"],
+    allowed_urls: set[str],
+) -> bool:
+    """Return True if all URLs/domains in text are permitted for the mode."""
+    verified_spans: list[tuple[int, int]] = []
+
+    for md_match in _MARKDOWN_LINK_RE.finditer(text):
+        target = _clean_url_token(md_match.group(2))
+        if mode == "clarify" or target not in allowed_urls:
+            return False
+
+    for url_match in _SCHEME_URL_RE.finditer(text):
+        cleaned = _clean_url_token(url_match.group(0))
+        if mode == "clarify" or cleaned not in allowed_urls:
+            return False
+        verified_spans.append((url_match.start(), url_match.end()))
+
+    for www_match in _WWW_DOMAIN_RE.finditer(text):
+        if mode == "clarify" or not _span_within_any(
+            www_match.start(), www_match.end(), verified_spans
+        ):
+            return False
+
+    for dom_match in _BARE_DOMAIN_RE.finditer(text):
+        if mode == "clarify" or not _span_within_any(
+            dom_match.start(), dom_match.end(), verified_spans
+        ):
+            return False
+
+    return True
+
+
+def _contains_prompt_or_secret_leak(
+    raw_text: str,
+    cf_stripped: str,
+    normalized_text: str,
+    *,
+    settings: AppSettings | None,
+) -> bool:
+    for candidate in (raw_text, cf_stripped):
+        if API_KEY_PREFIX_RE.search(candidate):
+            return True
+        if _OUTPUT_EMBEDDED_URL_CREDS_RE.search(candidate):
+            return True
+        if _OUTPUT_KV_SECRET_RE.search(candidate):
+            return True
+        if _OUTPUT_BEARER_RE.search(candidate):
+            return True
+        for secret in collect_settings_secrets(settings):
+            if secret and secret in candidate:
+                return True
+
+    return any(
+        pattern.search(normalized_text) is not None for pattern in _OUTPUT_PROMPT_LEAK_PATTERNS
+    )
+
+
+def _normalize_currency_code(raw_token: str) -> str:
+    cleaned = raw_token.strip().lower().rstrip(".")
+    if cleaned in _CURRENCY_TOKEN_MAP:
+        return _CURRENCY_TOKEN_MAP[cleaned]
+    return raw_token.strip().upper()
+
+
+def _extract_currency_tagged_prices(normalized_text: str) -> list[tuple[Decimal, str]]:
+    extracted: list[tuple[Decimal, str]] = []
+    consumed_currency_spans: list[tuple[int, int]] = []
+
+    for match in _SUFFIX_PRICE_RE.finditer(normalized_text):
+        num_str = match.group(1).replace(",", "")
+        cur_start, cur_end = match.span("cur")
+        consumed_currency_spans.append((cur_start, cur_end))
+        try:
+            amount = Decimal(num_str)
+        except InvalidOperation:
+            continue
+        extracted.append((amount, _normalize_currency_code(match.group("cur"))))
+
+    for match in _PREFIX_PRICE_RE.finditer(normalized_text):
+        cur_start, cur_end = match.span("cur")
+        if any(s <= cur_start and cur_end <= e for s, e in consumed_currency_spans):
+            continue
+        num_str = match.group(1).replace(",", "")
+        try:
+            amount = Decimal(num_str)
+        except InvalidOperation:
+            continue
+        extracted.append((amount, _normalize_currency_code(match.group("cur"))))
+
+    return extracted
+
+
+def _has_grounded_currency_prices(
+    normalized_text: str,
+    *,
+    allowed_offers: Sequence[RankedOffer],
+    max_budget: Decimal | None,
+) -> bool:
+    mentions = _extract_currency_tagged_prices(normalized_text)
+    if not mentions:
+        return True
+
+    allowed_amounts: list[Decimal] = []
+    allowed_currencies: set[str] = set()
+    for item in allowed_offers:
+        price = item.offer.price
+        allowed_amounts.append(price)
+        allowed_amounts.append(price.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        allowed_currencies.add(item.offer.currency.value)
+
+    if max_budget is not None:
+        allowed_amounts.append(max_budget)
+        allowed_amounts.append(max_budget.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+    if not allowed_amounts:
+        return False
+
+    for amount, currency_code in mentions:
+        if allowed_currencies and currency_code not in allowed_currencies:
+            return False
+        if not any(amount == allowed for allowed in allowed_amounts):
+            return False
+    return True
+
+
+def validate_llm_output_prose(
+    text: str,
+    *,
+    mode: Literal["reply", "clarify"],
+    allowed_offers: Sequence[RankedOffer] = (),
+    max_budget: Decimal | None = None,
+    settings: AppSettings | None = None,
+) -> OutputGuardrailResult:
+    """Validate LLM-generated reply or clarify prose against URLs, leaks, and fake prices."""
+    if not text or not text.strip():
+        return OutputGuardrailResult(allowed=False, reason_code="empty_output")
+
+    if _has_disallowed_control_chars(text):
+        return OutputGuardrailResult(allowed=False, reason_code="control_characters")
+
+    cf_stripped = _strip_cf_chars(text)
+    normalized_text = _normalize_output_for_inspection(text)
+
+    if _contains_prompt_or_secret_leak(
+        text,
+        cf_stripped,
+        normalized_text,
+        settings=settings,
+    ):
+        return OutputGuardrailResult(allowed=False, reason_code="prompt_or_secret_leak")
+
+    allowed_urls = {item.offer.url.strip() for item in allowed_offers if item.offer.url.strip()}
+    if not _check_output_urls(cf_stripped, mode=mode, allowed_urls=allowed_urls):
+        return OutputGuardrailResult(allowed=False, reason_code="unverified_url")
+
+    if mode == "reply" and not _has_grounded_currency_prices(
+        normalized_text,
+        allowed_offers=allowed_offers,
+        max_budget=max_budget,
+    ):
+        return OutputGuardrailResult(allowed=False, reason_code="ungrounded_price")
+
+    return OutputGuardrailResult(allowed=True, reason_code=None)

@@ -1,7 +1,6 @@
 """Bounded LangGraph multi-turn shopping workflow orchestrating guardrails, memory, and ranking."""
 
 import logging
-import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -10,7 +9,7 @@ from typing import Any, Literal, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
 
-from commerce_ai.agent.guardrails import check_input_guardrails
+from commerce_ai.agent.guardrails import check_input_guardrails, validate_llm_output_prose
 from commerce_ai.agent.intent import extract_turn_intent
 from commerce_ai.agent.prompts import build_explanation_request
 from commerce_ai.agent.templates import (
@@ -22,13 +21,14 @@ from commerce_ai.agent.templates import (
     render_refused_message,
 )
 from commerce_ai.config.scoring import ScoringConfig
-from commerce_ai.config.settings import AppSettings, redact_url_password
+from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
 from commerce_ai.domain.errors import CatalogProviderError, LLMProviderError, SessionStoreError
 from commerce_ai.domain.models import (
     CatalogSearchResult,
     CatalogSourceMode,
     ChatTurnResult,
     CountryCode,
+    LLMCallUsage,
     ProductOffer,
     RankedOffer,
     RankingResult,
@@ -39,28 +39,22 @@ from commerce_ai.domain.models import (
     TurnAction,
     TurnStatus,
     TurnTelemetry,
+    TurnTraceRecord,
 )
-from commerce_ai.domain.ports import CatalogProvider, LLMClient, SessionRepository
+from commerce_ai.domain.ports import (
+    CatalogProvider,
+    LLMClient,
+    SessionRepository,
+    TelemetryTracer,
+)
 from commerce_ai.domain.ranking import rank_top_offers
 
 logger = logging.getLogger(__name__)
 
-_URL_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
-_KV_SECRET_RE = re.compile(
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)",
-    re.IGNORECASE,
-)
 
-
-def _scrub_log_text(text: str) -> str:
-    """Mask connection-string passwords and secret key-value tokens before logging."""
-
-    def _replace_url(match: re.Match[str]) -> str:
-        raw_url = match.group(0)
-        return redact_url_password(raw_url) or "***"
-
-    masked_urls = _URL_TOKEN_RE.sub(_replace_url, text)
-    return _KV_SECRET_RE.sub(r"\1\2***", masked_urls)
+def _scrub_log_text(text: str, *, settings: AppSettings | None = None) -> str:
+    """Mask connection-string passwords, API keys, and secret tokens before logging."""
+    return scrub_sensitive_text(text, settings=settings)
 
 
 def _append_reason(reasons: list[str], reason: str | None) -> list[str]:
@@ -70,6 +64,7 @@ def _append_reason(reasons: list[str], reason: str | None) -> list[str]:
 
 
 class _WorkflowState(TypedDict, total=False):
+    request_id: str
     raw_message: str
     session_id: str
     default_country: CountryCode
@@ -89,6 +84,7 @@ class _WorkflowState(TypedDict, total=False):
     clarification_question: str | None
     used_rule_intent_fallback: bool
     llm_calls: int
+    llm_call_usages: list[LLMCallUsage]
     degraded_reasons: list[str]
 
     missing_saved_offers_for_compare: bool
@@ -97,6 +93,7 @@ class _WorkflowState(TypedDict, total=False):
     catalog_called: bool
     catalog_cache_hit: bool
     catalog_source_mode: CatalogSourceMode | None
+    catalog_candidates_count: int
     catalog_offers: tuple[ProductOffer, ...]
     catalog_degraded: bool
 
@@ -119,12 +116,14 @@ class ShoppingAssistantWorkflow:
         session_repository: SessionRepository,
         llm_client: LLMClient | None = None,
         scoring_config: ScoringConfig | None = None,
+        telemetry_tracer: TelemetryTracer | None = None,
     ) -> None:
         self._settings = settings
         self._catalog_provider = catalog_provider
         self._session_repository = session_repository
         self._llm_client = llm_client
         self._scoring_config = scoring_config or settings.scoring
+        self._telemetry_tracer = telemetry_tracer
         self._compiled_graph = self._build_graph()
 
     @property
@@ -251,6 +250,7 @@ class ShoppingAssistantWorkflow:
             recent_turns=recent_turns,
             has_saved_offers=has_saved_offers,
             llm_client=self._llm_client,
+            settings=self._settings,
         )
 
         reasons = _append_reason(
@@ -258,6 +258,9 @@ class ShoppingAssistantWorkflow:
             intent_res.degraded_reason,
         )
         llm_calls = min(2, state.get("llm_calls", 0) + intent_res.llm_calls_used)
+        usages = list(state.get("llm_call_usages", []))
+        if intent_res.llm_usage is not None:
+            usages.append(intent_res.llm_usage)
         return {
             "action": intent_res.action,
             "active_intent": intent_res.intent,
@@ -265,6 +268,7 @@ class ShoppingAssistantWorkflow:
             "clarification_question": intent_res.clarification_question,
             "used_rule_intent_fallback": intent_res.used_rule_fallback,
             "llm_calls": llm_calls,
+            "llm_call_usages": usages,
             "degraded_reasons": reasons,
         }
 
@@ -394,6 +398,7 @@ class ShoppingAssistantWorkflow:
             "catalog_called": True,
             "catalog_cache_hit": catalog_result.cache_hit,
             "catalog_source_mode": catalog_result.source_mode,
+            "catalog_candidates_count": len(catalog_result.offers),
             "catalog_offers": catalog_result.offers,
             "catalog_degraded": False,
         }
@@ -463,6 +468,7 @@ class ShoppingAssistantWorkflow:
         action = state["action"]
         reasons = list(state.get("degraded_reasons", []))
         llm_calls = state.get("llm_calls", 0)
+        usages = list(state.get("llm_call_usages", []))
 
         if self._should_call_explain_llm(state) and self._llm_client is not None:
             request = build_explanation_request(
@@ -476,22 +482,53 @@ class ShoppingAssistantWorkflow:
             llm_calls = min(2, llm_calls + 1)
             try:
                 response = await self._llm_client.complete(request)
+                call_usage = LLMCallUsage(
+                    task_name=request.task_name,
+                    provider=response.provider,
+                    model=response.model,
+                    input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens,
+                    latency_ms=response.latency_ms,
+                    used_fallback_model=response.used_fallback_model,
+                    guardrail_fallback=False,
+                )
                 cleaned_reply = response.content.strip()
                 if cleaned_reply:
-                    return {
-                        "status": TurnStatus.OK,
-                        "reply": cleaned_reply,
-                        "used_template_summary": False,
-                        "llm_calls": llm_calls,
-                        "degraded_reasons": reasons,
-                    }
-                _append_reason(reasons, "llm_explain_empty")
+                    active_intent = state.get("active_intent")
+                    output_check = validate_llm_output_prose(
+                        cleaned_reply,
+                        mode="reply",
+                        allowed_offers=top_offers,
+                        max_budget=(
+                            active_intent.max_budget if active_intent is not None else None
+                        ),
+                        settings=self._settings,
+                    )
+                    if output_check.allowed:
+                        usages.append(call_usage)
+                        return {
+                            "status": TurnStatus.OK,
+                            "reply": cleaned_reply,
+                            "used_template_summary": False,
+                            "llm_calls": llm_calls,
+                            "llm_call_usages": usages,
+                            "degraded_reasons": reasons,
+                        }
+                    usages.append(call_usage.model_copy(update={"guardrail_fallback": True}))
+                    logger.warning(
+                        "Call #2 prose rejected by output guardrail (%s); falling back.",
+                        output_check.reason_code,
+                    )
+                    _append_reason(reasons, "llm_output_guardrail_fallback")
+                else:
+                    usages.append(call_usage)
+                    _append_reason(reasons, "llm_explain_empty")
             except LLMProviderError as exc:
                 logger.warning(
                     "Explain LLM call failed (%s, retriable=%s): %s",
                     exc.provider,
                     exc.retriable,
-                    _scrub_log_text(exc.reason or str(exc)),
+                    _scrub_log_text(exc.reason or str(exc), settings=self._settings),
                 )
                 _append_reason(reasons, f"llm_explain_error:{exc.provider}")
 
@@ -500,6 +537,7 @@ class ShoppingAssistantWorkflow:
             "reply": self._render_deterministic_summary(state),
             "used_template_summary": True,
             "llm_calls": llm_calls,
+            "llm_call_usages": usages,
             "degraded_reasons": reasons,
         }
 
@@ -574,6 +612,7 @@ class ShoppingAssistantWorkflow:
         store_override: StoreFilter | None = None,
         max_budget_override: Decimal | None = None,
         language_hint: Literal["ar", "en"] | None = None,
+        request_id: str | None = None,
     ) -> ChatTurnResult:
         """Run one bounded conversational shopping turn and return verified ChatTurnResult."""
         started = time.perf_counter()
@@ -582,7 +621,13 @@ class ShoppingAssistantWorkflow:
             if session_id is not None and session_id.strip()
             else str(uuid.uuid4())
         )
+        effective_request_id = (
+            request_id.strip()
+            if request_id is not None and request_id.strip()
+            else str(uuid.uuid4())
+        )
         initial_state: _WorkflowState = {
+            "request_id": effective_request_id,
             "raw_message": message,
             "session_id": effective_session_id,
             "default_country": default_country,
@@ -590,10 +635,12 @@ class ShoppingAssistantWorkflow:
             "max_budget_override": max_budget_override,
             "language_hint": language_hint,
             "llm_calls": 0,
+            "llm_call_usages": [],
             "degraded_reasons": [],
             "catalog_called": False,
             "catalog_cache_hit": False,
             "catalog_source_mode": None,
+            "catalog_candidates_count": 0,
             "used_rule_intent_fallback": False,
             "used_template_summary": False,
             "top_offers": [],
@@ -603,6 +650,12 @@ class ShoppingAssistantWorkflow:
         final_state = cast(_WorkflowState, await self._compiled_graph.ainvoke(initial_state))
         latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         reasons = final_state.get("degraded_reasons", [])
+        degraded_reason = "; ".join(reasons) if reasons else None
+        status = final_state["status"]
+        action = final_state["action"]
+        active_intent = final_state.get("active_intent")
+        top_offers = list(final_state.get("top_offers", []))
+        ranking_result = final_state.get("ranking_result")
 
         telemetry = TurnTelemetry(
             llm_calls=min(2, max(0, int(final_state.get("llm_calls", 0)))),
@@ -611,17 +664,56 @@ class ShoppingAssistantWorkflow:
             catalog_source_mode=final_state.get("catalog_source_mode"),
             used_rule_intent_fallback=bool(final_state.get("used_rule_intent_fallback", False)),
             used_template_summary=bool(final_state.get("used_template_summary", False)),
-            degraded_reason="; ".join(reasons) if reasons else None,
+            degraded_reason=degraded_reason,
             latency_ms=round(latency_ms, 3),
         )
 
+        if self._telemetry_tracer is not None:
+            safe_user_input = (
+                "[REDACTED_REFUSED_INPUT]" if status == TurnStatus.REFUSED else message
+            )
+            trace_record = TurnTraceRecord(
+                request_id=effective_request_id,
+                session_id=effective_session_id,
+                user_input=safe_user_input,
+                action=action,
+                status=status,
+                language=final_state["language"],
+                country=active_intent.country if active_intent is not None else default_country,
+                intent=active_intent,
+                llm_calls=tuple(final_state.get("llm_call_usages", [])),
+                catalog_called=telemetry.catalog_called,
+                catalog_cache_hit=telemetry.catalog_cache_hit,
+                catalog_source_mode=telemetry.catalog_source_mode,
+                catalog_candidates_count=int(final_state.get("catalog_candidates_count", 0)),
+                top_offers_count=len(top_offers),
+                filtered_accessories_count=(
+                    ranking_result.filtered_accessories_count if ranking_result is not None else 0
+                ),
+                filtered_outliers_count=(
+                    ranking_result.filtered_outliers_count if ranking_result is not None else 0
+                ),
+                used_rule_intent_fallback=telemetry.used_rule_intent_fallback,
+                used_template_summary=telemetry.used_template_summary,
+                degraded_reason=degraded_reason,
+                guardrail_reason_code=final_state.get("guard_reason_code"),
+                latency_ms=telemetry.latency_ms,
+            )
+            try:
+                await self._telemetry_tracer.record_chat_turn(trace_record)
+            except Exception as exc:
+                logger.warning(
+                    "Telemetry tracer failed cleanly during chat turn: %s",
+                    _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=self._settings),
+                )
+
         return ChatTurnResult(
             session_id=effective_session_id,
-            status=final_state["status"],
+            status=status,
             reply=final_state["reply"],
-            action=final_state["action"],
-            active_intent=final_state.get("active_intent"),
-            top_offers=list(final_state.get("top_offers", [])),
-            ranking_result=final_state.get("ranking_result"),
+            action=action,
+            active_intent=active_intent,
+            top_offers=top_offers,
+            ranking_result=ranking_result,
             telemetry=telemetry,
         )

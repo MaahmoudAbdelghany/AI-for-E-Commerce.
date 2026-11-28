@@ -1,0 +1,51 @@
+# Version control & CI/governance metadata
+.git
+.gitignore
+.github
+spec/
+.agents/
+infra/aws/
+CHANGELOG.md
+README.md
+
+# Environment & secret files (INV-01)
+.env
+.env*
+**/.env
+**/.env*
+*.pem
+**/*.pem
+*.key
+**/*.key
+.aws/
+**/.aws/
+
+# Python caches, virtualenvs & local SQLite databases
+__pycache__
+**/__pycache__
+*.pyc
+**/*.pyc
+*.pyo
+*.pyd
+backend/.venv
+**/.venv
+backend/commerce_ai.db*
+*.db
+**/*.db
+*.db-shm
+*.db-wal
+**/*.db-shm
+**/*.db-wal
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+backend/tests
+
+# Node / Next.js build artifacts & test files
+frontend/node_modules
+**/node_modules
+frontend/.next
+.next
+**/.next
+frontend/tests
+frontend/tsconfig.tsbuildinfo
