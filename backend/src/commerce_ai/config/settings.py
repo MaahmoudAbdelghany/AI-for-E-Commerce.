@@ -213,6 +213,8 @@ class AppSettings(BaseSettings):
         default_factory=lambda: ["http://localhost:3000"]
     )
     rate_limit_rpm: int = Field(default=60, ge=0)
+    rate_limit_key_prefix: str = "commerce_ai:rl"
+    rate_limit_redis_cooldown_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     trusted_proxy_cidrs: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["127.0.0.1/32", "::1/128"]
     )
@@ -250,7 +252,7 @@ class AppSettings(BaseSettings):
             return None if cleaned == "" else cleaned
         return value
 
-    @field_validator("database_url", "llm_primary_model", mode="before")
+    @field_validator("database_url", "llm_primary_model", "rate_limit_key_prefix", mode="before")
     @classmethod
     def _clean_required_non_empty_str(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, str):
@@ -316,6 +318,7 @@ class AppSettings(BaseSettings):
         "session_ttl_seconds",
         "session_max_turns",
         "rate_limit_rpm",
+        "rate_limit_redis_cooldown_seconds",
         "observability_mode",
         "langfuse_timeout_seconds",
         "log_json",
@@ -362,6 +365,8 @@ class AppSettings(BaseSettings):
             "session_max_turns": self.session_max_turns,
             "cors_allowed_origins": list(self.cors_allowed_origins),
             "rate_limit_rpm": self.rate_limit_rpm,
+            "rate_limit_key_prefix": self.rate_limit_key_prefix,
+            "rate_limit_redis_cooldown_seconds": self.rate_limit_redis_cooldown_seconds,
             "trusted_proxy_cidrs": list(self.trusted_proxy_cidrs),
             "observability_mode": self.observability_mode,
             "langfuse_public_key": "***" if self.langfuse_public_key is not None else None,

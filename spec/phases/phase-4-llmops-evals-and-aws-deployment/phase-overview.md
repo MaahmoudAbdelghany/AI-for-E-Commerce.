@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/4-llmops-evals-and-aws-deployment`
 - **Roadmap section**: `spec/roadmap.md` → Phase 4
 - **Execution mode**: Hybrid — **Feature 4.1** first on the phase branch, followed by **Feature 4.2** in dedicated **Feature mode** (`sdd-feature-spec` → Gate 1 → `sdd-implement` → `sdd-review` with mandatory 4-lens deep review → Gate 2) because Feature 4.2 touches `spec/sdd-profile.md` Sensitive Areas (`infra/aws/**`, `.github/workflows/**`)
-- **Status**: Approved (Gate 1) — Implementing Feature 4.1
+- **Status**: Validated & Committed (Ready to Merge)
 
 ---
 
@@ -21,7 +21,7 @@ Phase 4 completes the production-readiness pillars of the **AI for E-Commerce MV
 | Order | Roadmap ID | Folder | Mode & Gate Scope | Size | Status | Depends on |
 |:---|:---|:---|:---|:---|:---|:---|
 | 1 | **Feature 4.1** | [`spec/features/feature-401-observability-guardrails-and-evals/`](../../features/feature-401-observability-guardrails-and-evals/) | Phase 4 Gate 1 → Implement → Validate → Local Commit | Medium (5 groups) | ✅ Done | Phases 1–3 (`main` at `8ad0a66`) |
-| 2 | **Feature 4.2** | `spec/features/feature-402-containers-ci-distributed-rate-limit-and-aws/` *(planned next in Feature mode)* | Dedicated **Feature Mode** (`sdd-feature-spec` → Gate 1 → `sdd-implement` → `sdd-review` + mandatory 4-lens deep review → Gate 2) | Medium | 🆕 Pending Feature 4.1 | Feature 4.1 |
+| 2 | **Feature 4.2** | [`spec/features/feature-402-containers-ci-distributed-rate-limit-and-aws/`](../../features/feature-402-containers-ci-distributed-rate-limit-and-aws/) | Dedicated **Feature Mode** (`sdd-feature-spec` → Gate 1 → `sdd-implement` → `sdd-review` + mandatory 4-lens deep review → Gate 2) | Medium (5 groups) | ✅ Done | Feature 4.1 |
 
 ### Scope & Backlog Decisions Made During the Phase 4 Interview
 - **Split execution for Sensitive Areas**: Per `spec/sdd-profile.md`, `infra/aws/**` and `.github/workflows/**` are Sensitive Areas. The human approved executing **Feature 4.1** first, then running **Feature 4.2** under dedicated **Feature mode** with its own Gate 1, Gate 2, and mandatory 4-lens deep review before any push or merge.
@@ -113,7 +113,7 @@ flowchart LR
   - `uv run --directory backend mypy src` → *Observed*: `Success: no issues found in 49 source files` (exit `0`).
 - [x] **PI.4** — Mandatory Extra Gate (`spec/sdd-profile.md` from Feature 4.1 onward):
   - `uv run --directory backend pytest tests/evals -v` → *Observed*: `1 passed, 1 deselected, 1 warning in 2.29s` (`32/32` golden cases passed = `100%` pass rate, `0.0000` hallucination, `100%` anti-accessory & safety compliance, `max_llm_calls=2`, `max_estimated_unit_cost_usd=$0.0008090`, `mean=$0.00055984375`).
-- [ ] **PI.5** *(completed in Feature 4.2 Feature mode)* — Redis distributed rate-limiter integration (`fakeredis` + fallback), static/schema validation of Dockerfiles, `docker-compose.yml`, `.github/workflows/ci.yml`, and `infra/aws/**` templates.
+- [x] **PI.5** *(completed in Feature 4.2 Feature mode)* — Redis distributed rate-limiter integration (`fakeredis` + circuit-breaker fallback + startup recovery), static/schema/security validation of Dockerfiles, `docker-compose.yml`, `.github/workflows/ci.yml`, and `infra/aws/**` templates → *Observed*: `39 passed` targeted (`31` manifest/security/negative tests + `8` distributed rate-limit unit/integration tests), `217 passed, 2 deselected` full backend (`24.56s`), `40 passed` frontend (`15.28s`), `next build` with `.next/standalone/server.js`, `T7.1` ASGI smoke green, and 4-lens deep review resolved (`5 High` + `10 Medium` fixed and re-validated).
 
 ---
 
@@ -136,4 +136,4 @@ Stop and ask the human if: a feature stays red after 2 fix attempts, or a fix ne
 | Feature | Subagent result | Validation | Local commit | Notes |
 |:---|:---|:---|:---|:---|
 | Feature 4.1 | ✅ Implemented (`b3d4bb28`) & verified independently by orchestrator | ✅ `14 passed` targeted (`3.69s`), `tests/evals` `32/32` (`100%` pass, `0.0000` hallucination, `$0.0008090` max unit cost, `2.29s`), `178 passed, 2 deselected` full backend (`32.18s`), `40 passed` frontend (`15.27s`), `uv lock --check`, `ruff`, `mypy src` (`49` files), `T7.1` ASGI smoke (`12` JSON log lines, `pii_leaked=False`) | `feat(observability): implement Feature 4.1 LLMOps tracing, guardrails, and golden evals` | Hexagonal `TelemetryTracer` port + `NoOpTracer` + async `httpx` `LangfuseTracer`, `Decimal` pricing, secret-scrubbed `structlog` JSON logs, 3-part post-LLM output prose guardrails (`CLARIFY` & `reply`), 32-case offline golden eval gate + `@pytest.mark.live` subset; `T6.1` optional manual live smoke preserved `[ ]` |
-| Feature 4.2 | Pending Feature 4.1 (Dedicated Feature mode) | Pending | Pending | Sensitive Areas (`infra/aws/**`, `.github/workflows/**`) |
+| Feature 4.2 | ✅ Implemented via `/swarm` (`ratelimit`, `containers`, `ci-aws`, `verifier`) + 4-lens deep review (`review-security`, `review-arch`, `review-spec`, `review-tests`) | ✅ `39 passed` targeted (`14.37s`), `tests/evals` `32/32` (`2.26s`), `217 passed, 2 deselected` full backend (`24.56s`), `40 passed` frontend (`15.28s`), `uv lock --check`, `ruff`, `mypy src` (`52` files), `next build` (`.next/standalone/server.js`), `T7.1` ASGI smoke green; `T6.1` manual Docker/AWS check preserved `[ ]` | `feat(infra): implement Feature 4.2 distributed rate limit, Docker, CI, and AWS templates` | Sensitive Areas (`infra/aws/**`, `.github/workflows/**`); all 5 High & 10 Medium 4-lens deep-review findings fixed & re-verified; Gate 2 approved |

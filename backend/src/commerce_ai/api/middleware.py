@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from commerce_ai.api.errors import UnhandledExceptionMiddleware
 from commerce_ai.api.schemas import ErrorResponse
 from commerce_ai.config.settings import AppSettings
+from commerce_ai.domain.ports import RateLimiter
 
 VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$", re.ASCII)
 DEFAULT_RATE_LIMITED_PATHS: frozenset[str] = frozenset({"/api/v1/chat", "/api/v1/search"})
@@ -79,7 +80,7 @@ def extract_client_ip(
         return str(peer_ip)
 
     headers = Headers(scope=scope)
-    forwarded_for = headers.get("x-forwarded-for")
+    forwarded_for = ", ".join(headers.getlist("x-forwarded-for"))
     if forwarded_for:
         hops = [part.strip() for part in forwarded_for.split(",") if part.strip()]
         for hop in reversed(hops):
@@ -218,6 +219,10 @@ class SlidingWindowRateLimiter:
             bucket.append(now)
             return True, 0
 
+    async def aclose(self) -> None:
+        """No-op resource cleanup implementing the RateLimiter port."""
+        return None
+
 
 class SlidingWindowRateLimitMiddleware:
     """ASGI middleware enforcing per-client sliding-window limits on search and chat routes."""
@@ -232,19 +237,38 @@ class SlidingWindowRateLimitMiddleware:
         clock: Callable[[], float] | None = None,
         protected_paths: frozenset[str] = DEFAULT_RATE_LIMITED_PATHS,
         trusted_proxy_cidrs: Sequence[str] = ("127.0.0.1/32", "::1/128"),
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.app = app
         self._protected_paths = protected_paths
         self._trusted_proxies = parse_trusted_proxy_networks(trusted_proxy_cidrs)
-        self._limiter = SlidingWindowRateLimiter(
-            limit_rpm=rate_limit_rpm,
-            window_seconds=window_seconds,
-            max_clients=max_clients,
-            clock=clock,
+        self._limiter: RateLimiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else SlidingWindowRateLimiter(
+                limit_rpm=rate_limit_rpm,
+                window_seconds=window_seconds,
+                max_clients=max_clients,
+                clock=clock,
+            )
         )
 
+    def _resolve_limiter(self, scope: Scope) -> RateLimiter:
+        """Prefer dynamically wired app.state.rate_limiter while keeping direct usage intact."""
+        asgi_app = scope.get("app")
+        app_state = getattr(asgi_app, "state", None)
+        state_limiter = getattr(app_state, "rate_limiter", None)
+        if isinstance(state_limiter, RateLimiter):
+            return state_limiter
+        return self._limiter
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or self._limiter.limit_rpm <= 0:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limiter = self._resolve_limiter(scope)
+        if limiter.limit_rpm <= 0:
             await self.app(scope, receive, send)
             return
 
@@ -260,7 +284,7 @@ class SlidingWindowRateLimitMiddleware:
             return
 
         client_key = extract_client_ip(scope, trusted_proxies=self._trusted_proxies)
-        allowed, retry_after = await self._limiter.check(client_key)
+        allowed, retry_after = await limiter.check(client_key)
         if allowed:
             await self.app(scope, receive, send)
             return
@@ -288,6 +312,7 @@ def configure_middleware(
     settings: AppSettings,
     *,
     clock: Callable[[], float] | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> None:
     """Register RequestID -> CORS -> RateLimiter -> UnhandledException stack (LIFO)."""
     app.add_middleware(UnhandledExceptionMiddleware)
@@ -296,6 +321,7 @@ def configure_middleware(
         rate_limit_rpm=settings.rate_limit_rpm,
         clock=clock,
         trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
+        rate_limiter=rate_limiter,
     )
     app.add_middleware(
         CORSMiddleware,

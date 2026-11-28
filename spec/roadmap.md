@@ -35,7 +35,7 @@
 **Goal**: Instrument token cost and latency tracing, prove ranking and Arabic intent quality via an automated evaluation suite, and package the stack for low-cost AWS container deployment.
 
 - [x] **Feature 4.1**: `Langfuse` trace & token-cost integration (`TelemetryTracer` port + `httpx` ingestion + `NoOpTracer`), structured `structlog` JSON logging, post-LLM output prose guardrails (folded [Phase 2 backlog](backlog/2026-11-15-phase2-post-llm-and-distributed-rate-limit-followups.md)), and golden-dataset Arabic/English evaluation suite (`backend/src/commerce_ai/adapters/observability/`, `backend/src/commerce_ai/agent/guardrails.py`, `backend/tests/evals/`)
-- [ ] **Feature 4.2**: Multi-stage Dockerfiles, `docker-compose.yml` (`PostgreSQL` + `Redis`), Redis distributed sliding-window rate limiter + `AWS WAF` edge limits (folded [Phase 2 backlog](backlog/2026-11-15-phase2-post-llm-and-distributed-rate-limit-followups.md)), `GitHub Actions` CI workflow, and `AWS App Runner` (`eu-central-1`) + `ECS Fargate` (`me-central-1`) deployment templates & handover runbook (`infra/`, `docker-compose.yml`, `.github/workflows/ci.yml`) — *executes in dedicated Feature mode (Sensitive Areas)*
+- [x] **Feature 4.2**: Multi-stage Dockerfiles, `docker-compose.yml` (`PostgreSQL` + `Redis`), Redis distributed sliding-window rate limiter + `AWS WAF` edge limits (folded [Phase 2 backlog](backlog/2026-11-15-phase2-post-llm-and-distributed-rate-limit-followups.md)), `GitHub Actions` CI workflow, and `AWS App Runner` (`eu-central-1`) + `ECS Fargate` (`me-central-1`) deployment templates & handover runbook (`infra/`, `docker-compose.yml`, `.github/workflows/ci.yml`) — *executes in dedicated Feature mode (Sensitive Areas)*
 
 ---
 

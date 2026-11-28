@@ -1,4 +1,4 @@
-"""Pure hexagonal domain ports for catalog, cache, LLM, and session persistence."""
+"""Pure hexagonal domain ports for catalog, cache, LLM, session, telemetry, and rate limiting."""
 
 from typing import Protocol, runtime_checkable
 
@@ -79,4 +79,22 @@ class TelemetryTracer(Protocol):
 
     async def aclose(self) -> None:
         """Release any underlying transport resources cleanly."""
+        ...
+
+
+@runtime_checkable
+class RateLimiter(Protocol):
+    """Abstract asynchronous per-client sliding-window rate-limiter port."""
+
+    @property
+    def limit_rpm(self) -> int:
+        """Return configured requests-per-minute limit (0 disables limiting)."""
+        ...
+
+    async def check(self, client_key: str) -> tuple[bool, int]:
+        """Record a request if under limit; return (allowed, retry_after_seconds)."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying connection or transport resources cleanly."""
         ...

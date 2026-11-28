@@ -1,0 +1,35 @@
+# Declarative AWS App Runner Frontend Service Descriptor (eu-central-1)
+# Next.js standalone runtime resolves BACKEND_API_URL dynamically with zero build-time secrets.
+version: "1.0"
+region: eu-central-1
+service:
+  name: commerce-ai-production-frontend
+  image:
+    repositoryType: ECR
+    identifier: "<ACCOUNT_ID>.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-production-frontend:<GIT_SHA>"
+    port: 3000
+  instance:
+    cpu: "1 vCPU"
+    memory: "2 GB"
+    instanceRoleArn: "arn:aws:iam::<ACCOUNT_ID>:role/commerce-ai-production-apprunner-frontend-instance"
+  autoScaling:
+    minSize: 1
+    maxSize: 5
+    maxConcurrency: 100
+  healthCheck:
+    protocol: HTTP
+    path: /
+    intervalSeconds: 10
+    timeoutSeconds: 5
+    healthyThreshold: 1
+    unhealthyThreshold: 5
+  network:
+    egressType: VPC
+    isPubliclyAccessible: true
+  runtimeEnvironmentVariables:
+    NODE_ENV: production
+    HOSTNAME: "0.0.0.0"
+    PORT: "3000"
+    BACKEND_API_URL: "https://<BACKEND_VPC_INGRESS_DOMAIN>"
+    TRUST_PROXY_HEADERS: "true"
+  runtimeEnvironmentSecrets: {}
