@@ -8,6 +8,8 @@ __pycache__/
 *.py[cod]
 .venv/
 *.db
+*.db-shm
+*.db-wal
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
