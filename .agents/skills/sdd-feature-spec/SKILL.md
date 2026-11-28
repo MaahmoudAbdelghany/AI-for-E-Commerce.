@@ -1,11 +1,11 @@
 ---
 name: sdd-feature-spec
-description: FEATURE MODE planning in Spec-Driven Development for any project, for a single feature. Phase mode (sdd-phase) is the default; use this skill when the user explicitly wants one feature ("spec feature X.Y", "small feature", "one feature at a time"), for sensitive areas listed in spec/sdd-profile.md, or for a small ad-hoc idea. sdd-phase also reuses its Step 6 quality rules. Runs the clean-slate check, estimates size, interviews the human with 3-6 questions (each with a recommended answer), writes plan.md, requirements.md and validation.md, then stops at Gate 1. Never writes application code.
+description: FEATURE MODE planning in Spec-Driven Development for any project, for a single feature. Phase mode (sdd-phase) is the default; use this skill only when the user explicitly wants one feature ("spec feature X.Y", "small feature", "one feature at a time", "feature mode") or for a small ad-hoc idea. Sensitive areas stay in phase mode unless the user asks. sdd-phase also reuses its Step 6 quality rules. Runs the clean-slate check, estimates size, interviews the human with 3-6 questions (each with a recommended answer), writes plan.md, requirements.md and validation.md, then stops at Gate 1. Never writes application code.
 ---
 
 # sdd-feature-spec — Plan a Feature (ends at Gate 1)
 
-Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE). Templates are in `.agents/skills/sdd-conventions/templates/`.
+Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE). Templates are in `sdd-conventions/templates/`.
 
 > The agent is the muscle; the spec is the brain. This skill produces the brain and never writes application code.
 

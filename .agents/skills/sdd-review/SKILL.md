@@ -1,6 +1,6 @@
 ---
 name: sdd-review
-description: Post-validation review gate in Spec-Driven Development for any project (feature mode). Use after sdd-validation execute mode, or when the user asks to "review the feature", "deep review", or "check before commit". Reads validation evidence, inspects the git diff against the 5 core questions, optionally runs a parallel deep review with subagents (lenses from spec/sdd-profile.md), writes review.md, and stops at Gate 2. After approval, commits, runs sdd-changelog, pushes, and stops at Gate 3. sdd-phase reuses its 5 questions and deep review at phase level.
+description: OPTIONAL post-validation review in Spec-Driven Development for any project. Not part of the default phase workflow (sdd-phase has no review step; launch-review runs after all phases). Use only in feature mode or when the user explicitly asks to "review the feature", "deep review", or "check before commit". Reads validation evidence, inspects the git diff against the 5 core questions, optionally runs a parallel deep review with subagents (lenses from spec/sdd-profile.md), writes review.md, and stops at Gate 2. After approval, commits, runs sdd-changelog, pushes, and stops at Gate 3.
 ---
 
 # sdd-review — Review, Gate 2, Commit, Gate 3
@@ -24,7 +24,7 @@ Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` 
 Also check **spec sync**: every changed file appears in `plan.md` "Expected Files", and every spec item has code.
 
 ## Step 3 — Deep Review (conditional)
-Run it when: the feature is Medium/Big; it touches PROFILE "Sensitive Areas"; it is the last feature of a phase; or the human asks.
+Run it when: the human asks, or (in feature mode) the feature is Medium/Big or touches PROFILE "Sensitive Areas".
 Launch **parallel read-only subagents**, one per PROFILE "Deep Review Lenses" item (default: Security & privacy · Architecture & invariants · Spec drift · Test quality). Give each the feature folder, the diff summary, and its lens. Each returns `severity · file:line · issue · suggested fix`. Fix high and medium (spec first if intent changes); low → fix, `sdd-research-backlog`, or accept with a reason.
 
 ## Step 4 — `review.md` and Loop

@@ -17,7 +17,7 @@
 | Lint & Type check (frontend) | `npm --prefix frontend run lint && npm --prefix frontend run typecheck` `(confirmed — verified Phase 3; Windows PowerShell Restricted ExecutionPolicy invokes npm.cmd)` |
 | Build (frontend) | `npm --prefix frontend run build` `(confirmed — verified Phase 3; Windows PowerShell Restricted ExecutionPolicy invokes npm.cmd)` |
 | Run app (manual checks) | Backend: `uv run --directory backend uvicorn commerce_ai.main:app --reload --port 8000` `(confirmed — ASGI smoke T7.1, Phase 2)`; `npm --prefix frontend run dev` `(confirmed — verified Phase 3; Windows PowerShell Restricted ExecutionPolicy invokes npm.cmd)`; `docker compose up --build` `(unverified — greenfield target, Feature 4.2)` |
-| Extra gates (evals, e2e, security scans) | `uv run --directory backend pytest tests/evals -v` (mandatory from Feature 4.1 onward) `(unverified — greenfield target)` |
+| Extra gates (evals, e2e, security scans) | `uv run --directory backend pytest tests/evals -v` (mandatory from Feature 4.1 onward) `(confirmed — verified Phase 4)` |
 
 ## Main Branch & Remote
 - Main branch: `main` `(discovered)`
@@ -27,12 +27,12 @@
 ## Execution Mode
 - Default: `phase` `(confirmed)`
 
-## Sensitive Areas (force feature mode + mandatory deep review)
+## Sensitive Areas (stay in phase mode; flagged with a warning in the architecture explanation and build summary; checked hard in launch-review)
 - Cloud IAM, deployment secrets, and CI/CD pipelines (`infra/aws/**`, `.github/workflows/**`) `(confirmed)`
 - Security boundaries, prompt-injection guardrails, and any future tenant authentication or database migrations (`backend/src/commerce_ai/config/security*`, `backend/migrations/**`) `(confirmed)`
 
 ## Deep Review Lenses
-Four parallel read-only subagents:
+Used only when `sdd-review` runs (explicit request or feature mode). Four parallel read-only subagents:
 1. `Security & Governance (OWASP Top 10 for LLMs, prompt injection, secret leakage, INV-01 & INV-09)`
 2. `Architecture, Scalability & Cost Control (Hexagonal boundaries INV-02, deterministic math INV-03, <= 2 LLM calls INV-04, zero hallucination INV-05)`
 3. `Spec Drift (requirements <-> validation <-> code <-> roadmap <-> OpenAPI contracts)`
@@ -56,3 +56,15 @@ Four parallel read-only subagents:
 
 ## Changelog
 - File: `CHANGELOG.md` · Audience: `Product owners, enterprise stakeholders, and developers` · Title line: `AI for E-Commerce — Changelog`
+
+## Launch Review (read by `launch-review`)
+- Target markets: Egypt (`EG`, `EGP`), Saudi Arabia (`SA`, `SAR`), United Arab Emirates (`AE`, `AED`) on Noon and Amazon `(from mission.md)`
+- Supported languages / dialects: Egyptian Arabic, Gulf Arabic, Modern Standard Arabic, English, mixed AR/EN `(from mission.md)`
+- Applicable data-protection laws: Egypt PDPL (Law 151/2020), Saudi PDPL, UAE PDPL (Federal Decree-Law 45/2021), GDPR if EU users *(not legal advice; recommend local counsel)*
+- Failure-drill targets (dependencies to break): primary LLM, fallback LLM, Search/Shopping SERP provider, `Redis` cache, `PostgreSQL` session store `(from tech.md)`
+- Scenario examples (input → expected):
+  - `عايز سماعة بلوتوث أنكر من نون مصر` → 3 Anker earbuds, Noon EG, EGP
+  - `أبي جوال سامسونج تحت ١٥٠٠ ريال` → Samsung phones ≤ 1500 SAR, no cases
+  - `هات حاجة أرخص شوية` → cheaper set, same product
+  - `iPhone 15` → phones, not cases
+  - `اكتبلي مقال عن الفضاء` → polite refusal

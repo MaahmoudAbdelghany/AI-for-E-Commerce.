@@ -8,7 +8,7 @@ description: Implements an approved feature spec in Spec-Driven Development for 
 Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE).
 
 ## Preconditions (stop if any fail)
-- The feature spec exists and was explicitly approved (Gate 1, or Phase Gate 1).
+- The feature spec exists and was explicitly approved (feature-mode Gate 1, or phase-mode STOP 1 architecture review).
 - The correct `phase/<N>-<slug>` branch is checked out.
 - The working tree contains only expected changes.
 
@@ -33,7 +33,7 @@ Never leave code that the spec doesn't describe, or spec items that were silentl
 ## Step 4 — Validate (and Review)
 1. Run `sdd-validation` **execute mode**.
 2. **Feature mode** → `sdd-review` (ends at Gate 2).
-   **Phase-mode subagent** → skip review and return the report to the orchestrator. If still red after 2 fix attempts, or an intent/scope/invariant change is needed, stop and report.
+   **Phase-mode subagent** → no review; return the report (including a 2–4 line "what and why" summary) to the orchestrator. If still red after 2 fix attempts, or an intent/scope/invariant change is needed, stop and report.
 
 ## Step 5 — Report (conversation language)
 What was done per group and why (R-IDs), spec changes, and the manual checks the human must run (exact commands). No commit, push, or roadmap tick here.

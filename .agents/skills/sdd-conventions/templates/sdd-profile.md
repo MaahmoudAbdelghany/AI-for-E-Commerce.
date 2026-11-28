@@ -24,12 +24,12 @@
 ## Execution Mode
 - Default: `phase` | `feature`
 
-## Sensitive Areas (force feature mode + mandatory deep review)
+## Sensitive Areas (stay in phase mode; flagged with a warning in the architecture explanation and build summary; checked hard in launch-review)
 - `<e.g. auth / payments / DB schema & migrations / PII / booking writes / state machine>`
 - Paths: `<e.g. src/auth/**, prisma/schema.prisma>`
 
 ## Deep Review Lenses
-Four parallel read-only subagents (adapt to the project):
+Used only when `sdd-review` runs (explicit request or feature mode). Four parallel read-only subagents (adapt to the project):
 1. `<Security & privacy — e.g. OWASP, secrets, PII handling>`
 2. `<Architecture & tech.md invariants>`
 3. `Spec drift (requirements ↔ validation ↔ code ↔ roadmap ↔ docs)`
@@ -48,4 +48,12 @@ Four parallel read-only subagents (adapt to the project):
 
 ## Changelog
 - File: `CHANGELOG.md` · Audience: `<stakeholders>` · Title line: `<product name>`
+
+## Launch Review (read by `launch-review`)
+- Target markets: `<e.g. EG, SA, AE>`
+- Supported languages / dialects: `<e.g. Egyptian Arabic, Gulf Arabic, MSA, English>`
+- Applicable data-protection laws: `<e.g. GDPR · local PDPL per market>` *(not legal advice)*
+- Failure-drill targets (dependencies to break): `<e.g. primary LLM, fallback LLM, search provider, Redis, PostgreSQL>`
+- Scenario examples (input → expected):
+  - `<request in market language>` → `<expected result>`
 

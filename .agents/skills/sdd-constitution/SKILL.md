@@ -36,11 +36,15 @@ Only what the code can't tell you: mission tone, audience, problem, out-of-scope
 
 Also create `spec/backlog/README.md` (an empty index table). Don't add extra documents unless asked.
 
+## Step 3.5 — Optional War Room (🛑 ask first)
+After the draft is written and before the self-check, **always ask** whether to stress-test the draft with the `devils-advocate` skill, with a recommendation based on project size and risk. If accepted, run up to three sessions, **one per turn with a stop after each**: (1) Mission & Scope, (2) Tech, Architecture & Invariants, (3) Roadmap. Save each Maestro decision to `spec/decisions/NNNN-constitution-<slug>.md` and the full dialogue next to it as `...-transcript.md`. **Propose** edits to the drafted files and apply them only after the human approves. Details: [references/war-room.md](references/war-room.md).
+
 ## Step 4 — Self-Check
 - [ ] The stack and commands match the repo (or the human's choices); every profile command was run once, or marked unverified.
 - [ ] Invariants are concrete and verifiable.
 - [ ] The next roadmap item is small, with clear prerequisites.
 - [ ] Facts vs assumptions are marked; assumptions are listed for the human.
+- [ ] If the war room ran: every decision record has a status, and approved edits are applied consistently across files.
 
 ## Step 5 — 🛑 Human Review
 Present a summary, assumptions, and open questions (conversation language). Apply corrections through the agent, keeping all the files consistent. After approval: commit `docs(spec): establish project constitution`, and ask before merging. Next: `sdd-phase` (default) or `sdd-feature-spec`.
