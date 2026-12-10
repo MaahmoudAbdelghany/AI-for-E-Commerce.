@@ -1,9 +1,9 @@
 # AI System Design — AI for E-Commerce
 
-> **Status**: Draft v1 (derived from a `/grill-me` design interview, 2026-11-22)
+> **Status**: v1.1 (derived from `/grill-me` design interview 2026-11-22; updated with implementation decisions 2026-12-09)
 > **Framework**: *AI System Design* companion guide (Codebasics) — Requirements & Estimation → 11 Building Blocks → Complete Architecture → Pre-Launch Checklist.
 > **Complements**: [`mission.md`](mission.md) (what/why), [`tech.md`](tech.md) (stack & invariants), [`architecture.md`](architecture.md) (current HLD & ADRs), [`roadmap.md`](roadmap.md).
-> **Scope rule**: This document is the **target production design** plus a **gap analysis** against the code as of Feature 4.1 (Feature 4.2 pending Gate 2). It does **not** change the roadmap or code; gaps are proposed as a post-MVP phase in §7.
+> **Scope rule**: This document is the **target production design** plus a **gap analysis** against the MVP baseline (Phases 1–4). Gaps `G1`–`G11` are scheduled in `roadmap.md` as **Phase 5** and **Phase 6**; `G12` remains in the Post-MVP Expansion Horizon. The `v0.1.0-rc1` launch review is paused until Phases 5–6 complete.
 
 ---
 
@@ -25,7 +25,7 @@
 |:---|:---|:---|
 | Scale | 10,000 daily users × 5 messages; normal peak ×10; sale-season peak ×20 of normal peak | Interview D3 |
 | Latency | P95 ≤ 3.0 s on cache miss; P95 ≤ 300 ms on cache hit | `mission.md` §4 |
-| Availability | 99.9 % monthly (≈ 43 min downtime) — *proposed, confirm* | Guide default (§8 open question) |
+| Availability | 99.9 % monthly for GA (configurable templates; closed beta runs at 99.5 % with 1 instance) | `D16` (confirmed) |
 | Unit cost | ≤ \$0.002 LLM + search per uncached query; near-zero on cache hit | `mission.md` §4 |
 | Safety | 0 % hallucinated prices/links (`INV-05`); no payment/PII stored (`INV-09`); no session cross-reads | `tech.md` |
 | Quality | ≥ 90 % golden-eval pass rate (relevance + anti-accessory) | `mission.md` §6 |
@@ -65,7 +65,7 @@ Each block lists: **Current state → Target design → Decision**.
 ### 3.1 Authentication & Authorization (API gateway + identity)
 - **Current**: No user accounts (by mission scope). `session_id` is **supplied by the client** (`api/schemas.py`) — a guessed/leaked ID could read another shopper's conversation history (guide Q12 risk). Rate limits are keyed by client IP.
 - **Target**:
-  - **B2C — server-signed anonymous sessions**: `POST /api/v1/chat` without a session issues a random 128-bit ID wrapped in an HMAC-signed token (`HttpOnly`, `Secure`, `SameSite=Lax` cookie set by the Next.js proxy). The backend **never trusts a raw client `session_id`**; it verifies the signature and derives the session key server-side. Signing key lives in AWS Secrets Manager (`INV-01`).
+  - **B2C — server-signed anonymous sessions**: Backend issues and HMAC-signs a random 128-bit session token (`INV-01` signing key in Secrets Manager / env). The `Next.js` proxy stores the per-market session map in a single `HttpOnly`, `Secure`, `SameSite=Lax` cookie so client JS never reads the token; API clients pass the signed token in a request header. Raw client `session_id` is removed from `POST /api/v1/chat` and invalid/unsigned tokens fail with `HTTP 401` (`D19`, `D20`).
   - **B2B (target, not implemented now)**: per-tenant API keys (hashed at rest, prefix-identifiable) sent as `Authorization: Bearer`. The key resolves to a `TenantContext` (allowed markets/stores, catalog provider, scoring profile, quotas). Tenant identity is injected **server-side into ports** (`CatalogProvider`, scoring config) — never passed through the LLM prompt.
 - **Decision D4**: Signed anonymous sessions for B2C + per-tenant API keys for B2B (target design only).
 
@@ -73,8 +73,8 @@ Each block lists: **Current state → Target design → Decision**.
 - **Current**: Redis distributed sliding window **60 RPM per client IP** (Feature 4.2) + **AWS WAF 300 req / 5 min** on `/api/v1/*`. No daily quota, no spend ceiling.
 - **Target** (three layers):
   1. **Edge**: AWS WAF rate rule + managed rule sets (exists).
-  2. **Per-session daily quota**: **150 messages / session / day** (Redis `INCR` + TTL to next UTC midnight, keyed by the *signed* session ID; per-tenant quotas for B2B).
-  3. **Global daily LLM spend cap** (e.g. **\$40 / day**, configurable): spend accumulated from token-cost telemetry into a Redis counter. When exceeded, the router **switches to the Tier-0 rule-based path** (rule parser + template summary) — the product keeps working, only with reduced language understanding.
+  2. **Per-session & per-IP daily quotas**: **150 messages / session / day** (keyed by signed session ID) plus **500 messages / IP / day** against cookie-reset abuse (both configurable via Redis `INCR` + UTC-midnight TTL). If Redis is unavailable, quotas fail open using a local in-memory fallback counter (`D18`, `D22`).
+  3. **Global daily spend cap**: configurable ceiling covering **both LLM + Serper search spend** (**\$40 / day** GA, **\$5 / day** closed-beta default). When exceeded—or if Redis is unavailable (fail-closed for spend cap, with monitoring alert)—the router switches to **Tier-0 rules + L1/L2 cache only** (no Serper/LLM calls); cache misses return an honest localized degraded message with zero fabricated offers (`D17`, `D22`).
   - **User experience at limit**: HTTP 429 with `Retry-After` and a clear localized message, e.g. *"وصلت للحد اليومي من الرسائل، جرّب تاني بكرة"*; spend-cap mode shows a subtle degraded banner instead of an error.
 - **Decision D5**: Add per-session daily quota + global spend cap with rule-based fallback and clear Arabic messaging.
 
@@ -148,7 +148,7 @@ Each block lists: **Current state → Target design → Decision**.
   | Catalog fetch (cache miss) | ≤ 1.0 s, **1 retry only if budget remains** |
   | Ranking + output guardrails + template | ≤ 20 ms |
   - Each stage receives `min(stage_cap, deadline − now)`.
-  - **Per-provider circuit breakers** (Gemini, Groq, Serper): open after 5 consecutive failures or ≥ 50 % errors in a 30 s window; stay open 30 s; half-open single probe. Open breaker = skip provider instantly.
+  - **Per-container circuit breakers** (Gemini, Groq, Serper): stored in-memory per container (fast, zero Redis dependency) — open after 5 consecutive failures or ≥ 50 % errors in a 30 s window; stay open 30 s; half-open single probe. Open breaker = skip provider instantly (`D21`).
   - **No retries for LLMs** (fallback chain instead); **one retry for Serper** within budget.
   - Degraded responses stay honest (`INV-08`): partial verified offers + status banner; never fabricated items.
   - Fallback LLM must pass the same golden eval set (§3.11).
@@ -160,7 +160,7 @@ Each block lists: **Current state → Target design → Decision**.
   - **Streaming (SSE)**: new `POST /api/v1/chat/stream` emitting events `intent` → `offers` (Top-3 cards) → `summary` → `done` / `error`; existing `/api/v1/chat` remains for API clients. Cards render before the summary → lower perceived latency.
   - **Distributed single-flight**: extend in-process single-flight with a Redis `SET NX PX=3000` lock per `catalog_cache_key`, so concurrent identical intents across all containers trigger **one** Serper call (thundering-herd protection on sale day).
   - **No message queue**: there are no long-running multi-step tasks; everything stays on the synchronous fast path.
-  - **Pre-sale playbook**: enable `SALE_MODE` (shorter TTL), **warm L1 cache** with top-N searched intents per market from logs, raise/pre-book Gemini + Serper quotas, verify Groq fallback capacity, run a load test at 120 req/s.
+  - **Pre-sale playbook**: enable `SALE_MODE` (shorter TTL), **warm L1 cache** with top-N searched intents per market from logs, raise/pre-book Gemini + Serper quotas, verify Groq fallback capacity, and verify with a local mock-provider load test at 120 req/s (`k6` or `Locust`; live AWS deployment and live load testing remain manual human-approved steps, `D23`).
 - **Decision D12**: Autoscale 2–10, SSE streaming, distributed single-flight, no queue, pre-season cache warming.
 
 ### 3.10 Observability & Monitoring
@@ -177,14 +177,14 @@ Each block lists: **Current state → Target design → Decision**.
     | Cost | Daily spend > 80 % of cap |
     | Dependencies | Any circuit breaker open |
   - **Rollback trigger**: within 30 min after a deploy, P95 > 4 s **or** degraded > 10 % → roll back to the previous image.
-  - **User feedback**: 👍/👎 buttons on each assistant answer (`POST /api/v1/feedback` with request ID; no free-text PII).
+  - **User feedback**: 👍/👎 buttons on each assistant answer (`POST /api/v1/feedback` with request ID; no free-text PII), recorded as a trace score in Langfuse + `structlog` without adding new PostgreSQL tables or migrations (`D25`).
 - **Decision D13**: CloudWatch + Langfuse dashboard, five alerts, rollback trigger, thumbs feedback.
 
 ### 3.11 Evals & Safe Releases
 - **Current**: Offline golden Arabic/English dataset (`backend/tests/evals/`) with `FakeLLMClient` gating merges in CI.
 - **Target**:
   - **Versioned prompts & scoring profiles**: `PROMPT_VERSION` and `SCORING_VERSION` constants (logged in traces, embedded in cache keys).
-  - **Weekly live eval** (scheduled workflow, `@pytest.mark.live`) against the **real primary and fallback models**; gate = **≥ 90 % pass**; failure blocks the next prompt/model change and alerts the team. Live runs stay outside the default offline suite (`INV-07`).
+  - **Weekly live eval** (scheduled + manual `workflow_dispatch`, `@pytest.mark.live`) against the **real primary and fallback models** with a per-run case cap to bound spend; skips gracefully if provider secrets are absent; gate = **≥ 90 % pass** (`INV-07`, `D24`).
   - **Gradual rollout**: ECS Fargate rolling/blue-green with health-gated cut-over; App Runner rollback by redeploying the previous immutable image tag. Rollback stays one command.
   - **Feedback loop**: 👎-rated traces are reviewed weekly and turned into new golden cases.
 - **Decision D14**: Versioned prompts/weights, weekly live eval gate ≥ 90 %, gradual rollout + instant rollback, 👎 → new eval cases.
@@ -275,6 +275,18 @@ Message: *"عايز سماعة بلوتوث أنكر من نون مصر بأرخ
 | D13 | CloudWatch + Langfuse dashboard, five alerts, rollback trigger, 👍/👎 feedback | Interview Q13 |
 | D14 | Versioned prompts/weights, weekly live eval gate ≥ 90 %, gradual rollout, 👎 → eval cases | Interview Q14 |
 | D15 | Gaps tracked in this document only; proposed post-MVP phase; no roadmap/code edits now | Interview Q15 |
+| D16 | Availability target: 99.9 % GA (configurable templates); closed beta runs at 99.5 % / 1 instance | Interview 2026-12-09 |
+| D17 | Daily spend cap covers LLM + search: \$40/day GA, \$5/day closed-beta default; cache-only degraded fallback when exceeded | Interview 2026-12-09 |
+| D18 | Daily quotas: 150 msgs/session/day + 500 msgs/IP/day (both configurable) | Interview 2026-12-09 |
+| D19 | Signed sessions: backend HMAC signing, Next.js `HttpOnly` per-market cookie map, header token for API clients | Interview 2026-12-09 |
+| D20 | Remove raw `session_id` from `POST /api/v1/chat`; reject invalid/unsigned tokens with `HTTP 401` | Interview 2026-12-09 |
+| D21 | Per-provider circuit breakers stored in-memory per container | Interview 2026-12-09 |
+| D22 | Redis outage policy: quotas fail-open (local fallback counter), spend cap fails-closed (Tier-0 + cache only + alert) | Interview 2026-12-09 |
+| D23 | Infra & 120 req/s load test: templates + local mock-provider script (`k6`/`Locust`) in repo; live AWS deploy/test manual with approval | Interview 2026-12-09 |
+| D24 | Live eval workflow: weekly + manual dispatch, skips gracefully without secrets, capped cases per run | Interview 2026-12-09 |
+| D25 | Thumbs 👍/👎 feedback logged as Langfuse trace score + `structlog` (no new DB table/migrations) | Interview 2026-12-09 |
+| D26 | Schedule `G1`–`G11` across Phase 5 (security/cost/reliability) and Phase 6 (performance/ops); keep `G12` post-MVP | Interview 2026-12-09 |
+| D27 | Pause `v0.1.0-rc1` launch review until Phases 5–6 complete, then re-run on a new RC | Interview 2026-12-09 |
 
 ---
 
@@ -316,19 +328,21 @@ Message: *"عايز سماعة بلوتوث أنكر من نون مصر بأرخ
 | G11 | Distributed single-flight, autoscaling 2–10 config, cache warming, load test at 120 req/s | 09 | **Low** | Needed before the first sale season, not day one |
 | G12 | B2B per-tenant API keys, quotas, scoring profiles | 01 | **Low** | Target design; only when the first tenant signs |
 
-### 7.2 Proposed phase (for `sdd-replan` mode B — not yet scheduled)
-**Phase 5 — Production Hardening per AI System Design** *(proposal)*
-- **Feature 5.1 — Identity, Quotas & Cost Ceiling** (G1, G2) — *Sensitive area → Feature mode*
-- **Feature 5.2 — Scope Guardrail, Tier-0 Router & Deadline-Budget Model Gateway** (G3, G4, G5)
-- **Feature 5.3 — Response/Prompt Caching, Freshness & SSE Streaming** (G6, G7, G8)
-- **Feature 5.4 — Dashboards, Alerts, Feedback & Live Eval Gate** (G9, G10)
-- **Feature 5.5 — Sale-Day Readiness: distributed single-flight, autoscaling, cache warming, load test** (G11)
-- G12 stays in the Post-MVP Expansion Horizon (B2B).
+### 7.2 Scheduled hardening phases (in `spec/roadmap.md`)
+**Phase 5 — Security, Cost Controls & Reliability Hardening**
+- **Feature 5.1** — Signed anonymous sessions (cookie map + header, remove raw `session_id` → `401`), per-session/per-IP quotas, and global daily spend cap (`G1`, `G2`) — *Sensitive area*
+- **Feature 5.2** — Scope guardrail + "Never Say" list, Tier-0 router + template summary default, and 3 s deadline budget + per-container circuit breakers (`G3`, `G4`, `G5`)
+
+**Phase 6 — Performance, Streaming & Production Operations**
+- **Feature 6.1** — L2/L3 caching, versioned keys, `SALE_MODE` TTL + "last updated", and SSE streaming (`G6`, `G7`, `G8`)
+- **Feature 6.2** — Thumbs feedback (Langfuse + `structlog`), CloudWatch dashboard/alerts/rollback runbook, and weekly/manual live eval workflow (`G9`, `G10`) — *Sensitive area*
+- **Feature 6.3** — Distributed single-flight, configurable autoscaling templates, cache warming script, and local mock-provider 120 req/s load test (`G11`)
+- `G12` stays in the Post-MVP Expansion Horizon (B2B).
 
 ---
 
-## 8. Open Questions
-1. **Availability target**: confirm 99.9 % monthly (requires ≥ 2 instances across AZs and managed Redis/PostgreSQL with Multi-AZ) vs 99.5 % for a cheaper MVP.
-2. **Daily spend cap value**: \$40/day proposed (≈ 1.5× expected LLM spend) — confirm.
-3. **Session quota value**: 150 messages/session/day proposed — confirm against anonymous-session reset abuse (combine with per-IP daily ceiling if needed).
-4. **Weekly live eval secrets**: scheduled workflow needs provider API keys in GitHub secrets — falls under `.github/workflows/**` Sensitive Area governance.
+## 8. Open Questions (Resolved)
+1. **Availability target**: **Resolved (`D16`)** — 99.9 % monthly for GA via configurable templates (`min 2–10`, Multi-AZ); closed beta defaults to 99.5 % with 1 instance.
+2. **Daily spend cap value**: **Resolved (`D17`, `D22`)** — \$40/day GA, \$5/day closed-beta default, covering both LLM + search; cache-only degraded fallback on breach or Redis outage.
+3. **Session quota value**: **Resolved (`D18`)** — 150 messages/session/day paired with 500 messages/IP/day against session-reset abuse.
+4. **Weekly live eval secrets**: **Resolved (`D24`)** — weekly + manual workflow skips gracefully when provider secrets are missing, caps cases per run, and keys are added manually by the project owner.
