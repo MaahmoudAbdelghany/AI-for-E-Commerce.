@@ -8,6 +8,7 @@ from commerce_ai.adapters.catalog.serper_provider import SerperShoppingProvider
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CatalogProviderError
 from commerce_ai.domain.ports import CacheStore, CatalogProvider
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 
 def create_catalog_provider(
@@ -15,10 +16,12 @@ def create_catalog_provider(
     *,
     cache: CacheStore | None = None,
     http_client: httpx.AsyncClient | None = None,
+    circuit_breakers: CircuitBreakerRegistry | None = None,
 ) -> CatalogProvider:
     """Resolve SeedCatalogProvider or SerperShoppingProvider and optionally wrap with cache."""
     api_key = settings.serper_api_key
     has_api_key = api_key is not None and bool(api_key.get_secret_value().strip())
+    serper_breaker = circuit_breakers.get("serper") if circuit_breakers is not None else None
 
     provider: CatalogProvider
     if settings.catalog_mode == "seed":
@@ -33,6 +36,8 @@ def create_catalog_provider(
         provider = SerperShoppingProvider(
             api_key=api_key,
             timeout_seconds=settings.serper_timeout_seconds,
+            max_retries=settings.serper_max_retries,
+            circuit_breaker=serper_breaker,
             client=http_client,
         )
     elif settings.catalog_mode == "auto":
@@ -40,6 +45,8 @@ def create_catalog_provider(
             provider = SerperShoppingProvider(
                 api_key=api_key,
                 timeout_seconds=settings.serper_timeout_seconds,
+                max_retries=settings.serper_max_retries,
+                circuit_breaker=serper_breaker,
                 client=http_client,
             )
         else:

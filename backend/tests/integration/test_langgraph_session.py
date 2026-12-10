@@ -21,6 +21,7 @@ from commerce_ai.domain.models import (
     CurrencyCode,
     LLMRequest,
     SearchIntent,
+    StoreFilter,
     TurnAction,
     TurnStatus,
 )
@@ -69,22 +70,15 @@ async def test_multiturn_search_refine_compare_and_guardrail_sqlite(tmp_path: Pa
 
     llm = FakeLLMClient(
         responses=[
-            # Turn 1: Call #1 + Call #2
+            # Turn 1: Call #1 + Call #2 (Turns 2, 3, and 4 intent steps resolve via Tier-0)
             (
                 '{"action": "search", "query": "سماعة بلوتوث أنكر", '
                 '"country": "EG", "store": "both", "is_new_product": true, "language": "ar"}'
             ),
             "أفضل سماعة بلوتوث أنكر في مصر هي Soundcore R50i بسعر 1199.00 EGP.",
-            # Turn 2: Call #1 only (cache hit skips Call #2)
-            '{"action": "search", "max_budget": 2000, "is_new_product": false, "language": "ar"}',
-            # Turn 3: Call #1 + Call #2 (country switch SA -> cache miss)
-            (
-                '{"action": "search", "country": "SA", "max_budget": null, '
-                '"is_new_product": false, "language": "ar"}'
-            ),
+            # Turn 3: Call #2 prose (country switch SA -> cache miss under explain_mode="auto")
             "أفضل عروض سماعة أنكر في السعودية تبدأ من 89.00 SAR.",
-            # Turn 4: Call #1 + Call #2 (compare saved)
-            '{"action": "compare", "language": "ar"}',
+            # Turn 4: Call #2 prose (compare saved under explain_mode="auto")
             "مقارنة سريعة بين العروض المحفوظة في السعودية.",
         ]
     )
@@ -126,11 +120,11 @@ async def test_multiturn_search_refine_compare_and_guardrail_sqlite(tmp_path: Pa
         assert all(item.offer.price <= Decimal("2000.00") for item in t2.top_offers)
         assert t2.telemetry.catalog_called is True
         assert t2.telemetry.catalog_cache_hit is True
-        assert t2.telemetry.llm_calls == 1
+        assert t2.telemetry.llm_calls == 0
         assert t2.telemetry.used_template_summary is True
         assert upstream.calls == 1
 
-        # Turn 3: country switch to SA (SAR offers)
+        # Turn 3: country switch to SA (SAR offers) via Tier-0 + Call #2 prose
         t3 = await workflow.run_turn(
             message="بدّل للسعودية",
             session_id="e2e-ar-1",
@@ -142,10 +136,10 @@ async def test_multiturn_search_refine_compare_and_guardrail_sqlite(tmp_path: Pa
         assert all(item.offer.currency == CurrencyCode.SAR for item in t3.top_offers)
         assert t3.telemetry.catalog_called is True
         assert t3.telemetry.catalog_cache_hit is False
-        assert t3.telemetry.llm_calls == 2
+        assert t3.telemetry.llm_calls == 1
         assert upstream.calls == 2
 
-        # Turn 4: COMPARE from saved offers (0 catalog calls)
+        # Turn 4: COMPARE from saved offers via Tier-0 + Call #2 prose (0 catalog calls)
         t4 = await workflow.run_turn(
             message="قارن بين الأول والثاني",
             session_id="e2e-ar-1",
@@ -154,7 +148,7 @@ async def test_multiturn_search_refine_compare_and_guardrail_sqlite(tmp_path: Pa
         assert t4.action == TurnAction.COMPARE
         assert t4.top_offers == t3.top_offers
         assert t4.telemetry.catalog_called is False
-        assert t4.telemetry.llm_calls == 2
+        assert t4.telemetry.llm_calls == 1
         assert t4.telemetry.used_template_summary is False
         assert upstream.calls == 2
 
@@ -292,7 +286,7 @@ async def test_offline_no_llm_multiturn_workflow(tmp_path: Path) -> None:
         assert t2.status == TurnStatus.OK
         assert t2.telemetry.llm_calls == 0
         assert t2.telemetry.catalog_cache_hit is True
-        assert t2.telemetry.used_rule_intent_fallback is True
+        assert t2.telemetry.used_rule_intent_fallback is False
         assert t2.telemetry.used_template_summary is True
         assert all(item.offer.price <= Decimal("2000.00") for item in t2.top_offers)
         assert upstream.calls == 1
@@ -358,7 +352,7 @@ async def test_cached_turn_latency_budget_and_determinism(tmp_path: Path) -> Non
 
         assert cached_turn.status == TurnStatus.OK
         assert cached_turn.telemetry.catalog_cache_hit is True
-        assert cached_turn.telemetry.llm_calls == 1
+        assert cached_turn.telemetry.llm_calls == 0
         assert cached_turn.telemetry.used_template_summary is True
         assert upstream.calls == 1
         assert elapsed_ms < 300.0
@@ -369,5 +363,96 @@ async def test_cached_turn_latency_budget_and_determinism(tmp_path: Path) -> Non
         )
         assert cached_repeat.top_offers == cached_turn.top_offers
         assert cached_repeat.reply == cached_turn.reply
+    finally:
+        await repo.close()
+
+
+async def test_tier0_multiturn_sqlite_session_preservation(tmp_path: Path) -> None:
+    """T2.2: Tier-0 follow-ups + greetings/thanks run at 0 LLM calls with template defaults."""
+    db_url = _sqlite_url(tmp_path / "tier0_session.db")
+    settings = AppSettings(
+        _env_file=None,
+        database_url=db_url,
+        session_max_turns=10,
+        session_ttl_seconds=3600,
+    )
+    assert settings.explain_mode == "template"
+
+    repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
+    await repo.initialize()
+    upstream = _CountingCatalogProvider(SeedCatalogProvider())
+    catalog = CachedCatalogProvider(
+        upstream,
+        InMemoryTTLCache(max_entries=64),
+        ttl_seconds=600,
+    )
+    llm = FakeLLMClient(
+        responses=[
+            (
+                '{"action": "search", "scope": "shopping", "query": "سماعة بلوتوث أنكر", '
+                '"country": "EG", "store": "both", "is_new_product": true, "language": "ar"}'
+            ),
+        ]
+    )
+    workflow = ShoppingAssistantWorkflow(
+        settings=settings,
+        catalog_provider=catalog,
+        session_repository=repo,
+        llm_client=llm,
+    )
+
+    try:
+        t1 = await workflow.run_turn(message="عايز سماعة بلوتوث أنكر", session_id="t0-e2e")
+        assert t1.status == TurnStatus.OK
+        assert t1.telemetry.llm_calls == 1
+        assert t1.telemetry.used_template_summary is True
+
+        # Greeting preserves active_intent and prior offers without resetting session state.
+        t_greet = await workflow.run_turn(message="مرحبا", session_id="t0-e2e")
+        assert t_greet.status == TurnStatus.CLARIFY
+        assert t_greet.telemetry.llm_calls == 0
+
+        t2 = await workflow.run_turn(message="أرخص", session_id="t0-e2e")
+        assert t2.status == TurnStatus.OK
+        assert t2.telemetry.llm_calls == 0
+        assert t2.active_intent is not None
+        assert t2.active_intent.max_budget is not None
+        highest_prior_price = max(o.offer.price for o in t1.top_offers)
+        assert t2.active_intent.max_budget < highest_prior_price
+
+        t3 = await workflow.run_turn(message="بدّل للسعودية", session_id="t0-e2e")
+        assert t3.status == TurnStatus.OK
+        assert t3.telemetry.llm_calls == 0
+        assert t3.active_intent is not None
+        assert t3.active_intent.country == CountryCode.SA
+
+        t4 = await workflow.run_turn(message="نون بس", session_id="t0-e2e")
+        assert t4.status == TurnStatus.OK
+        assert t4.telemetry.llm_calls == 0
+        assert t4.active_intent is not None
+        assert t4.active_intent.store == StoreFilter.NOON
+
+        t5 = await workflow.run_turn(message="قارن الأول والتاني", session_id="t0-e2e")
+        assert t5.status == TurnStatus.OK
+        assert t5.action == TurnAction.COMPARE
+        assert t5.telemetry.llm_calls == 0
+        assert t5.telemetry.catalog_called is False
+        assert t5.top_offers == t4.top_offers
+
+        t_thanks = await workflow.run_turn(message="شكراً", session_id="t0-e2e")
+        assert t_thanks.status == TurnStatus.CLARIFY
+        assert t_thanks.telemetry.llm_calls == 0
+
+        reopened = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
+        await reopened.initialize()
+        try:
+            persisted = await reopened.get_session("t0-e2e")
+            assert persisted is not None
+            assert persisted.market == CountryCode.SA
+            assert persisted.last_intent is not None
+            assert persisted.last_intent.store == StoreFilter.NOON
+            assert persisted.last_ranked_offers == t4.top_offers
+        finally:
+            await reopened.close()
     finally:
         await repo.close()

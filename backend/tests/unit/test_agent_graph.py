@@ -25,6 +25,7 @@ from commerce_ai.agent.templates import (
     render_offers_summary,
     render_refused_message,
     render_spend_cap_cache_miss_message,
+    render_store_support_message,
 )
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CatalogProviderError, LLMProviderError, SessionStoreError
@@ -33,15 +34,18 @@ from commerce_ai.domain.models import (
     CatalogSourceMode,
     CountryCode,
     CurrencyCode,
+    IntentScope,
     ProductOffer,
     RankedOffer,
     SearchIntent,
+    SearchTraceRecord,
     SessionState,
     SessionTurn,
     StoreFilter,
     StoreId,
     TurnAction,
     TurnStatus,
+    TurnTraceRecord,
 )
 from commerce_ai.domain.ranking import rank_top_offers
 
@@ -506,9 +510,9 @@ async def test_compare_uses_saved_offers_with_zero_catalog_calls() -> None:
     )
 
     catalog = _SpyCatalogProvider()
+    # Tier-0 resolves "قارن بين الأول والثاني" (0 Call #1); Call #2 runs under explain_mode="auto".
     llm = FakeLLMClient(
         responses=[
-            '{"action": "compare", "language": "ar"}',
             "مقارنة سريعة: العرض الأول يتفوق في نقاط القيمة.",
         ]
     )
@@ -525,7 +529,7 @@ async def test_compare_uses_saved_offers_with_zero_catalog_calls() -> None:
     assert res.top_offers == saved
     assert res.telemetry.catalog_called is False
     assert catalog.calls == 0
-    assert res.telemetry.llm_calls == 2
+    assert res.telemetry.llm_calls == 1
     assert res.telemetry.used_template_summary is False
 
 
@@ -535,7 +539,6 @@ async def test_smart_adaptive_explain_modes_and_call_ceiling() -> None:
         '{"action": "search", "query": "Anker earbuds", '
         '"country": "EG", "store": "both", "language": "en"}'
     )
-    compare_json = '{"action": "compare", "language": "en"}'
 
     # (a) auto + cache miss -> 2 LLM calls, Call #2 runs
     store_a = InMemorySessionStore()
@@ -564,8 +567,8 @@ async def test_smart_adaptive_explain_modes_and_call_ceiling() -> None:
     assert res_b.telemetry.used_template_summary is True
     assert llm_b.call_count == 1
 
-    # (c) auto + COMPARE -> 2 LLM calls
-    llm_c = FakeLLMClient(responses=[compare_json, "Side-by-side LLM comparison."])
+    # (c) auto + COMPARE -> Tier-0 Call #1 (0 calls) + Call #2 (1 call)
+    llm_c = FakeLLMClient(responses=["Side-by-side LLM comparison."])
     wf_c = graph_module.ShoppingAssistantWorkflow(
         settings=_make_settings(explain_mode="auto"),
         catalog_provider=_SpyCatalogProvider(cache_hit=True),
@@ -573,9 +576,9 @@ async def test_smart_adaptive_explain_modes_and_call_ceiling() -> None:
         llm_client=llm_c,
     )
     res_c = await wf_c.run_turn(message="compare these", session_id="s-a")
-    assert res_c.telemetry.llm_calls == 2
+    assert res_c.telemetry.llm_calls == 1
     assert res_c.telemetry.used_template_summary is False
-    assert llm_c.call_count == 2
+    assert llm_c.call_count == 1
 
     # (d) explain_mode="template" -> 1 LLM call even on cache miss
     llm_d = FakeLLMClient(responses=[search_json, "Should not be consumed"])
@@ -1080,3 +1083,106 @@ async def test_spend_cap_mode_zero_llm_zero_live_catalog_and_cache_hit_miss() ->
     persisted = await store.get_session("sess-cap-1")
     assert persisted is not None
     assert len(persisted.last_ranked_offers) == 3
+
+    # 3. Tier-0 follow-up ("أرخص") under spend_cap_mode=True keeps 0 LLM calls + degraded_reason
+    cheaper_cap = await workflow.run_turn(
+        message="أرخص",
+        session_id="sess-cap-1",
+        spend_cap_mode=True,
+        spend_cap_reason="spend_cap_exceeded",
+    )
+    assert cheaper_cap.telemetry.llm_calls == 0
+    assert cheaper_cap.telemetry.degraded_reason == "spend_cap_exceeded"
+    assert llm.call_count == 0
+
+
+async def test_default_template_mode_scope_templates_and_deadline_skip() -> None:
+    """T2.1 & T3.3 — Default explain_mode='template', store_support template, & deadline skip."""
+
+    class _SpyTracer:
+        def __init__(self) -> None:
+            self.traces: list[TurnTraceRecord] = []
+
+        async def record_chat_turn(self, trace: TurnTraceRecord) -> None:
+            self.traces.append(trace)
+
+        async def record_direct_search(self, trace: SearchTraceRecord) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    tracer = _SpyTracer()
+    llm = FakeLLMClient(
+        responses=[
+            '{"action": "search", "query": "Anker earbuds", "country": "EG", "language": "en"}',
+            "Should NOT be called under default template mode",
+        ]
+    )
+    catalog = _SpyCatalogProvider(cache_hit=False)
+    store = InMemorySessionStore()
+    default_settings = AppSettings(_env_file=None)
+    assert default_settings.explain_mode == "template"
+
+    wf = graph_module.ShoppingAssistantWorkflow(
+        settings=default_settings,
+        catalog_provider=catalog,
+        session_repository=store,
+        llm_client=llm,
+        telemetry_tracer=tracer,
+    )
+
+    search_res = await wf.run_turn(message="Anker earbuds", session_id="s-f502")
+    assert search_res.status == TurnStatus.OK
+    assert search_res.telemetry.llm_calls == 1
+    assert search_res.telemetry.used_template_summary is True
+    assert tracer.traces[-1].scope == IntentScope.SHOPPING
+    assert tracer.traces[-1].tier_used == "tier1"
+
+    # store_support & out_of_scope return distinct templates with 0 catalog calls & preserve state
+    support_res = await wf.run_turn(message="عايز أرجع طلب من نون", session_id="s-f502")
+    assert support_res.action == TurnAction.OFF_TOPIC
+    assert support_res.status == TurnStatus.OFF_TOPIC
+    assert support_res.top_offers == []
+    assert support_res.reply == render_store_support_message(language="ar")
+    assert support_res.telemetry.llm_calls == 0
+    assert support_res.telemetry.catalog_called is False
+    assert tracer.traces[-1].scope == IntentScope.STORE_SUPPORT
+    assert tracer.traces[-1].tier_used == "tier0"
+
+    oos_res = await wf.run_turn(message="اكتبلي مقال عن الفضاء", session_id="s-f502")
+    assert oos_res.action == TurnAction.OFF_TOPIC
+    assert oos_res.status == TurnStatus.OFF_TOPIC
+    assert oos_res.reply == render_off_topic_message(language="ar")
+    assert tracer.traces[-1].scope == IntentScope.OUT_OF_SCOPE
+
+    persisted = await store.get_session("s-f502")
+    assert persisted is not None
+    assert len(persisted.last_ranked_offers) == 3
+
+    # Deadline exhaustion during Call #1 skips Call #2 in explain_mode="llm"
+    class _ManualClock:
+        def __init__(self) -> None:
+            self.now = 10.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = _ManualClock()
+
+    def _slow_call1(_req: Any) -> str:
+        clock.now += 2.98
+        return '{"action": "search", "query": "Anker earbuds", "country": "EG", "language": "en"}'
+
+    wf_deadline = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(explain_mode="llm", request_deadline_seconds=3.0),
+        catalog_provider=_SpyCatalogProvider(cache_hit=False),
+        session_repository=InMemorySessionStore(),
+        llm_client=FakeLLMClient(handler=_slow_call1),
+        clock=clock,
+    )
+    deadline_res = await wf_deadline.run_turn(message="Anker earbuds", session_id="s-deadline")
+    assert deadline_res.status == TurnStatus.OK
+    assert deadline_res.telemetry.llm_calls == 1
+    assert deadline_res.telemetry.used_template_summary is True
+    assert deadline_res.telemetry.degraded_reason == "deadline_budget_exhausted"

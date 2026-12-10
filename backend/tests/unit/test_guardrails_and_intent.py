@@ -12,6 +12,7 @@ from commerce_ai.agent.intent import IntentExtractionResult, extract_turn_intent
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import (
     CountryCode,
+    IntentScope,
     SearchIntent,
     SessionTurn,
     StoreFilter,
@@ -144,14 +145,14 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
     """T1.12 — extract_turn_intent runs 1 bounded JSON LLM call and applies deltas/overrides."""
     fake = FakeLLMClient(
         responses=[
-            '```json\n{"action": "search", "query": "Anker earbuds", "country": "SA", '
-            '"store": "noon", "max_budget": 350, "language": "en"}\n```',
-            '{"action": "search", "query": null, "max_budget": 250, '
+            '```json\n{"scope": "shopping", "action": "search", "query": "Anker earbuds", '
+            '"country": "SA", "store": "noon", "max_budget": 350, "language": "en"}\n```',
+            '{"scope": "shopping", "action": "search", "query": null, "max_budget": 250, '
             '"is_new_product": false, "language": "en"}',
-            '{"action": "compare", "language": "en"}',
-            '{"action": "clarify", "language": "ar", '
+            '{"scope": "shopping", "action": "compare", "language": "en"}',
+            '{"scope": "shopping", "action": "clarify", "language": "ar", '
             '"clarification_question": "ما المنتج المطلوب؟"}',
-            '{"action": "off_topic", "language": "en"}',
+            '{"scope": "out_of_scope", "action": "off_topic", "language": "en"}',
         ]
     )
 
@@ -162,6 +163,8 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
     )
     assert isinstance(first, IntentExtractionResult)
     assert first.action == TurnAction.SEARCH
+    assert first.scope == IntentScope.SHOPPING
+    assert first.tier_used == "tier1"
     assert first.llm_calls_used == 1
     assert first.used_rule_fallback is False
     assert first.intent is not None
@@ -175,9 +178,9 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
     assert req0.temperature == 0.0
     assert req0.json_mode is True
 
-    # Follow-up delta + explicit API overrides
+    # Follow-up delta requiring Tier-1 + explicit API overrides
     follow_up = await extract_turn_intent(
-        "make it cheaper under 250",
+        "actually show me something slightly better under 250",
         default_country=CountryCode.EG,
         store_override=StoreFilter.AMAZON,
         max_budget_override=Decimal("220"),
@@ -195,6 +198,7 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
         llm_client=fake,
     )
     assert follow_up.action == TurnAction.SEARCH
+    assert follow_up.scope == IntentScope.SHOPPING
     assert follow_up.language == "ar"
     assert follow_up.intent is not None
     assert follow_up.intent.query == "Anker earbuds"
@@ -214,13 +218,14 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
     }
 
     cmp_res = await extract_turn_intent(
-        "compare them",
+        "compare battery life across the models",
         default_country=CountryCode.EG,
         prior_intent=follow_up.intent,
         has_saved_offers=True,
         llm_client=fake,
     )
     assert cmp_res.action == TurnAction.COMPARE
+    assert cmp_res.scope == IntentScope.SHOPPING
     assert cmp_res.language == "en"
     assert cmp_res.intent == follow_up.intent
 
@@ -233,11 +238,12 @@ async def test_extract_turn_intent_with_llm_and_delta_merging() -> None:
     assert clarify_res.clarification_question == "ما المنتج المطلوب؟"
 
     off_res = await extract_turn_intent(
-        "what is the weather?",
+        "explain quantum computing history",
         default_country=CountryCode.EG,
         llm_client=fake,
     )
     assert off_res.action == TurnAction.OFF_TOPIC
+    assert off_res.scope == IntentScope.OUT_OF_SCOPE
     assert off_res.intent is None
     assert fake.call_count == 5
 
@@ -517,4 +523,31 @@ async def test_extract_turn_intent_edge_cases() -> None:
         llm_client=None,
     )
     assert en_off_topic.action == TurnAction.OFF_TOPIC
+    assert en_off_topic.scope == IntentScope.OUT_OF_SCOPE
     assert en_off_topic.intent is None
+
+    # force_rule_fallback=True routes Tier-0 and _parse_with_rules with 0 LLM calls
+    spy_llm = FakeLLMClient()
+    cap_tier0 = await extract_turn_intent(
+        "مرحبا",
+        default_country=CountryCode.EG,
+        llm_client=spy_llm,
+        force_rule_fallback=True,
+        forced_degraded_reason="spend_cap_exceeded",
+    )
+    assert cap_tier0.llm_calls_used == 0
+    assert cap_tier0.tier_used == "tier0"
+    assert cap_tier0.degraded_reason == "spend_cap_exceeded"
+
+    cap_rules = await extract_turn_intent(
+        "سماعة أنكر في مصر",
+        default_country=CountryCode.EG,
+        llm_client=spy_llm,
+        force_rule_fallback=True,
+        forced_degraded_reason="spend_ledger_unavailable",
+    )
+    assert cap_rules.llm_calls_used == 0
+    assert cap_rules.tier_used == "rule_fallback"
+    assert cap_rules.used_rule_fallback is True
+    assert cap_rules.degraded_reason == "spend_ledger_unavailable"
+    assert spy_llm.call_count == 0

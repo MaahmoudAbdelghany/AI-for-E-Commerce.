@@ -241,11 +241,6 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             f'"is_new_product": true, "language": "ar"}}'
         )
         turn1_explain = f"أفضل عروض سماعة بلوتوث أنكر الموثقة في {country.value}."
-        turn2_intent_json = (
-            f'{{"action": "search", "max_budget": {int(budget_cap)}, '
-            f'"is_new_product": false, "language": "ar"}}'
-        )
-        turn3_intent_json = '{"action": "compare", "language": "ar"}'
         turn3_explain = "مقارنة موثقة بين أفضل العروض المحفوظة."
     else:
         turn1_msg = "Find Anker earbuds"
@@ -257,19 +252,13 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             f'"is_new_product": true, "language": "en"}}'
         )
         turn1_explain = f"Top verified Anker earbuds offers in {country.value}."
-        turn2_intent_json = (
-            f'{{"action": "search", "max_budget": {int(budget_cap)}, '
-            f'"is_new_product": false, "language": "en"}}'
-        )
-        turn3_intent_json = '{"action": "compare", "language": "en"}'
         turn3_explain = "Comparison of the saved verified offers."
 
     fake_llm = FakeLLMClient(
         responses=[
             turn1_intent_json,
             turn1_explain,
-            turn2_intent_json,
-            turn3_intent_json,
+            # Turn 2 (budget refine) and Turn 3 (compare) intent steps resolve via Tier-0.
             turn3_explain,
         ]
     )
@@ -345,7 +334,7 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             assert b2.active_intent.max_budget == budget_cap
             assert b2.telemetry.catalog_called is True
             assert b2.telemetry.catalog_cache_hit is True
-            assert b2.telemetry.llm_calls == 1
+            assert b2.telemetry.llm_calls == 0
             assert b2.telemetry.used_template_summary is True
             assert upstream.calls == 1
             assert 1 <= len(b2.top_offers) <= 2
@@ -353,7 +342,7 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             assert b2.ranking_result is not None
             assert b2.ranking_result.degraded_fewer_than_k is True
 
-            # Turn 3: COMPARE saved offers -> 0 catalog calls.
+            # Turn 3: COMPARE saved offers -> Tier-0 intent + Call #2 prose (0 catalog calls).
             r3 = await client.post(
                 "/api/v1/chat",
                 json={"message": turn3_msg},
@@ -365,7 +354,7 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             assert b3.action == TurnAction.COMPARE
             assert b3.telemetry.catalog_called is False
             assert b3.telemetry.catalog_cache_hit is False
-            assert b3.telemetry.llm_calls == 2
+            assert b3.telemetry.llm_calls == 1
             assert b3.telemetry.used_template_summary is False
             assert b3.top_offers == b2.top_offers
             assert upstream.calls == 1

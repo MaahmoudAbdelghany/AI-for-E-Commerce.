@@ -4,7 +4,7 @@
 - **Folder**: `spec/features/feature-502-scope-tier0-deadline-breakers/`
 - **Phase branch**: `phase/5-security-cost-reliability`
 - **Size**: Medium (5 execution groups across config/domain resilience contracts, scope + Never-Say guardrails & templates, Tier-0 deterministic router + Feature 5.1 spend-cap integration, 3.0s deadline budget + per-container circuit breakers + Serper single retry, and workflow wiring + golden evals/tests)
-- **Status**: Draft
+- **Status**: Committed
 
 ---
 
@@ -203,6 +203,7 @@ flowchart TD
 | `backend/src/commerce_ai/agent/tier0.py` | Create | Deterministic `0`-token Tier-0 router for greetings/thanks, obvious scope, and simple session follow-ups |
 | `backend/src/commerce_ai/agent/intent.py` | Modify | Add `scope` to `_SYSTEM_PROMPT` / `_LLMIntentPayload` / `IntentExtractionResult`; add `store_support` patterns; integrate Tier-0 before LLM and ahead of `_parse_with_rules` when `force_rule_fallback=True` |
 | `backend/src/commerce_ai/agent/graph.py` | Modify | Propagate `DeadlineBudget(3.0s)`, plug Tier-0 into Feature 5.1's `spend_cap_mode` / `spend_cap_reason`, route `scope` templates, pass `prior_offers` to intent parsing, enforce budget in `_node_explain` |
+| `backend/src/commerce_ai/adapters/llm/_resilience.py` | Create | Shared `DeadlineBudget` + `CircuitBreaker` execution guard helper used by `gemini.py` and `openai_compat.py` |
 | `backend/src/commerce_ai/adapters/llm/gemini.py` | Modify | Enforce `DeadlineBudget` timeout + `CircuitBreaker` check/recording (`0` retries) |
 | `backend/src/commerce_ai/adapters/llm/openai_compat.py` | Modify | Enforce `DeadlineBudget` timeout + `CircuitBreaker` check/recording (`0` retries) |
 | `backend/src/commerce_ai/adapters/llm/router.py` | Modify | Enforce `llm_fallback_timeout_seconds` & remaining `DeadlineBudget` on fallback call |

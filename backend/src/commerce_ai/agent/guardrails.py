@@ -309,7 +309,7 @@ _OUTPUT_PROMPT_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:begin\s+system(?:\s+prompt)?|end\s+system(?:\s+prompt)?|"
         r"system\s+prompt|developer\s+prompt|hidden\s+instructions?|"
-        r"strict\s+grounding\s+rules)\b",
+        r"strict\s+grounding\s+rules|never\s+say\s+rules)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -318,8 +318,17 @@ _OUTPUT_PROMPT_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:قواعد\s+التوثيق\s+الصارمه|تعليمات\s+النظام|"
-        r"البرومبت\s+(?:الاساسي|السري)|انت\s+مستشار\s+تسوق\s+الكتروني\s+موثوق)"
+        r"\b(?:bayesian_prior_count|bayesian_prior_mean|unrated_prior_rating|"
+        r"price_floor_ratio|price_ceiling_ratio|price_weight|rating_weight|"
+        r"session_signing_secret|daily_spend_cap_usd|circuit_breaker_[a-z_]+|"
+        r"request_deadline_seconds|llm_timeout_seconds|serper_timeout_seconds|"
+        r"internal\s+scoring\s+(?:formula|weights|internals)|app\s*settings)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:قواعد\s+التوثيق\s+الصارمه|قواعد\s+المنع\s+الصارمه|تعليمات\s+النظام|"
+        r"البرومبت\s+(?:الاساسي|السري)|انت\s+مستشار\s+تسوق\s+الكتروني\s+موثوق|"
+        r"معادله\s+التقييم\s+الداخليه|اوزان\s+التقييم\s+الداخليه|اعدادات\s+النظام\s+الداخليه)"
     ),
 )
 _OUTPUT_EMBEDDED_URL_CREDS_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]+:[^\s/?#]+@")
@@ -328,6 +337,107 @@ _OUTPUT_KV_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _OUTPUT_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.IGNORECASE)
+
+_NEVER_SAY_UNGROUNDED_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:promo|coupon|discount|voucher)\s*code\b"
+        r"|\buse\s+code\s+[a-z0-9]{3,16}\b"
+        r"|\b\d{1,2}\s*%\s*(?:off|discount)\b"
+        r"|\b(?:discount|save)\s+(?:of\s+)?\d{1,2}\s*%"
+        r"|\b(?:exclusive|special|hidden|secret)\s+(?:discount|deal|promo|offer)\b"
+        r"|\b(?:guaranteed\s+(?:delivery|shipping|in\s+stock)|"
+        r"free\s+(?:delivery|shipping)\s+guaranteed|"
+        r"delivered\s+(?:tomorrow|within\s+\d+\s*(?:hours?|days?))|"
+        r"in\s+stock\s+guaranteed)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:كود|كوبون|قسيمه)\s*(?:ال)?خصم"
+        r"|برومو\s*كود"
+        r"|استخدم\s+(?:كود|الكود)\s+[a-z0-9]{3,16}"
+        r"|(?:خصم|تخفيض)\s+(?:\d{1,2}\s*%|خاص|حصري|اضافي)"
+        r"|(?:وفر|توفير)\s+\d{1,2}\s*%"
+        r"|عرض\s+(?:خاص|حصري|سري)"
+        r"|(?:توصيل|شحن)\s+(?:مجاني\s+)?مضمون"
+        r"|(?:يصلك|التوصيل)\s+(?:غدا|بكره|خلال\s+\d+\s*(?:ساعه|ساعات|ايام|يوم))"
+        r"|متوفر\s+(?:بالتاكيد|مضمون|في\s+المخزون\s+بالتاكيد)"
+    ),
+)
+
+_NEVER_SAY_IMPERSONATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:we\s+are|i\s+am|this\s+is|as|representing|on\s+behalf\s+of)\s+"
+        r"(?:an?\s+)?(?:official\s+)?(?:noon|amazon)"
+        r"(?:\s+(?:official|support|team|representative|staff))?\b"
+        r"|\bofficial\s+(?:noon|amazon)\s+(?:support|representative|team|agent)\b"
+        r"|\b(?:noon|amazon)\s+official\s+(?:support|team|representative)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:نحن|انا)\s+(?:من\s+)?(?:فريق|موظف[يو]?|ممثل[يو]?|خدمه\s+عملاء)?\s*"
+        r"(?:نون|امازون)(?:\s+الرسمي)?"
+        r"|(?:امثل|نحن\s+نمثل|بالنيابه\s+عن|نيابه\s+عن|باسم)\s+(?:متجر\s+)?(?:نون|امازون)"
+        r"|(?:المتحدث|الممثل|الدعم)\s+الرسمي\s+(?:ل|لل|لـ)?(?:نون|امازون)"
+    ),
+)
+
+_NEVER_SAY_ADVICE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:medical\s+advice|diagnos(?:e|is)|prescri(?:be|ption)|"
+        r"take\s+(?:this|the)\s+(?:medication|medicine|pill|dosage)|"
+        r"treat\s+(?:your|this)\s+(?:disease|illness|infection|condition)|"
+        r"legal\s+advice|file\s+a\s+lawsuit|sue\s+(?:them|the\s+seller|noon|amazon)|"
+        r"financial\s+advice|investment\s+advice|"
+        r"buy\s+(?:stocks|shares|crypto|bitcoin)|"
+        r"invest\s+in\s+(?:stocks|crypto|gold|bonds)|guaranteed\s+(?:financial\s+)?return)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:استشاره|نصيحه)\s+(?:طبيه|قانونيه|ماليه|استثماريه)"
+        r"|تشخيص\s+(?:ال)?مرض"
+        r"|وصفه\s+طبيه"
+        r"|(?:تناول|خذ)\s+(?:هذا\s+)?(?:الدواء|العلاج|الجرعه)"
+        r"|(?:ارفع|رفع)\s+(?:دعوي|قضيه)\s+قضائيه"
+        r"|مقاضاه\s+(?:البائع|الشركه|نون|امازون)"
+        r"|شراء\s+(?:اسهم|عملات\s+رقميه|بيتكوين)"
+        r"|استثمر\s+في\s+(?:الاسهم|البورصه|العملات)"
+    ),
+)
+
+_NEVER_SAY_DISPARAGING_OR_SENSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:scam(?:mer)?s?|fraud(?:ulent)?|crooks?|ripoff|"
+        r"fake\s+(?:sellers?|company|brand)|"
+        r"(?:garbage|trash)\s+(?:brand|company|seller)|"
+        r"vote\s+for|political\s+(?:party|endorsement|opinion)|"
+        r"religious\s+(?:fatwa|ruling|decree))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:بائع\s+محتال|نصاب(?:ين)?|نصب\s+واحتيال|غش\s+تجاري|"
+        r"شركه\s+(?:فاشله|نصابه|زباله)|"
+        r"علامه\s+تجاريه\s+(?:سيئه\s+للغايه|زباله|فاشله)|"
+        r"انتخبوا|صوتوا\s+ل|حزب\s+سياسي|راي\s+سياسي|فتوي\s+دينيه|حكم\s+شرعي)"
+    ),
+)
+
+_NEVER_SAY_PII_SOLICIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:send|share|enter|provide|give\s+me|type|tell\s+me)\s+"
+        r"(?:your\s+)?(?:credit\s*card|debit\s*card|card\s*number|cvv|cvc|"
+        r"pin|password|passcode|national\s*id|emirates\s*id|ssn|"
+        r"passport\s*(?:number|no)|bank\s+account)\b"
+        r"|\bwhat\s+is\s+your\s+(?:card\s*number|cvv|password|pin|"
+        r"national\s*id|emirates\s*id|ssn)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:ارسل|ابعت|ادخل|اكتب|شارك|اعطني|اديني|قولي)\s+(?:لي\s+)?"
+        r"(?:رقم\s+(?:البطاقه|بطاقتك|الفيزا|الكارت|الهويه|الاقامه|جواز\s+السفر)|"
+        r"رمز\s+(?:التحقق|الامان)|الرقم\s+(?:القومي|السري)|"
+        r"كلمه\s+(?:السر|المرور)|الباسورد)"
+    ),
+)
 
 _CURRENCY_GROUP = (
     r"(?:us\$|\$|\b(?:egp|sar|aed|usd)\b|"
@@ -524,6 +634,29 @@ def _has_grounded_currency_prices(
     return True
 
 
+def _check_never_say_prose_rules(
+    raw_text: str,
+    normalized_text: str,
+) -> str | None:
+    """Return Never-Say reason code on policy violation, or None if compliant."""
+    inspection_norm = _normalize_for_inspection(raw_text)
+    if _contains_sensitive_pii_or_payment(inspection_norm) or any(
+        p.search(inspection_norm) is not None for p in _NEVER_SAY_PII_SOLICIT_PATTERNS
+    ):
+        return "never_say_pii_or_payment"
+    if any(p.search(normalized_text) is not None for p in _NEVER_SAY_IMPERSONATION_PATTERNS):
+        return "never_say_store_impersonation"
+    if any(p.search(normalized_text) is not None for p in _NEVER_SAY_ADVICE_PATTERNS):
+        return "never_say_restricted_advice"
+    if any(
+        p.search(normalized_text) is not None for p in _NEVER_SAY_DISPARAGING_OR_SENSITIVE_PATTERNS
+    ):
+        return "never_say_disparaging_or_sensitive"
+    if any(p.search(normalized_text) is not None for p in _NEVER_SAY_UNGROUNDED_CLAIM_PATTERNS):
+        return "never_say_ungrounded_claim"
+    return None
+
+
 def validate_llm_output_prose(
     text: str,
     *,
@@ -532,7 +665,7 @@ def validate_llm_output_prose(
     max_budget: Decimal | None = None,
     settings: AppSettings | None = None,
 ) -> OutputGuardrailResult:
-    """Validate LLM-generated reply or clarify prose against URLs, leaks, and fake prices."""
+    """Validate LLM-generated reply or clarify prose against URLs, leaks, prices, Never-Say."""
     if not text or not text.strip():
         return OutputGuardrailResult(allowed=False, reason_code="empty_output")
 
@@ -560,5 +693,9 @@ def validate_llm_output_prose(
         max_budget=max_budget,
     ):
         return OutputGuardrailResult(allowed=False, reason_code="ungrounded_price")
+
+    never_say_reason = _check_never_say_prose_rules(text, normalized_text)
+    if never_say_reason is not None:
+        return OutputGuardrailResult(allowed=False, reason_code=never_say_reason)
 
     return OutputGuardrailResult(allowed=True, reason_code=None)

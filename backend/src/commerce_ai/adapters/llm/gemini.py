@@ -7,8 +7,10 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
+from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMRequest, LLMResponse
+from commerce_ai.domain.resilience import CircuitBreaker
 
 GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -43,9 +45,10 @@ class GeminiLLMClient:
         api_key: SecretStr,
         *,
         model: str = "gemini-2.5-flash",
-        timeout_seconds: float = 8.0,
+        timeout_seconds: float = 1.2,
         base_url: str = GEMINI_DEFAULT_BASE_URL,
         http_client: httpx.AsyncClient | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
     ) -> None:
         if not api_key.get_secret_value().strip():
             raise LLMProviderError(
@@ -65,25 +68,34 @@ class GeminiLLMClient:
         self._base_url = base_url.rstrip("/")
         self._client = http_client
         self._owns_client = http_client is None
+        self._circuit_breaker = circuit_breaker
 
     def _redact(self, text: str) -> str:
         secret = self._api_key.get_secret_value()
         return text.replace(secret, "***") if secret else text
 
-    async def _post_generate_content(self, payload: dict[str, Any]) -> httpx.Response:
+    async def _post_generate_content(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> httpx.Response:
+        effective_timeout = (
+            timeout_seconds if timeout_seconds is not None else self._timeout_seconds
+        )
         url = f"{self._base_url}/models/{self._model_id}:generateContent"
         headers = {
             "x-goog-api-key": self._api_key.get_secret_value(),
             "Content-Type": "application/json",
         }
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout_seconds)
+            self._client = httpx.AsyncClient(timeout=effective_timeout)
             self._owns_client = True
         return await self._client.post(
             url,
             json=payload,
             headers=headers,
-            timeout=self._timeout_seconds,
+            timeout=effective_timeout,
         )
 
     async def aclose(self) -> None:
@@ -122,94 +134,107 @@ class GeminiLLMClient:
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
 
-        started = time.perf_counter()
-        try:
-            response = await self._post_generate_content(payload)
-        except httpx.TimeoutException as exc:
-            reason = self._redact(f"Gemini request timed out: {exc}")
-            logger.warning("%s", reason)
-            raise LLMProviderError(provider="gemini", retriable=True, reason=reason) from exc
-        except httpx.TransportError as exc:
-            reason = self._redact(f"Gemini transport error: {exc}")
-            logger.warning("%s", reason)
-            raise LLMProviderError(provider="gemini", retriable=True, reason=reason) from exc
-        except httpx.HTTPError as exc:
-            reason = self._redact(f"Gemini HTTP error: {exc}")
-            logger.warning("%s", reason)
-            raise LLMProviderError(provider="gemini", retriable=False, reason=reason) from exc
+        async def _send(effective_timeout: float) -> LLMResponse:
+            started = time.perf_counter()
+            try:
+                response = await self._post_generate_content(
+                    payload,
+                    timeout_seconds=effective_timeout,
+                )
+            except httpx.TimeoutException as exc:
+                reason = self._redact(f"Gemini request timed out: {exc}")
+                logger.warning("%s", reason)
+                raise LLMProviderError(provider="gemini", retriable=True, reason=reason) from exc
+            except httpx.TransportError as exc:
+                reason = self._redact(f"Gemini transport error: {exc}")
+                logger.warning("%s", reason)
+                raise LLMProviderError(provider="gemini", retriable=True, reason=reason) from exc
+            except httpx.HTTPError as exc:
+                reason = self._redact(f"Gemini HTTP error: {exc}")
+                logger.warning("%s", reason)
+                raise LLMProviderError(provider="gemini", retriable=False, reason=reason) from exc
 
-        latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+            latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
 
-        if response.status_code < 200 or response.status_code >= 300:
-            retriable = response.status_code == 429 or 500 <= response.status_code < 600
-            reason = self._redact(f"Gemini API returned HTTP {response.status_code}")
-            logger.warning("%s (retriable=%s)", reason, retriable)
-            raise LLMProviderError(provider="gemini", retriable=retriable, reason=reason)
+            if response.status_code < 200 or response.status_code >= 300:
+                retriable = response.status_code == 429 or 500 <= response.status_code < 600
+                reason = self._redact(f"Gemini API returned HTTP {response.status_code}")
+                logger.warning("%s (retriable=%s)", reason, retriable)
+                raise LLMProviderError(provider="gemini", retriable=retriable, reason=reason)
 
-        try:
-            body: Any = response.json()
-        except ValueError as exc:
-            raise LLMProviderError(
-                provider="gemini",
-                retriable=False,
-                reason="Gemini API returned malformed JSON",
-            ) from exc
+            try:
+                body: Any = response.json()
+            except ValueError as exc:
+                raise LLMProviderError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API returned malformed JSON",
+                ) from exc
 
-        if not isinstance(body, dict):
-            raise LLMProviderError(
-                provider="gemini",
-                retriable=False,
-                reason="Gemini API response must be a JSON object",
+            if not isinstance(body, dict):
+                raise LLMProviderError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API response must be a JSON object",
+                )
+
+            candidates = body.get("candidates")
+            if (
+                not isinstance(candidates, list)
+                or not candidates
+                or not isinstance(candidates[0], dict)
+            ):
+                raise LLMProviderError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API response missing valid 'candidates' list",
+                )
+
+            content_obj = candidates[0].get("content")
+            parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+            if not isinstance(parts, list):
+                raise LLMProviderError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API candidate missing 'content.parts'",
+                )
+
+            text_segments = [
+                part["text"]
+                for part in parts
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ]
+            combined_text = "".join(text_segments)
+            if not combined_text.strip():
+                raise LLMProviderError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API returned empty text content",
+                )
+
+            usage = body.get("usageMetadata")
+            input_tokens = (
+                _extract_non_neg_int(usage, "promptTokenCount") if isinstance(usage, dict) else 0
+            )
+            output_tokens = (
+                _extract_non_neg_int(usage, "candidatesTokenCount")
+                if isinstance(usage, dict)
+                else 0
             )
 
-        candidates = body.get("candidates")
-        if (
-            not isinstance(candidates, list)
-            or not candidates
-            or not isinstance(candidates[0], dict)
-        ):
-            raise LLMProviderError(
+            return LLMResponse(
+                content=combined_text,
                 provider="gemini",
-                retriable=False,
-                reason="Gemini API response missing valid 'candidates' list",
+                model=self._model_id,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                latency_ms=round(latency_ms, 2),
+                used_fallback_model=False,
             )
 
-        content_obj = candidates[0].get("content")
-        parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
-        if not isinstance(parts, list):
-            raise LLMProviderError(
-                provider="gemini",
-                retriable=False,
-                reason="Gemini API candidate missing 'content.parts'",
-            )
-
-        text_segments = [
-            part["text"]
-            for part in parts
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
-        ]
-        combined_text = "".join(text_segments)
-        if not combined_text.strip():
-            raise LLMProviderError(
-                provider="gemini",
-                retriable=False,
-                reason="Gemini API returned empty text content",
-            )
-
-        usage = body.get("usageMetadata")
-        input_tokens = (
-            _extract_non_neg_int(usage, "promptTokenCount") if isinstance(usage, dict) else 0
-        )
-        output_tokens = (
-            _extract_non_neg_int(usage, "candidatesTokenCount") if isinstance(usage, dict) else 0
-        )
-
-        return LLMResponse(
-            content=combined_text,
+        return await execute_bounded_llm_call(
             provider="gemini",
-            model=self._model_id,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            latency_ms=round(latency_ms, 2),
-            used_fallback_model=False,
+            default_timeout_seconds=self._timeout_seconds,
+            circuit_breaker=self._circuit_breaker,
+            call_fn=_send,
         )

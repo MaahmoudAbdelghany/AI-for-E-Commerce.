@@ -15,6 +15,8 @@ from commerce_ai.domain.models import (
     CostBreakdown,
     CountryCode,
     CurrencyCode,
+    IntentExtractionResult,
+    IntentScope,
     LLMCallUsage,
     LLMMessage,
     LLMRequest,
@@ -35,6 +37,14 @@ from commerce_ai.domain.models import (
     TurnTelemetry,
     TurnTraceRecord,
 )
+from commerce_ai.domain.resilience import (
+    CircuitBreaker,
+    CircuitBreakerRegistry,
+    DeadlineBudget,
+    bind_deadline_budget,
+    get_current_deadline_budget,
+    reset_deadline_budget,
+)
 
 __all__ = [
     "CacheStoreError",
@@ -42,10 +52,15 @@ __all__ = [
     "CatalogSearchResult",
     "CatalogSourceMode",
     "ChatTurnResult",
+    "CircuitBreaker",
+    "CircuitBreakerRegistry",
     "CostBreakdown",
     "CountryCode",
     "CurrencyCode",
+    "DeadlineBudget",
     "DomainError",
+    "IntentExtractionResult",
+    "IntentScope",
     "LLMCallUsage",
     "LLMMessage",
     "LLMProviderError",
@@ -68,4 +83,7 @@ __all__ = [
     "TurnStatus",
     "TurnTelemetry",
     "TurnTraceRecord",
+    "bind_deadline_budget",
+    "get_current_deadline_budget",
+    "reset_deadline_budget",
 ]

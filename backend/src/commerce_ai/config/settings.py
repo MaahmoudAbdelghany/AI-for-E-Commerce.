@@ -205,17 +205,27 @@ class AppSettings(BaseSettings):
     redis_url: str | None = None
     catalog_mode: Literal["auto", "seed", "serper"] = "auto"
     cache_ttl_seconds: int = Field(default=1800, gt=0)
-    serper_timeout_seconds: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
+    serper_timeout_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    serper_max_retries: int = Field(default=1, ge=0, le=1)
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
 
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     llm_mode: Literal["auto", "fake", "live"] = "auto"
-    explain_mode: Literal["auto", "llm", "template"] = "auto"
+    explain_mode: Literal["auto", "llm", "template"] = "template"
     llm_primary_model: str = "gemini/gemini-2.5-flash"
     llm_fallback_model: str | None = "groq/llama-3.3-70b-versatile"
-    llm_timeout_seconds: float = Field(default=8.0, gt=0.0, allow_inf_nan=False)
+    llm_timeout_seconds: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
+    llm_fallback_timeout_seconds: float = Field(default=0.8, gt=0.0, allow_inf_nan=False)
+    request_deadline_seconds: float = Field(default=3.0, gt=0.0, allow_inf_nan=False)
+    circuit_breaker_consecutive_failures: int = Field(default=5, ge=1)
+    circuit_breaker_error_rate_threshold: float = Field(
+        default=0.5, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    circuit_breaker_window_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    circuit_breaker_open_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    circuit_breaker_min_samples: int = Field(default=5, ge=1)
     guardrail_max_chars: int = Field(default=1000, ge=50, le=4000)
 
     database_url: str = "sqlite+aiosqlite:///./commerce_ai.db"
@@ -350,7 +360,15 @@ class AppSettings(BaseSettings):
         "explain_mode",
         "cache_ttl_seconds",
         "serper_timeout_seconds",
+        "serper_max_retries",
         "llm_timeout_seconds",
+        "llm_fallback_timeout_seconds",
+        "request_deadline_seconds",
+        "circuit_breaker_consecutive_failures",
+        "circuit_breaker_error_rate_threshold",
+        "circuit_breaker_window_seconds",
+        "circuit_breaker_open_seconds",
+        "circuit_breaker_min_samples",
         "guardrail_max_chars",
         "session_ttl_seconds",
         "session_max_turns",
@@ -412,9 +430,17 @@ class AppSettings(BaseSettings):
             "llm_primary_model": self.llm_primary_model,
             "llm_fallback_model": self.llm_fallback_model,
             "llm_timeout_seconds": self.llm_timeout_seconds,
+            "llm_fallback_timeout_seconds": self.llm_fallback_timeout_seconds,
+            "request_deadline_seconds": self.request_deadline_seconds,
             "guardrail_max_chars": self.guardrail_max_chars,
             "cache_ttl_seconds": self.cache_ttl_seconds,
             "serper_timeout_seconds": self.serper_timeout_seconds,
+            "serper_max_retries": self.serper_max_retries,
+            "circuit_breaker_consecutive_failures": self.circuit_breaker_consecutive_failures,
+            "circuit_breaker_error_rate_threshold": self.circuit_breaker_error_rate_threshold,
+            "circuit_breaker_window_seconds": self.circuit_breaker_window_seconds,
+            "circuit_breaker_open_seconds": self.circuit_breaker_open_seconds,
+            "circuit_breaker_min_samples": self.circuit_breaker_min_samples,
             "session_ttl_seconds": self.session_ttl_seconds,
             "session_max_turns": self.session_max_turns,
             "cors_allowed_origins": list(self.cors_allowed_origins),

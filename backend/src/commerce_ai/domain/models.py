@@ -128,6 +128,14 @@ class TurnStatus(StrEnum):
     DEGRADED = "degraded"
 
 
+class IntentScope(StrEnum):
+    """Internal conversational scope classification produced inside Call #1."""
+
+    SHOPPING = "shopping"
+    OUT_OF_SCOPE = "out_of_scope"
+    STORE_SUPPORT = "store_support"
+
+
 def _validate_positive_currency_decimal(
     value: Decimal,
     *,
@@ -492,6 +500,8 @@ class TurnTraceRecord(BaseModel):
     user_input: str
     action: TurnAction
     status: TurnStatus
+    scope: IntentScope | None = None
+    tier_used: str | None = None
     language: Literal["ar", "en"]
     country: CountryCode
     intent: SearchIntent | None = None
@@ -552,3 +562,20 @@ class SpendCheckResult(BaseModel):
     current_spend_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     cap_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     degraded: bool = False
+
+
+class IntentExtractionResult(BaseModel):
+    """Structured result of bilingual intent classification and SearchIntent extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: TurnAction
+    scope: IntentScope = IntentScope.SHOPPING
+    tier_used: Literal["tier0", "tier1", "rule_fallback"] = "tier1"
+    intent: SearchIntent | None = None
+    language: Literal["ar", "en"] = "ar"
+    clarification_question: str | None = None
+    used_rule_fallback: bool = False
+    llm_calls_used: int = Field(default=0, ge=0, le=1)
+    llm_usage: LLMCallUsage | None = None
+    degraded_reason: str | None = None

@@ -43,7 +43,7 @@
 **Goal**: Harden anonymous session identity, enforce per-session/per-IP quotas and a hard daily spend cap (`LLM` + search), add scope & "Never Say" guardrails, introduce Tier-0 deterministic routing with template summaries as default, and enforce a 3 s deadline budget with per-container provider circuit breakers.
 
 - [x] **Feature 5.1**: Server-signed anonymous sessions (backend HMAC signing, `Next.js` `HttpOnly` per-market cookie map, header token for API clients, remove raw `session_id` with `401` on invalid/unsigned tokens), per-session (`150/day`) and per-IP (`500/day`) daily quotas, and global daily spend cap (`\$40` prod / `\$5` closed-beta default covering `LLM` + search; cache-only degraded fallback when exceeded; `Redis` fail-open with local counter for quotas, fail-closed for spend cap) (`G1`, `G2` — *Sensitive Area*)
-- [ ] **Feature 5.2**: Zero-extra-call `scope` classification (`shopping` / `out_of_scope` / `store_support`) and documented "Never Say" guardrail + evals, Tier-0 deterministic rule router for greetings/follow-ups with template summary as default, and 3 s per-request deadline budget with per-container provider circuit breakers (`Gemini`, `Groq`, `Serper`) and single in-budget `Serper` retry (`G3`, `G4`, `G5`)
+- [x] **Feature 5.2**: Zero-extra-call `scope` classification (`shopping` / `out_of_scope` / `store_support`) and documented "Never Say" guardrail + evals, Tier-0 deterministic rule router for greetings/follow-ups with template summary as default, and 3 s per-request deadline budget with per-container provider circuit breakers (`Gemini`, `Groq`, `Serper`) and single in-budget `Serper` retry (`G3`, `G4`, `G5`)
 
 ---
 

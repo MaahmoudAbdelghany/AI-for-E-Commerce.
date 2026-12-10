@@ -27,6 +27,7 @@ from commerce_ai.domain import (
     CountryCode,
     CurrencyCode,
     DomainError,
+    IntentScope,
     LLMMessage,
     LLMProviderError,
     LLMRequest,
@@ -44,6 +45,7 @@ from commerce_ai.domain import (
     TurnAction,
     TurnStatus,
     TurnTelemetry,
+    TurnTraceRecord,
 )
 from commerce_ai.domain.models import _validate_positive_currency_decimal
 from commerce_ai.domain.ports import LLMClient, SessionRepository
@@ -199,6 +201,7 @@ def test_app_settings_defaults_and_env_loading(
         "CATALOG_MODE",
         "CACHE_TTL_SECONDS",
         "SERPER_TIMEOUT_SECONDS",
+        "SERPER_MAX_RETRIES",
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
         "OPENAI_API_KEY",
@@ -207,6 +210,13 @@ def test_app_settings_defaults_and_env_loading(
         "LLM_PRIMARY_MODEL",
         "LLM_FALLBACK_MODEL",
         "LLM_TIMEOUT_SECONDS",
+        "LLM_FALLBACK_TIMEOUT_SECONDS",
+        "REQUEST_DEADLINE_SECONDS",
+        "CIRCUIT_BREAKER_CONSECUTIVE_FAILURES",
+        "CIRCUIT_BREAKER_ERROR_RATE_THRESHOLD",
+        "CIRCUIT_BREAKER_WINDOW_SECONDS",
+        "CIRCUIT_BREAKER_OPEN_SECONDS",
+        "CIRCUIT_BREAKER_MIN_SAMPLES",
         "GUARDRAIL_MAX_CHARS",
         "DATABASE_URL",
         "SESSION_TTL_SECONDS",
@@ -222,7 +232,8 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.log_level == "INFO"
     assert defaults.catalog_mode == "auto"
     assert defaults.cache_ttl_seconds == 1800
-    assert defaults.serper_timeout_seconds == 2.0
+    assert defaults.serper_timeout_seconds == 1.0
+    assert defaults.serper_max_retries == 1
     assert defaults.serper_api_key is None
     assert defaults.redis_url is None
     assert defaults.scoring == ScoringConfig()
@@ -230,10 +241,17 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.groq_api_key is None
     assert defaults.openai_api_key is None
     assert defaults.llm_mode == "auto"
-    assert defaults.explain_mode == "auto"
+    assert defaults.explain_mode == "template"
     assert defaults.llm_primary_model == "gemini/gemini-2.5-flash"
     assert defaults.llm_fallback_model == "groq/llama-3.3-70b-versatile"
-    assert defaults.llm_timeout_seconds == 8.0
+    assert defaults.llm_timeout_seconds == 1.2
+    assert defaults.llm_fallback_timeout_seconds == 0.8
+    assert defaults.request_deadline_seconds == 3.0
+    assert defaults.circuit_breaker_consecutive_failures == 5
+    assert defaults.circuit_breaker_error_rate_threshold == 0.5
+    assert defaults.circuit_breaker_window_seconds == 30.0
+    assert defaults.circuit_breaker_open_seconds == 30.0
+    assert defaults.circuit_breaker_min_samples == 5
     assert defaults.guardrail_max_chars == 1000
     assert defaults.database_url == "sqlite+aiosqlite:///./commerce_ai.db"
     assert defaults.session_ttl_seconds == 86400
@@ -241,7 +259,19 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.cors_allowed_origins == ["http://localhost:3000"]
     assert defaults.rate_limit_rpm == 60
     assert defaults.trusted_proxy_cidrs == ["127.0.0.1/32", "::1/128"]
-    assert defaults.safe_summary()["trusted_proxy_cidrs"] == ["127.0.0.1/32", "::1/128"]
+    summary = defaults.safe_summary()
+    assert summary["trusted_proxy_cidrs"] == ["127.0.0.1/32", "::1/128"]
+    assert summary["explain_mode"] == "template"
+    assert summary["request_deadline_seconds"] == 3.0
+    assert summary["llm_timeout_seconds"] == 1.2
+    assert summary["llm_fallback_timeout_seconds"] == 0.8
+    assert summary["serper_timeout_seconds"] == 1.0
+    assert summary["serper_max_retries"] == 1
+    assert summary["circuit_breaker_consecutive_failures"] == 5
+    assert summary["circuit_breaker_error_rate_threshold"] == 0.5
+    assert summary["circuit_breaker_window_seconds"] == 30.0
+    assert summary["circuit_breaker_open_seconds"] == 30.0
+    assert summary["circuit_breaker_min_samples"] == 5
 
     env_copy = tmp_path / ".env"
     example_text = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
@@ -264,7 +294,12 @@ def test_app_settings_defaults_and_env_loading(
     assert loaded.log_level == "INFO"
     assert loaded.catalog_mode == "auto"
     assert loaded.cache_ttl_seconds == 1800
-    assert loaded.serper_timeout_seconds == 2.0
+    assert loaded.serper_timeout_seconds == 1.0
+    assert loaded.serper_max_retries == 1
+    assert loaded.explain_mode == "template"
+    assert loaded.llm_timeout_seconds == 1.2
+    assert loaded.llm_fallback_timeout_seconds == 0.8
+    assert loaded.request_deadline_seconds == 3.0
     assert loaded.redis_url is None
     assert loaded.serper_api_key is not None
     assert loaded.serper_api_key.get_secret_value() == "test-key-xyz"
@@ -464,6 +499,21 @@ def test_phase2_domain_models_and_enums() -> None:
     """T1.4 — Phase 2 enums and models validate defaults and JSON round-trips."""
     assert [m.value for m in TurnAction] == ["search", "compare", "clarify", "off_topic", "refuse"]
     assert [m.value for m in TurnStatus] == ["ok", "clarify", "off_topic", "refused", "degraded"]
+    assert [m.value for m in IntentScope] == ["shopping", "out_of_scope", "store_support"]
+
+    trace = TurnTraceRecord(
+        request_id="req-1",
+        session_id="sess-1",
+        user_input="hi",
+        action=TurnAction.CLARIFY,
+        status=TurnStatus.CLARIFY,
+        scope=IntentScope.SHOPPING,
+        tier_used="tier0",
+        language="en",
+        country=CountryCode.EG,
+    )
+    assert trace.scope == IntentScope.SHOPPING
+    assert trace.tier_used == "tier0"
 
     msg = LLMMessage(role="user", content="سماعة أنكر")
     req = LLMRequest(messages=(msg,))
@@ -607,6 +657,7 @@ def test_hexagonal_boundary_no_vendor_imports() -> None:
         "groq",
         "google",
     }
+    assert (BACKEND_DIR / "src" / "commerce_ai" / "domain" / "resilience.py").is_file()
     target_dirs = [
         BACKEND_DIR / "src" / "commerce_ai" / "config",
         BACKEND_DIR / "src" / "commerce_ai" / "domain",
@@ -747,6 +798,24 @@ def test_app_settings_secret_masking_and_invalid_values(
         AppSettings(_env_file=None, rate_limit_rpm=-1)
     with pytest.raises(ValidationError):
         AppSettings(_env_file=None, llm_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, llm_fallback_timeout_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, request_deadline_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, serper_max_retries=2)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_consecutive_failures=0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_error_rate_threshold=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_error_rate_threshold=1.5)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_window_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_open_seconds=0.0)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, circuit_breaker_min_samples=0)
     with pytest.raises(ValidationError):
         AppSettings(_env_file=None, session_ttl_seconds=0)
     with pytest.raises(ValidationError):

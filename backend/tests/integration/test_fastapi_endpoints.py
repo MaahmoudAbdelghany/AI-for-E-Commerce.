@@ -181,25 +181,21 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
     )
     fake_llm = FakeLLMClient(
         responses=[
-            # Arabic Turn 1 (Call #1 + Call #2)
+            # Arabic Turn 1 (Call #1 + Call #2; Turn 2 & Turn 3 intent steps resolve via Tier-0)
             (
                 '{"action": "search", "query": "سماعة بلوتوث أنكر", '
                 '"country": "EG", "store": "both", "is_new_product": true, "language": "ar"}'
             ),
             "أفضل عروض سماعة بلوتوث أنكر في مصر موثقة من المتاجر.",
-            # Arabic Turn 2 (Call #1 only — cache hit skips Call #2)
-            '{"action": "search", "max_budget": 2000, "is_new_product": false, "language": "ar"}',
-            # Arabic Turn 3 COMPARE (Call #1 + Call #2)
-            '{"action": "compare", "language": "ar"}',
+            # Arabic Turn 3 COMPARE (Call #2 prose)
             "مقارنة بين العرض الأول والثاني بناءً على السعر والتقييم.",
-            # English Turn 1 (Call #1 + Call #2)
+            # English Turn 1 (Call #1 + Call #2; English Turn 2 COMPARE resolves via Tier-0)
             (
                 '{"action": "search", "query": "Anker earbuds", '
                 '"country": "AE", "store": "both", "is_new_product": true, "language": "en"}'
             ),
             "Top verified Anker earbuds offers in the UAE.",
-            # English Turn 2 COMPARE (Call #1 + Call #2)
-            '{"action": "compare", "language": "en"}',
+            # English Turn 2 COMPARE (Call #2 prose)
             "Comparison of the saved UAE offers.",
         ]
     )
@@ -245,7 +241,7 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         assert body_2.active_intent.max_budget == Decimal("2000.00")
         assert all(item.offer.price <= Decimal("2000.00") for item in body_2.top_offers)
         assert body_2.telemetry.catalog_cache_hit is True
-        assert body_2.telemetry.llm_calls == 1
+        assert body_2.telemetry.llm_calls == 0
         assert upstream.calls == 1
 
         ar_t3 = await client.post(
@@ -258,6 +254,7 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         assert body_3.status == TurnStatus.OK
         assert body_3.action == TurnAction.COMPARE
         assert body_3.telemetry.catalog_called is False
+        assert body_3.telemetry.llm_calls == 1
         assert body_3.top_offers == body_2.top_offers
         assert upstream.calls == 1
 
@@ -284,6 +281,7 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         assert en_body_2.status == TurnStatus.OK
         assert en_body_2.action == TurnAction.COMPARE
         assert en_body_2.telemetry.catalog_called is False
+        assert en_body_2.telemetry.llm_calls == 1
         assert en_body_2.top_offers == en_body_1.top_offers
         assert upstream.calls == 2
 

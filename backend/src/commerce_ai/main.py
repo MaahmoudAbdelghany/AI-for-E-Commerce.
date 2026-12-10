@@ -41,6 +41,7 @@ from commerce_ai.domain.ports import (
     SpendLedger,
     TelemetryTracer,
 )
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,13 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
 
     try:
+        circuit_breakers: CircuitBreakerRegistry = getattr(
+            application.state,
+            "circuit_breakers",
+            CircuitBreakerRegistry.from_settings(settings),
+        )
+        application.state.circuit_breakers = circuit_breakers
+
         if application.state._owns_cache_store and application.state._owns_catalog_provider:
             previous_catalog = application.state.catalog_provider
             previous_cache = application.state.cache_store
@@ -130,6 +138,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 settings,
                 cache=upgraded_cache,
                 http_client=shared_http_client,
+                circuit_breakers=circuit_breakers,
             )
             await _safe_close_resource(previous_catalog, settings=settings)
             await _safe_close_resource(previous_cache, settings=settings)
@@ -139,6 +148,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             application.state.llm_client = create_llm_client(
                 settings,
                 http_client=shared_http_client,
+                circuit_breakers=circuit_breakers,
             )
             await _safe_close_resource(previous_llm, settings=settings)
 
@@ -273,10 +283,16 @@ def create_app(
     session_signer: SessionTokenSigner | None = None,
     daily_quota_store: DailyQuotaStore | None = None,
     spend_ledger: SpendLedger | None = None,
+    circuit_breakers: CircuitBreakerRegistry | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
     resolved_settings = settings if settings is not None else AppSettings()
     configure_logging(resolved_settings)
+    resolved_circuit_breakers = (
+        circuit_breakers
+        if circuit_breakers is not None
+        else CircuitBreakerRegistry.from_settings(resolved_settings)
+    )
 
     owns_cache_store = catalog_provider is None
     owns_catalog_provider = catalog_provider is None
@@ -299,6 +315,7 @@ def create_app(
         resolved_catalog_provider = create_catalog_provider(
             resolved_settings,
             cache=resolved_cache_store,
+            circuit_breakers=resolved_circuit_breakers,
         )
         cache_backend = "memory"
 
@@ -308,7 +325,10 @@ def create_app(
     elif workflow is not None:
         resolved_llm_client = None
     else:
-        resolved_llm_client = create_llm_client(resolved_settings)
+        resolved_llm_client = create_llm_client(
+            resolved_settings,
+            circuit_breakers=resolved_circuit_breakers,
+        )
 
     resolved_session_repo = (
         session_repository
@@ -385,6 +405,7 @@ def create_app(
     application.state.session_signer = resolved_session_signer
     application.state.daily_quota_store = resolved_quota_store
     application.state.spend_ledger = resolved_spend_ledger
+    application.state.circuit_breakers = resolved_circuit_breakers
     application.state.workflow = resolved_workflow
 
     application.state._owns_cache_store = owns_cache_store
