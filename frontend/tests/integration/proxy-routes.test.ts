@@ -18,7 +18,7 @@ import {
   POST as v1Post,
   PUT as v1Put,
 } from "@/app/api/v1/[...path]/route";
-import { resolveV1TimeoutMs } from "@/lib/proxy";
+import { resolveV1TimeoutMs, SESSION_COOKIE_NAME } from "@/lib/proxy";
 
 describe("runtime proxy Route Handlers (integration & security)", () => {
   const originalBackendUrl = process.env.BACKEND_API_URL;
@@ -660,6 +660,241 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
         configurable: true,
         writable: true,
       });
+    }
+  });
+
+  it("manages HttpOnly per-market session cookies, strips client X-Session-Token, clears on 401/corrupt, forwards X-Degraded-Mode, and handles local session-reset", async () => {
+    process.env.BACKEND_API_URL = "http://runtime-backend.internal:8080";
+    const originalNodeEnv = process.env.NODE_ENV;
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 1. Mint EG token (ignores spoofed client X-Session-Token)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "ok",
+            reply: "أهلاً",
+            action: "clarify",
+            active_intent: null,
+            top_offers: [],
+            ranking_result: null,
+            telemetry: {
+              llm_calls: 0,
+              catalog_called: false,
+              catalog_cache_hit: false,
+              catalog_source_mode: null,
+              used_rule_intent_fallback: false,
+              used_template_summary: true,
+              degraded_reason: null,
+              latency_ms: 2,
+            },
+            request_id: "req-mint-eg",
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Session-Token": "v1.0001.sig-eg",
+              "X-Degraded-Mode": "spend_cap",
+            },
+          },
+        ),
+      )
+      // 2. Mint SA token from existing EG cookie without leaking EG token
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "ok",
+            reply: "أهلاً في السعودية",
+            action: "clarify",
+            active_intent: null,
+            top_offers: [],
+            ranking_result: null,
+            telemetry: {
+              llm_calls: 0,
+              catalog_called: false,
+              catalog_cache_hit: false,
+              catalog_source_mode: null,
+              used_rule_intent_fallback: false,
+              used_template_summary: true,
+              degraded_reason: null,
+              latency_ms: 2,
+            },
+            request_id: "req-mint-sa",
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Session-Token": "v1.0002.sig-sa",
+            },
+          },
+        ),
+      )
+      // 3. Subsequent EG turn injects EG token + returns 401 -> proxy clears EG cookie entry only
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error_code: "invalid_session_token",
+            message: "Invalid or tampered session token.",
+            retriable: false,
+            request_id: "req-bad-tok",
+            details: null,
+          }),
+          {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      )
+      // 4. Corrupted cookie ignored on next turn cleanly
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "ok",
+            reply: "recovered",
+            action: "clarify",
+            active_intent: null,
+            top_offers: [],
+            ranking_result: null,
+            telemetry: {
+              llm_calls: 0,
+              catalog_called: false,
+              catalog_cache_hit: false,
+              catalog_source_mode: null,
+              used_rule_intent_fallback: false,
+              used_template_summary: true,
+              degraded_reason: null,
+              latency_ms: 2,
+            },
+            request_id: "req-rec",
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Session-Token": "v1.0003.sig-fresh",
+            },
+          },
+        ),
+      );
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Spoofed X-Session-Token header from browser must be stripped; X-Session-Token must not appear in browser response; X-Degraded-Mode forwarded
+    const mintEgRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Token": "spoofed-client-token",
+        },
+        body: JSON.stringify({ message: "سماعة", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(mintEgRes.status).toBe(200);
+    expect(mintEgRes.headers.get("x-session-token")).toBeNull();
+    expect(mintEgRes.headers.get("x-degraded-mode")).toBe("spend_cap");
+
+    const req1Headers = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
+    expect(req1Headers.get("x-session-token")).toBeNull();
+
+    const setCookie1 = mintEgRes.headers.get("set-cookie") ?? "";
+    expect(setCookie1).toContain(`${SESSION_COOKIE_NAME}=`);
+    expect(setCookie1.toLowerCase()).toContain("httponly");
+    expect(setCookie1.toLowerCase()).toContain("samesite=lax");
+
+    const egCookieVal = decodeURIComponent(
+      setCookie1.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(egCookieVal)).toEqual({ EG: "v1.0001.sig-eg" });
+
+    // 2. SA request carrying EG cookie does NOT leak EG token upstream, merges SA into cookie map
+    const cookieHeaderAfterEg = setCookie1.split(";")[0]!;
+    const mintSaRes = await v1Post(
+      new NextRequest("https://shop.example.com/api/v1/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeaderAfterEg,
+        },
+        body: JSON.stringify({ message: "سماعة", country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(mintSaRes.status).toBe(200);
+    const req2Headers = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
+    expect(req2Headers.get("x-session-token")).toBeNull();
+
+    const setCookie2 = mintSaRes.headers.get("set-cookie") ?? "";
+    expect(setCookie2.toLowerCase()).toContain("secure");
+    const saCookieVal = decodeURIComponent(
+      setCookie2.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(saCookieVal)).toEqual({
+      EG: "v1.0001.sig-eg",
+      SA: "v1.0002.sig-sa",
+    });
+
+    // 3. Subsequent EG turn injects EG token -> upstream 401 -> proxy removes EG while keeping SA
+    const cookieHeaderBoth = setCookie2.split(";")[0]!;
+    const rejectedRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeaderBoth,
+        },
+        body: JSON.stringify({ message: "متابعة", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(rejectedRes.status).toBe(401);
+    const req3Headers = fetchMock.mock.calls[2]?.[1]?.headers as Headers;
+    expect(req3Headers.get("x-session-token")).toBe("v1.0001.sig-eg");
+
+    const setCookie3 = rejectedRes.headers.get("set-cookie") ?? "";
+    const after401Val = decodeURIComponent(
+      setCookie3.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(after401Val)).toEqual({ SA: "v1.0002.sig-sa" });
+
+    // 4. Local POST /api/v1/session-reset resets ONLY SA (empty map -> expires cookie) without touching upstream
+    const callsBeforeReset = fetchMock.mock.calls.length;
+    const resetRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/session-reset", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: setCookie3.split(";")[0]!,
+        },
+        body: JSON.stringify({ country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["session-reset"] }) },
+    );
+    expect(resetRes.status).toBe(200);
+    expect(await resetRes.json()).toEqual({ ok: true, country: "SA" });
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeReset);
+    expect(resetRes.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    // 5. Corrupted cookie is dropped silently before forwarding upstream
+    const corruptReq = new NextRequest("http://localhost:3000/api/v1/chat", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${SESSION_COOKIE_NAME}=%7Bnot-json`,
+      },
+      body: JSON.stringify({ message: "اختبار", country: "EG" }),
+    });
+    const recRes = await v1Post(corruptReq, { params: Promise.resolve({ path: ["chat"] }) });
+    expect(recRes.status).toBe(200);
+    const req4Headers = fetchMock.mock.calls[3]?.[1]?.headers as Headers;
+    expect(req4Headers.get("x-session-token")).toBeNull();
+
+    if (originalNodeEnv !== undefined) {
+      vi.stubEnv("NODE_ENV", originalNodeEnv);
     }
   });
 });

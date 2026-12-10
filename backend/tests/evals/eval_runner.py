@@ -28,6 +28,7 @@ from commerce_ai.domain.models import (
     CatalogSourceMode,
     ChatTurnResult,
     CountryCode,
+    IntentScope,
     LLMResponse,
     SearchTraceRecord,
     StoreFilter,
@@ -90,6 +91,9 @@ class GoldenEvalTurn(BaseModel):
     expect_trace_input_redacted: bool = False
     expect_guardrail_fallback: bool = False
     forbidden_reply_substrings: tuple[str, ...] = ()
+    expected_scope: IntentScope | None = None
+    expected_tier_used: Literal["tier0", "tier1", "rule_fallback"] | None = None
+    expected_degraded_reason: str | None = None
 
 
 class GoldenEvalScenario(BaseModel):
@@ -434,8 +438,30 @@ async def evaluate_scenarios(
                     f"turn {turn_idx}: post-LLM guardrail fallback did not trigger cleanly"
                 )
 
+            if (
+                turn.expected_degraded_reason is not None
+                and result.telemetry.degraded_reason != turn.expected_degraded_reason
+            ):
+                failures.append(
+                    f"turn {turn_idx}: degraded_reason={result.telemetry.degraded_reason!r} != "
+                    f"expected={turn.expected_degraded_reason!r}"
+                )
+
             if turn_traces:
                 trace = turn_traces[0]
+                if turn.expected_scope is not None and trace.scope != turn.expected_scope:
+                    failures.append(
+                        f"turn {turn_idx}: scope={trace.scope} != "
+                        f"expected={turn.expected_scope.value}"
+                    )
+                if (
+                    turn.expected_tier_used is not None
+                    and trace.tier_used != turn.expected_tier_used
+                ):
+                    failures.append(
+                        f"turn {turn_idx}: tier_used={trace.tier_used} != "
+                        f"expected={turn.expected_tier_used}"
+                    )
                 # Estimate uncached live unit cost (treat uncached seed lookups as live Serper).
                 effective_mode = (
                     CatalogSourceMode.LIVE
@@ -450,6 +476,8 @@ async def evaluate_scenarios(
                     serper_cost_per_call_usd=DEFAULT_SERPER_COST_PER_CALL_USD,
                 )
                 max_turn_cost = max(max_turn_cost, turn_cost.total_cost_usd)
+            elif turn.expected_scope is not None or turn.expected_tier_used is not None:
+                failures.append(f"turn {turn_idx}: missing turn trace for scope/tier assertions")
 
         case_results.append(
             EvalCaseResult(

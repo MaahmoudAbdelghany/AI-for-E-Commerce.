@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { fetchHealth, fetchMarkets } from "@/lib/api";
+import { fetchHealth, fetchMarkets, resetMarketSession } from "@/lib/api";
 import type {
   ActiveComparisonState,
   BudgetValidationError,
@@ -81,7 +81,7 @@ export const MARKET_REGISTRY_FALLBACK: MarketInfoSchema[] = [
 
 export interface AppendMarketTurnPayload {
   country?: CountryCode;
-  sessionId?: string | null;
+  hasActiveSession?: boolean;
   userMessage?: ChatMessageItem;
   assistantMessage?: ChatMessageItem;
   comparison?: ActiveComparisonState | null;
@@ -252,15 +252,15 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
     const savedSessions = loadMarketSessions();
     setMarketSessions((prev) => ({
       EG:
-        prev.EG.messages.length > 0 || prev.EG.sessionId || prev.EG.activeComparison
+        prev.EG.messages.length > 0 || prev.EG.hasActiveSession || prev.EG.activeComparison
           ? prev.EG
           : savedSessions.EG,
       SA:
-        prev.SA.messages.length > 0 || prev.SA.sessionId || prev.SA.activeComparison
+        prev.SA.messages.length > 0 || prev.SA.hasActiveSession || prev.SA.activeComparison
           ? prev.SA
           : savedSessions.SA,
       AE:
-        prev.AE.messages.length > 0 || prev.AE.sessionId || prev.AE.activeComparison
+        prev.AE.messages.length > 0 || prev.AE.hasActiveSession || prev.AE.activeComparison
           ? prev.AE
           : savedSessions.AE,
     }));
@@ -329,7 +329,10 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       }
 
       const nextSession: MarketWorkspaceSession = {
-        sessionId: payload.sessionId !== undefined ? payload.sessionId : existing.sessionId,
+        hasActiveSession:
+          payload.hasActiveSession !== undefined
+            ? payload.hasActiveSession
+            : existing.hasActiveSession,
         messages: nextMessages,
         activeComparison:
           payload.comparison !== undefined ? payload.comparison : existing.activeComparison,
@@ -366,6 +369,7 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       [active]: createEmptyMarketSession(),
     }));
     setSessionResetNonce((n) => n + 1);
+    void resetMarketSession(active).catch(() => {});
   }, []);
 
   const budgetValidation = useMemo(() => validateBudgetInput(maxBudget), [maxBudget]);

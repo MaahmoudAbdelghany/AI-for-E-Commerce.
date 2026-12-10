@@ -1,5 +1,6 @@
 """Single-call asynchronous Serper.dev Shopping catalog adapter."""
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -27,6 +28,11 @@ from commerce_ai.domain.models import (
     SearchIntent,
     StoreFilter,
     StoreId,
+)
+from commerce_ai.domain.resilience import (
+    CircuitBreaker,
+    get_current_deadline_budget,
+    resolve_stage_timeout,
 )
 
 SERPER_SHOPPING_URL = "https://google.serper.dev/shopping"
@@ -170,13 +176,15 @@ def _resolve_candidate_store(
 
 
 class SerperShoppingProvider:
-    """CatalogProvider executing strictly 1 Serper.dev Shopping POST call per search."""
+    """CatalogProvider executing bounded Serper.dev Shopping POST calls with breaker/retry."""
 
     def __init__(
         self,
         api_key: SecretStr,
         *,
-        timeout_seconds: float = 2.0,
+        timeout_seconds: float = 1.0,
+        max_retries: int = 1,
+        circuit_breaker: CircuitBreaker | None = None,
         client: httpx.AsyncClient | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -186,8 +194,22 @@ class SerperShoppingProvider:
                 retriable=False,
                 reason="SERPER_API_KEY must not be empty",
             )
+        if timeout_seconds <= 0:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="timeout_seconds must be positive",
+            )
+        if max_retries < 0:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="max_retries must be non-negative",
+            )
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
+        self._max_retries = min(1, max_retries)
+        self._circuit_breaker = circuit_breaker
         self._client = http_client if http_client is not None else client
 
     def _redact_reason(self, message: str) -> str:
@@ -196,7 +218,15 @@ class SerperShoppingProvider:
             return message.replace(secret, "***")
         return message
 
-    async def _post_shopping(self, payload: dict[str, Any]) -> httpx.Response:
+    async def _post_shopping(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> httpx.Response:
+        effective_timeout = (
+            timeout_seconds if timeout_seconds is not None else self._timeout_seconds
+        )
         headers = {
             "X-API-KEY": self._api_key.get_secret_value(),
             "Content-Type": "application/json",
@@ -206,14 +236,14 @@ class SerperShoppingProvider:
                 SERPER_SHOPPING_URL,
                 json=payload,
                 headers=headers,
-                timeout=self._timeout_seconds,
+                timeout=effective_timeout,
             )
-        async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+        async with httpx.AsyncClient(timeout=effective_timeout) as client:
             return await client.post(
                 SERPER_SHOPPING_URL,
                 json=payload,
                 headers=headers,
-                timeout=self._timeout_seconds,
+                timeout=effective_timeout,
             )
 
     def _parse_item(
@@ -300,24 +330,25 @@ class SerperShoppingProvider:
         seen_offer_ids.add(offer.offer_id)
         return offer
 
-    async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
-        """Issue 1 Serper Shopping POST request and return validated regional offers."""
-        market = MARKET_REGISTRY[intent.country]
-        query = intent.query.strip()
-        if intent.store == StoreFilter.NOON:
-            query = f"{query} noon"
-        elif intent.store == StoreFilter.AMAZON:
-            query = f"{query} amazon"
-
-        request_payload = {
-            "q": query,
-            "gl": market.serper_gl,
-            "hl": intent.language,
-            "num": 40,
-        }
-
+    async def _execute_single_request(
+        self,
+        request_payload: dict[str, Any],
+        *,
+        intent: SearchIntent,
+        market: MarketConfig,
+        timeout_seconds: float,
+    ) -> CatalogSearchResult:
         try:
-            response = await self._post_shopping(request_payload)
+            response = await asyncio.wait_for(
+                self._post_shopping(request_payload, timeout_seconds=timeout_seconds),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError as exc:
+            reason = self._redact_reason(
+                f"Serper Shopping request timed out after {timeout_seconds:.2f}s"
+            )
+            logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
+            raise CatalogProviderError(provider="serper", retriable=True, reason=reason) from exc
         except httpx.TimeoutException as exc:
             reason = self._redact_reason(f"Serper Shopping request timed out: {exc}")
             logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
@@ -367,3 +398,92 @@ class SerperShoppingProvider:
             source_mode=CatalogSourceMode.LIVE,
             cache_hit=False,
         )
+
+    async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+        """Issue Serper Shopping POST with deadline budget, breaker, and <=1 in-budget retry."""
+        viable, attempt1_timeout = resolve_stage_timeout(self._timeout_seconds)
+        if not viable:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason="Serper skipped: request deadline budget exhausted",
+            )
+
+        is_half_open_probe = False
+        if self._circuit_breaker is not None:
+            if not self._circuit_breaker.allow_request():
+                raise CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason="serper circuit breaker is open",
+                )
+            is_half_open_probe = self._circuit_breaker.snapshot() == "half_open"
+
+        market = MARKET_REGISTRY[intent.country]
+        query = intent.query.strip()
+        if intent.store == StoreFilter.NOON:
+            query = f"{query} noon"
+        elif intent.store == StoreFilter.AMAZON:
+            query = f"{query} amazon"
+
+        request_payload = {
+            "q": query,
+            "gl": market.serper_gl,
+            "hl": intent.language,
+            "num": 40,
+        }
+
+        outcome_recorded = False
+        try:
+            try:
+                result = await self._execute_single_request(
+                    request_payload,
+                    intent=intent,
+                    market=market,
+                    timeout_seconds=attempt1_timeout,
+                )
+            except CatalogProviderError as first_exc:
+                budget = get_current_deadline_budget()
+                retry_timeout = (
+                    budget.stage_timeout(self._timeout_seconds, min_viable_seconds=0.15)
+                    if budget is not None
+                    else self._timeout_seconds
+                )
+                can_retry = (
+                    first_exc.retriable
+                    and self._max_retries >= 1
+                    and not is_half_open_probe
+                    and retry_timeout is not None
+                )
+                if not can_retry:
+                    if self._circuit_breaker is not None:
+                        self._circuit_breaker.record_failure()
+                        outcome_recorded = True
+                    raise
+
+                assert retry_timeout is not None
+                logger.warning(
+                    "Serper call failed (%s); retrying once within %.2fs budget",
+                    first_exc.reason,
+                    retry_timeout,
+                )
+                try:
+                    result = await self._execute_single_request(
+                        request_payload,
+                        intent=intent,
+                        market=market,
+                        timeout_seconds=retry_timeout,
+                    )
+                except CatalogProviderError:
+                    if self._circuit_breaker is not None:
+                        self._circuit_breaker.record_failure()
+                        outcome_recorded = True
+                    raise
+
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_success()
+                outcome_recorded = True
+            return result
+        finally:
+            if not outcome_recorded and self._circuit_breaker is not None:
+                self._circuit_breaker.release_probe()

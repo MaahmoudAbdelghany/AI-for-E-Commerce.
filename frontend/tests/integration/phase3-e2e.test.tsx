@@ -156,7 +156,6 @@ function makeChatResponse(overrides: Partial<ChatResponse> = {}): ChatResponse {
   const topOffers = overrides.top_offers ?? defaultOffers;
 
   return {
-    session_id: "sess-eg-e2e-1",
     status: "ok",
     reply: "إليك أفضل 3 عروض موثقة لسماعات أنكر في مصر.",
     action: "search",
@@ -266,6 +265,38 @@ type UpstreamDispatcher = (url: string, init?: RequestInit) => Promise<Response>
 
 function installFullStackRouteBridge(upstreamDispatcher: UpstreamDispatcher) {
   const upstreamSpy = vi.fn<UpstreamDispatcher>(upstreamDispatcher);
+  const cookieJar = new Map<string, string>();
+
+  const applySetCookies = (res: Response): Response => {
+    const rawCookies: string[] = [];
+    const headerWithGetSetCookie = res.headers as Headers & { getSetCookie?: () => string[] };
+    if (typeof headerWithGetSetCookie.getSetCookie === "function") {
+      rawCookies.push(...headerWithGetSetCookie.getSetCookie());
+    } else {
+      const single = res.headers.get("set-cookie");
+      if (single) {
+        rawCookies.push(single);
+      }
+    }
+    for (const raw of rawCookies) {
+      const pair = raw.split(";")[0]?.trim();
+      if (!pair) {
+        continue;
+      }
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx <= 0) {
+        continue;
+      }
+      const name = pair.slice(0, eqIdx).trim();
+      const val = pair.slice(eqIdx + 1).trim();
+      if (!val || /max-age=0/i.test(raw)) {
+        cookieJar.delete(name);
+      } else {
+        cookieJar.set(name, val);
+      }
+    }
+    return res;
+  };
 
   const bridgeFetch = vi.fn<typeof fetch>(async (input, init) => {
     if (init?.signal?.aborted) {
@@ -283,6 +314,11 @@ function installFullStackRouteBridge(upstreamDispatcher: UpstreamDispatcher) {
     const parsed = new URL(url, "http://localhost:3000");
     const method = (init?.method ?? "GET").toUpperCase();
     const requestHeaders = buildHeadersRecord(init?.headers);
+    if (cookieJar.size > 0 && !requestHeaders["cookie"] && !requestHeaders["Cookie"]) {
+      requestHeaders["cookie"] = Array.from(cookieJar.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+    }
     const bodyText = typeof init?.body === "string" ? init.body : undefined;
 
     const nextReq = new NextRequest(parsed.toString(), {
@@ -305,19 +341,19 @@ function installFullStackRouteBridge(upstreamDispatcher: UpstreamDispatcher) {
 
       switch (method) {
         case "GET":
-          return v1Get(nextReq, context);
+          return applySetCookies(await v1Get(nextReq, context));
         case "POST":
-          return v1Post(nextReq, context);
+          return applySetCookies(await v1Post(nextReq, context));
         case "PUT":
-          return v1Put(nextReq, context);
+          return applySetCookies(await v1Put(nextReq, context));
         case "PATCH":
-          return v1Patch(nextReq, context);
+          return applySetCookies(await v1Patch(nextReq, context));
         case "DELETE":
-          return v1Delete(nextReq, context);
+          return applySetCookies(await v1Delete(nextReq, context));
         case "HEAD":
-          return v1Head(nextReq, context);
+          return applySetCookies(await v1Head(nextReq, context));
         default:
-          return v1Get(nextReq, context);
+          return applySetCookies(await v1Get(nextReq, context));
       }
     }
 
@@ -325,7 +361,7 @@ function installFullStackRouteBridge(upstreamDispatcher: UpstreamDispatcher) {
   });
 
   vi.stubGlobal("fetch", bridgeFetch);
-  return { bridgeFetch, upstreamSpy };
+  return { bridgeFetch, upstreamSpy, cookieJar };
 }
 
 function renderFullApp() {
@@ -360,7 +396,8 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
     const enDict = getDictionary("en");
-    const capturedChatPayloads: ChatRequest[] = [];
+    const capturedChatPayloads: Array<Record<string, unknown>> = [];
+    const capturedSessionHeaders: Array<string | null> = [];
     let chatTurnIndex = 0;
 
     const refinedOffers = [
@@ -380,17 +417,20 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         return jsonResponse(MOCK_HEALTH, 200, { "X-Request-ID": "req-e2e-health-1" });
       }
       if (url === `${UPSTREAM_BASE}/api/v1/chat`) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as ChatRequest;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         capturedChatPayloads.push(body);
+        capturedSessionHeaders.push(new Headers(init?.headers).get("x-session-token"));
         chatTurnIndex += 1;
 
         if (chatTurnIndex === 1) {
-          return jsonResponse(makeChatResponse(), 200, { "X-Request-ID": "req-e2e-chat-1" });
+          return jsonResponse(makeChatResponse(), 200, {
+            "X-Request-ID": "req-e2e-chat-1",
+            "X-Session-Token": "v1.ege2e0001.sig1",
+          });
         }
         if (chatTurnIndex === 2) {
           return jsonResponse(
             makeChatResponse({
-              session_id: "sess-eg-e2e-1",
               reply: "تمت تصفية العروض على متجر نون تحت 2600 جنيه.",
               action: "search",
               active_intent: {
@@ -424,14 +464,16 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
               request_id: "req-e2e-chat-2",
             }),
             200,
-            { "X-Request-ID": "req-e2e-chat-2" },
+            {
+              "X-Request-ID": "req-e2e-chat-2",
+              "X-Session-Token": "v1.ege2e0001.sig1",
+            },
           );
         }
 
         // Turn 3: Compare saved offers (0 catalog re-fetch, ranking_result=null, source_mode=null)
         return jsonResponse(
           makeChatResponse({
-            session_id: "sess-eg-e2e-1",
             status: "ok",
             action: "compare",
             reply: "مقارنة سريعة للعرضين المتبقيين من نون بدون إعادة جلب الكتالوج.",
@@ -451,7 +493,10 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
             request_id: "req-e2e-compare-1",
           }),
           200,
-          { "X-Request-ID": "req-e2e-compare-1" },
+          {
+            "X-Request-ID": "req-e2e-compare-1",
+            "X-Session-Token": "v1.ege2e0001.sig1",
+          },
         );
       }
 
@@ -492,8 +537,9 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
       country: "EG",
       store: "both",
       language: "ar",
-      session_id: null,
     });
+    expect("session_id" in capturedChatPayloads[0]!).toBe(false);
+    expect(capturedSessionHeaders[0]).toBeNull();
 
     const comparisonPanel = document.getElementById("comparison-panel")!;
     const cardsAfterSearch = within(comparisonPanel).getAllByRole("article");
@@ -507,7 +553,7 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     expect(screen.getByText(arDict.workspace.telemetry.sourceSeed)).toBeInTheDocument();
     expect(screen.getByText("req-e2e-chat-1")).toBeInTheDocument();
 
-    // 2b. Refine (store=noon, budget=2600) preserves session_id
+    // 2b. Refine (store=noon, budget=2600) preserves HttpOnly X-Session-Token across turns
     await user.click(screen.getByRole("radio", { name: arDict.shell.stores.noon }));
     const budgetInput = screen.getByLabelText(/أقصى ميزانية/);
     await user.type(budgetInput, "2600");
@@ -521,12 +567,13 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
 
     expect(capturedChatPayloads[1]).toMatchObject({
       message: "أرخص سماعة أنكر من نون",
-      session_id: "sess-eg-e2e-1",
       country: "EG",
       store: "noon",
       max_budget: "2600.00",
       language: "ar",
     });
+    expect("session_id" in capturedChatPayloads[1]!).toBe(false);
+    expect(capturedSessionHeaders[1]).toBe("v1.ege2e0001.sig1");
     expect(within(comparisonPanel).getAllByRole("article")).toHaveLength(2);
     expect(screen.getByText(arDict.workspace.banners.partialResultsTitle)).toBeInTheDocument();
 
@@ -542,11 +589,12 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
 
     expect(capturedChatPayloads[2]).toMatchObject({
       message: arDict.workspace.composer.compareSavedDefaultQuery,
-      session_id: "sess-eg-e2e-1",
       country: "EG",
       store: "noon",
       max_budget: "2600.00",
     });
+    expect("session_id" in capturedChatPayloads[2]!).toBe(false);
+    expect(capturedSessionHeaders[2]).toBe("v1.ege2e0001.sig1");
     expect(screen.getByText(arDict.workspace.telemetry.sourceSaved)).toBeInTheDocument();
     expect(within(comparisonPanel).getAllByRole("article")).toHaveLength(2);
 
@@ -641,7 +689,6 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         // Explicit check for ranking_result === null AND catalog_source_mode === null with no prior rankingResult
         return jsonResponse(
           makeChatResponse({
-            session_id: "sess-sa-null-rank",
             status: "ok",
             action: "compare",
             reply: "مقارنة بدون بيانات ترتيب إضافية.",
@@ -769,7 +816,7 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     const arDict = getDictionary("ar");
     const sensitiveCardInput = "بطاقة 4532015112830366 الرقم السري CVV 742";
 
-    installFullStackRouteBridge(async (url, init) => {
+    const { cookieJar } = installFullStackRouteBridge(async (url, init) => {
       if (url === `${UPSTREAM_BASE}/api/v1/markets`) {
         return jsonResponse(MOCK_MARKETS);
       }
@@ -783,7 +830,6 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         if (body.message.includes("4532015112830366")) {
           return jsonResponse(
             makeChatResponse({
-              session_id: `sess-${market.toLowerCase()}-iso`,
               status: "refused",
               action: "refuse",
               reply: "تم رفض الطلب لاحتوائه على بيانات دفع حساسة.",
@@ -802,6 +848,8 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
               },
               request_id: "req-e2e-refuse",
             }),
+            200,
+            { "X-Session-Token": `v1.${market.toLowerCase()}tok.sig` },
           );
         }
 
@@ -813,7 +861,6 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
 
         return jsonResponse(
           makeChatResponse({
-            session_id: `sess-${market.toLowerCase()}-iso`,
             reply: `نتائج سوق ${market} جاهزة.`,
             top_offers: [offerByMarket[market]],
             ranking_result: {
@@ -825,6 +872,8 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
             },
             request_id: `req-${market.toLowerCase()}-iso`,
           }),
+          200,
+          { "X-Session-Token": `v1.${market.toLowerCase()}tok.sig` },
         );
       }
 
@@ -881,16 +930,24 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     expect(storedAfterRefuse).not.toContain("CVV 742");
     expect(storedAfterRefuse).toContain(arDict.workspace.banners.redactedUserMessage);
 
-    // Verify all 3 isolated market sessions in localStorage
+    // Verify all 3 isolated market sessions in localStorage + HttpOnly cookie map (zero session tokens in localStorage)
+    expect(storedAfterRefuse).not.toContain("v1.");
+    expect(storedAfterRefuse).not.toContain("sessionId");
     const parsedBeforeReset = JSON.parse(storedAfterRefuse) as Record<
       CountryCode,
-      { sessionId: string | null; messages: Array<{ content: string }> }
+      { hasActiveSession: boolean; messages: Array<{ content: string }> }
     >;
-    expect(parsedBeforeReset.EG.sessionId).toBe("sess-eg-iso");
-    expect(parsedBeforeReset.SA.sessionId).toBe("sess-sa-iso");
-    expect(parsedBeforeReset.AE.sessionId).toBe("sess-ae-iso");
+    expect(parsedBeforeReset.EG.hasActiveSession).toBe(true);
+    expect(parsedBeforeReset.SA.hasActiveSession).toBe(true);
+    expect(parsedBeforeReset.AE.hasActiveSession).toBe(true);
+    const jarBeforeReset = JSON.parse(decodeURIComponent(cookieJar.get("commerce_ai_sessions") ?? "{}"));
+    expect(jarBeforeReset).toEqual({
+      EG: "v1.egtok.sig",
+      SA: "v1.satok.sig",
+      AE: "v1.aetok.sig",
+    });
 
-    // Switch back to EG and click New Chat -> resets ONLY EG
+    // Switch back to EG and click New Chat -> resets ONLY EG (both localStorage and HttpOnly cookie)
     await user.click(screen.getByRole("radio", { name: /مصر/ }));
     expect(screen.getByText("EG Galaxy Buds Offer")).toBeInTheDocument();
 
@@ -900,10 +957,19 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
 
     const parsedAfterReset = JSON.parse(
       window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY) ?? "{}",
-    ) as Record<CountryCode, { sessionId: string | null; messages: unknown[]; activeComparison: unknown }>;
-    expect(parsedAfterReset.EG.sessionId).toBeNull();
+    ) as Record<CountryCode, { hasActiveSession: boolean; messages: unknown[]; activeComparison: unknown }>;
+    expect(parsedAfterReset.EG.hasActiveSession).toBe(false);
     expect(parsedAfterReset.EG.messages).toHaveLength(0);
     expect(parsedAfterReset.EG.activeComparison).toBeNull();
+    await waitFor(() => {
+      const jarAfterReset = JSON.parse(
+        decodeURIComponent(cookieJar.get("commerce_ai_sessions") ?? "{}"),
+      );
+      expect(jarAfterReset).toEqual({
+        SA: "v1.satok.sig",
+        AE: "v1.aetok.sig",
+      });
+    });
 
     // SA and AE survived EG New Chat intact
     await user.click(screen.getByRole("radio", { name: /السعودية/ }));
@@ -948,7 +1014,6 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         }
         return jsonResponse(
           makeChatResponse({
-            session_id: "sess-recovered-e2e",
             reply: "تم الاسترداد وعرض أفضل العروض بنجاح.",
             request_id: "req-e2e-recovered",
           }),
@@ -1025,7 +1090,6 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         expect(body.message).toBe(mixedQuery);
         return jsonResponse(
           makeChatResponse({
-            session_id: "sess-bidi-e2e",
             reply: mixedReply,
             top_offers: [
               makeOffer(1, "eg-bidi-1", "سماعة أنكر Soundcore Liberty 4 NC", "3299.00", "noon", "EG"),

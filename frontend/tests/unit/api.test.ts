@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ApiClientError,
+  extractDegradedMode,
   fetchHealth,
   fetchMarkets,
+  resetMarketSession,
   searchOffers,
   sendChatTurn,
 } from "@/lib/api";
@@ -72,7 +74,6 @@ describe("api client (unit & edge)", () => {
     };
 
     const chatPayload: ChatResponse = {
-      session_id: "sess-1",
       status: "ok",
       reply: "تم العثور على أفضل العروض",
       action: "search",
@@ -427,6 +428,76 @@ describe("api client (unit & edge)", () => {
       2,
       "http://localhost:8000/health",
       expect.any(Object),
+    );
+  });
+
+  it("extracts X-Degraded-Mode on /chat, /search, and 503 errors, and posts session resets", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            status: "ok",
+            reply: "Cached results only.",
+            action: "search",
+            active_intent: null,
+            top_offers: [],
+            ranking_result: null,
+            telemetry: {
+              llm_calls: 0,
+              catalog_called: false,
+              catalog_cache_hit: true,
+              catalog_source_mode: "live",
+              used_rule_intent_fallback: true,
+              used_template_summary: true,
+              degraded_reason: "spend_cap_exceeded",
+              latency_ms: 4.1,
+            },
+            request_id: "req-cap-1",
+          },
+          200,
+          { "X-Degraded-Mode": "spend_cap" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error_code: "spend_cap_cache_miss",
+            message: "Spend cap reached and cache missed.",
+            retriable: false,
+            request_id: "req-cap-503",
+            details: null,
+          },
+          503,
+          { "X-Degraded-Mode": "spend_cap", "X-Request-ID": "req-cap-503" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, country: "SA" }, 200),
+      );
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const chatRes = await sendChatTurn({ message: "earbuds" });
+    expect(extractDegradedMode(chatRes)).toBe("spend_cap");
+
+    await expect(searchOffers({ query: "earbuds" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 503,
+      errorCode: "spend_cap_cache_miss",
+      degradedMode: "spend_cap",
+      retriable: false,
+    });
+
+    const resetRes = await resetMarketSession("SA");
+    expect(resetRes).toEqual({ ok: true, country: "SA" });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/v1/session-reset",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ country: "SA" }),
+      }),
     );
   });
 });

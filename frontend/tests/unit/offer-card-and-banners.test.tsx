@@ -443,6 +443,34 @@ describe("OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (un
 
     await user.click(screen.getByRole("button", { name: enDict.workspace.banners.retryButton }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <StatusBanner
+        kind="daily_quota"
+        t={arDict}
+        detailMessage="وصلت للحد اليومي من الرسائل، جرّب تاني بكرة."
+        onRetry={onRetry}
+      />,
+    );
+    const dailyQuotaAlert = screen.getByRole("alert");
+    expect(dailyQuotaAlert).toHaveTextContent(arDict.workspace.banners.dailyQuotaTitle);
+    expect(dailyQuotaAlert).toHaveTextContent("للحد اليومي");
+    expect(
+      screen.queryByRole("button", { name: arDict.workspace.banners.retryButton }),
+    ).not.toBeInTheDocument();
+
+    rerender(<StatusBanner kind="spend_cap" t={enDict} onRetry={onRetry} />);
+    const spendCapNotice = screen.getByRole("status");
+    expect(spendCapNotice).toHaveTextContent(enDict.workspace.banners.spendCapTitle);
+    expect(
+      screen.queryByRole("button", { name: enDict.workspace.banners.retryButton }),
+    ).not.toBeInTheDocument();
+
+    rerender(<StatusBanner kind="session_expired" t={enDict} onRetry={onRetry} />);
+    const expiredAlert = screen.getByRole("alert");
+    expect(expiredAlert).toHaveTextContent(enDict.workspace.banners.sessionExpiredTitle);
+    await user.click(screen.getByRole("button", { name: enDict.workspace.banners.retryButton }));
+    expect(onRetry).toHaveBeenCalledTimes(2);
   });
 
   it("ChatThread isolates mixed Arabic/English user and assistant bubbles with dir=auto", () => {

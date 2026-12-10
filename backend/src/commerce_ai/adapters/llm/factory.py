@@ -10,6 +10,7 @@ from commerce_ai.adapters.llm.router import ModelRouterLLMClient
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.ports import LLMClient
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 _SUPPORTED_PROVIDERS = frozenset({"gemini", "groq", "openai"})
 
@@ -52,26 +53,31 @@ def _build_single_client(
     model_spec: str,
     settings: AppSettings,
     *,
+    timeout_seconds: float,
     http_client: httpx.AsyncClient | None,
+    circuit_breakers: CircuitBreakerRegistry | None,
 ) -> LLMClient | None:
     provider, model_id = _parse_model_spec(model_spec)
     api_key = _api_key_for_provider(settings, provider)
     if api_key is None:
         return None
+    breaker = circuit_breakers.get(provider) if circuit_breakers is not None else None
 
     if provider == "gemini":
         return GeminiLLMClient(
             api_key=api_key,
             model=model_id,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=timeout_seconds,
             http_client=http_client,
+            circuit_breaker=breaker,
         )
     return OpenAICompatibleLLMClient(
         api_key=api_key,
         model=model_id,
         provider=provider,
-        timeout_seconds=settings.llm_timeout_seconds,
+        timeout_seconds=timeout_seconds,
         http_client=http_client,
+        circuit_breaker=breaker,
     )
 
 
@@ -79,6 +85,7 @@ def create_llm_client(
     settings: AppSettings,
     *,
     http_client: httpx.AsyncClient | None = None,
+    circuit_breakers: CircuitBreakerRegistry | None = None,
 ) -> LLMClient | None:
     """Resolve FakeLLMClient, routed live LLMClient, or None honoring settings.llm_mode."""
     if settings.llm_mode == "fake":
@@ -94,23 +101,40 @@ def create_llm_client(
     primary = _build_single_client(
         settings.llm_primary_model,
         settings,
+        timeout_seconds=settings.llm_timeout_seconds,
         http_client=http_client,
+        circuit_breakers=circuit_breakers,
+    )
+    fallback_timeout = (
+        settings.llm_fallback_timeout_seconds
+        if primary is not None
+        else settings.llm_timeout_seconds
     )
     fallback = (
         _build_single_client(
             settings.llm_fallback_model,
             settings,
+            timeout_seconds=fallback_timeout,
             http_client=http_client,
+            circuit_breakers=circuit_breakers,
         )
         if settings.llm_fallback_model is not None
         else None
     )
 
     if primary is not None:
-        return ModelRouterLLMClient(primary=primary, fallback=fallback)
+        return ModelRouterLLMClient(
+            primary=primary,
+            fallback=fallback,
+            fallback_timeout_seconds=settings.llm_fallback_timeout_seconds,
+        )
 
     if fallback is not None:
-        return ModelRouterLLMClient(primary=fallback, fallback=None)
+        return ModelRouterLLMClient(
+            primary=fallback,
+            fallback=None,
+            fallback_timeout_seconds=settings.llm_fallback_timeout_seconds,
+        )
 
     if settings.llm_mode == "live":
         raise LLMProviderError(

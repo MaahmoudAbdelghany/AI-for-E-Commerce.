@@ -1,11 +1,18 @@
 """Single-failover model router implementing the LLMClient port."""
 
+import asyncio
 import inspect
 import logging
 
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMRequest, LLMResponse
 from commerce_ai.domain.ports import LLMClient
+from commerce_ai.domain.resilience import (
+    DeadlineBudget,
+    bind_deadline_budget,
+    get_current_deadline_budget,
+    reset_deadline_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +34,12 @@ class ModelRouterLLMClient:
         self,
         primary: LLMClient,
         fallback: LLMClient | None = None,
+        *,
+        fallback_timeout_seconds: float = 0.8,
     ) -> None:
         self._primary = primary
         self._fallback = fallback
+        self._fallback_timeout_seconds = max(0.05, float(fallback_timeout_seconds))
 
     @property
     def primary(self) -> LLMClient:
@@ -42,17 +52,46 @@ class ModelRouterLLMClient:
         return self._fallback
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
-        """Complete using primary, falling back at most once on LLMProviderError."""
+        """Complete using primary, falling back at most once within remaining DeadlineBudget."""
         try:
             return await self._primary.complete(request)
         except LLMProviderError as exc:
             if self._fallback is None:
                 raise
+            parent_budget = get_current_deadline_budget()
+            if parent_budget is not None:
+                fb_timeout = parent_budget.stage_timeout(self._fallback_timeout_seconds)
+                if fb_timeout is None:
+                    logger.warning(
+                        "Primary LLM failed (%s); skipping fallback due to exhausted deadline",
+                        exc,
+                    )
+                    raise
+                fb_budget = DeadlineBudget(fb_timeout, clock=parent_budget.clock)
+            else:
+                fb_timeout = self._fallback_timeout_seconds
+                fb_budget = DeadlineBudget(fb_timeout)
+
             logger.warning(
-                "Primary LLM client failed (%s); falling back once to secondary model",
+                "Primary LLM client failed (%s); falling back once within %.2fs budget",
                 exc,
+                fb_timeout,
             )
-            fallback_response = await self._fallback.complete(request)
+            token = bind_deadline_budget(fb_budget)
+            try:
+                try:
+                    fallback_response = await asyncio.wait_for(
+                        self._fallback.complete(request),
+                        timeout=fb_timeout + 0.05,
+                    )
+                except TimeoutError as fb_exc:
+                    raise LLMProviderError(
+                        provider="fallback",
+                        retriable=True,
+                        reason=f"Fallback LLM timed out after {fb_timeout:.2f}s",
+                    ) from fb_exc
+            finally:
+                reset_deadline_budget(token)
             return fallback_response.model_copy(update={"used_fallback_model": True})
 
     async def aclose(self) -> None:

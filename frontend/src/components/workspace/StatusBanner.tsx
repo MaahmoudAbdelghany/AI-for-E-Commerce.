@@ -7,9 +7,12 @@ export type StatusBannerKind =
   | "off_topic"
   | "refused"
   | "degraded"
+  | "spend_cap"
   | "partial"
   | "no_results"
   | "rate_limit"
+  | "daily_quota"
+  | "session_expired"
   | "network_error"
   | "generic_error";
 
@@ -27,9 +30,12 @@ const BANNER_STYLES: Record<StatusBannerKind, string> = {
   off_topic: "border-slate-300 bg-slate-100 text-slate-900",
   refused: "border-rose-300 bg-rose-50 text-rose-950",
   degraded: "border-amber-300 bg-amber-50 text-amber-950",
+  spend_cap: "border-amber-200 bg-amber-50 text-amber-950",
   partial: "border-amber-200 bg-amber-50 text-amber-950",
   no_results: "border-slate-300 bg-slate-50 text-slate-900",
   rate_limit: "border-amber-300 bg-amber-50 text-amber-950",
+  daily_quota: "border-amber-300 bg-amber-50 text-amber-950",
+  session_expired: "border-rose-300 bg-rose-50 text-rose-950",
   network_error: "border-rose-300 bg-rose-50 text-rose-950",
   generic_error: "border-rose-300 bg-rose-50 text-rose-950",
 };
@@ -38,6 +44,8 @@ const ALERT_KINDS = new Set<StatusBannerKind>([
   "refused",
   "degraded",
   "rate_limit",
+  "daily_quota",
+  "session_expired",
   "network_error",
   "generic_error",
 ]);
@@ -96,6 +104,18 @@ export function StatusBanner({
             )
           : t.workspace.banners.rateLimitGeneric;
       break;
+    case "daily_quota":
+      title = t.workspace.banners.dailyQuotaTitle;
+      body = detailMessage || t.workspace.banners.dailyQuotaHint;
+      break;
+    case "session_expired":
+      title = t.workspace.banners.sessionExpiredTitle;
+      body = detailMessage || t.workspace.banners.sessionExpiredHint;
+      break;
+    case "spend_cap":
+      title = t.workspace.banners.spendCapTitle;
+      body = detailMessage || t.workspace.banners.spendCapHint;
+      break;
     case "network_error":
       title = t.workspace.banners.networkErrorTitle;
       body = t.workspace.banners.networkErrorBody;
@@ -110,6 +130,7 @@ export function StatusBanner({
     onRetry !== undefined &&
     (kind === "degraded" ||
       kind === "rate_limit" ||
+      kind === "session_expired" ||
       kind === "network_error" ||
       kind === "generic_error");
 

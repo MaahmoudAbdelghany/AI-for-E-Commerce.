@@ -8,9 +8,10 @@ from dataclasses import dataclass, field
 
 from pydantic import ValidationError
 
-from commerce_ai.domain.errors import CacheStoreError
+from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError
 from commerce_ai.domain.models import CatalogSearchResult, SearchIntent
 from commerce_ai.domain.ports import CacheStore, CatalogProvider
+from commerce_ai.domain.resilience import get_current_deadline_budget
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,15 @@ class CachedCatalogProvider:
                     if self._in_flight.get(cache_key) is current_task:
                         self._in_flight.pop(cache_key, None)
 
+    async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
+        """Read cached offers for intent without calling the upstream CatalogProvider."""
+        cache_key = intent.catalog_cache_key()
+        async with self._use_key_lock(cache_key):
+            cached_result = await self._read_cached_result(cache_key)
+            if cached_result is None:
+                return None
+            return cached_result.model_copy(update={"offers": list(cached_result.offers)})
+
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
         """Serve cached CatalogSearchResult on hit or coalesce concurrent cold misses."""
         cache_key = intent.catalog_cache_key()
@@ -129,11 +139,37 @@ class CachedCatalogProvider:
             if cached_result is not None:
                 return cached_result
 
+            budget = get_current_deadline_budget()
+            if budget is not None and budget.remaining() <= 0.0:
+                raise CatalogProviderError(
+                    provider="catalog",
+                    retriable=True,
+                    reason="Catalog request skipped: request deadline budget exhausted",
+                )
+
             task = self._in_flight.get(cache_key)
             if task is None:
                 task = asyncio.create_task(self._fetch_and_cache(cache_key, intent))
                 task.add_done_callback(_consume_unretrieved_exception)
                 self._in_flight[cache_key] = task
 
-        result = await asyncio.shield(task)
+        budget = get_current_deadline_budget()
+        if budget is not None:
+            remaining = budget.remaining()
+            if remaining <= 0.0:
+                raise CatalogProviderError(
+                    provider="catalog",
+                    retriable=True,
+                    reason="Catalog single-flight wait skipped: request deadline budget exhausted",
+                )
+            try:
+                result = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except TimeoutError as exc:
+                raise CatalogProviderError(
+                    provider="catalog",
+                    retriable=True,
+                    reason="Catalog single-flight wait exceeded request deadline budget",
+                ) from exc
+        else:
+            result = await asyncio.shield(task)
         return result.model_copy(update={"offers": list(result.offers)})

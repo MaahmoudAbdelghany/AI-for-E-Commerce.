@@ -22,8 +22,11 @@ from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.dependencies import (
     get_catalog_provider,
+    get_daily_quota_store,
     get_request_id,
+    get_session_signer,
     get_settings,
+    get_spend_ledger,
     get_workflow,
 )
 from commerce_ai.api.errors import register_exception_handlers
@@ -35,6 +38,7 @@ from commerce_ai.api.middleware import (
 )
 from commerce_ai.api.schemas import (
     ChatRequest,
+    ChatResponse,
     ErrorResponse,
     HealthResponse,
     MarketInfoSchema,
@@ -247,6 +251,8 @@ async def test_cors_middleware_origins_and_exposed_headers() -> None:
         exposed = normal_ok.headers["access-control-expose-headers"]
         assert "X-Request-ID" in exposed
         assert "Retry-After" in exposed
+        assert "X-Session-Token" in exposed
+        assert "X-Degraded-Mode" in exposed
         assert "access-control-allow-credentials" not in normal_ok.headers
 
         preflight_bad = await client.options(
@@ -573,12 +579,13 @@ async def test_health_response_has_zero_secrets_and_degraded_flag() -> None:
 
 def test_api_schema_validation_boundaries() -> None:
     """T1.6: DTO bounds for ChatRequest, SearchRequest, and MarketsResponse."""
-    # ChatRequest lets raw message strings pass to workflow guardrails while validating filters.
+    # ChatRequest lets raw message strings pass to workflow guardrails while rejecting session_id.
+    assert "session_id" not in ChatRequest.model_fields
+    assert "session_id" not in ChatResponse.model_fields
     raw_empty = ChatRequest(message="")
     assert raw_empty.message == ""
-    raw_long = ChatRequest(message="x" * 2500, session_id="  sess-123  ")
+    raw_long = ChatRequest(message="x" * 2500)
     assert len(raw_long.message) == 2500
-    assert raw_long.session_id == "sess-123"
     assert raw_long.country == CountryCode.EG
 
     assert ChatRequest(message="hi", max_budget=Decimal("10000000.00")).max_budget == Decimal(
@@ -586,18 +593,13 @@ def test_api_schema_validation_boundaries() -> None:
     )
     for bad_chat in (
         {"message": "hi", "extra": 1},
+        {"message": "hi", "session_id": "raw-sid"},
         {"message": "hi", "country": "US"},
         {"message": "hi", "max_budget": 0},
         {"message": "hi", "max_budget": -5},
         {"message": "hi", "max_budget": "10000000.01"},
         {"message": "hi", "max_budget": "1e50"},
         {"message": "hi", "language": "fr"},
-        {"message": "hi", "session_id": ""},
-        {"message": "hi", "session_id": "   "},
-        {"message": "hi", "session_id": "a" * 129},
-        {"message": "hi", "session_id": "bad\nid"},
-        {"message": "hi", "session_id": "bad\u202eid"},
-        {"message": "hi", "session_id": "bad\U000e0069id"},
     ):
         with pytest.raises(ValidationError):
             ChatRequest.model_validate(bad_chat)
@@ -706,6 +708,12 @@ async def test_dependencies_and_api_hexagonal_boundary() -> None:
         get_workflow(empty_req)
     with pytest.raises(RuntimeError):
         get_catalog_provider(empty_req)
+    with pytest.raises(RuntimeError):
+        get_session_signer(empty_req)
+    with pytest.raises(RuntimeError):
+        get_daily_quota_store(empty_req)
+    with pytest.raises(RuntimeError):
+        get_spend_ledger(empty_req)
 
     # AST hexagonal boundary check across every file under commerce_ai/api/.
     forbidden_prefixes = (

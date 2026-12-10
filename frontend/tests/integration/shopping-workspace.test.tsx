@@ -139,7 +139,6 @@ function makeTop3Offers(country: CountryCode = "EG"): RankedOffer[] {
 function makeChatResponse(overrides: Partial<ChatResponse> = {}): ChatResponse {
   const topOffers = overrides.top_offers ?? makeTop3Offers("EG");
   return {
-    session_id: "sess-eg-1",
     status: "ok",
     reply: "إليك أفضل 3 عروض موثقة لسماعات أنكر.",
     action: "search",
@@ -234,7 +233,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       .mockResolvedValueOnce(makeChatResponse())
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-eg-1",
           reply: "تم تحديث النتائج لميزانية أقل.",
           request_id: "req-chat-2",
         }),
@@ -286,7 +284,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
         2,
         expect.objectContaining({
           message: "أرخص سعر متاح\nتحت 3000",
-          session_id: "sess-eg-1",
           country: "EG",
         }),
         expect.any(AbortSignal),
@@ -297,8 +294,9 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     const storedRaw = window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY);
     expect(storedRaw).not.toBeNull();
+    expect(storedRaw).not.toContain("sessionId");
     const stored = JSON.parse(storedRaw!);
-    expect(stored.EG.sessionId).toBe("sess-eg-1");
+    expect(stored.EG.hasActiveSession).toBe(true);
     expect(stored.EG.messages).toHaveLength(4);
     expect(stored.EG.activeComparison.rankedOffers).toHaveLength(3);
   });
@@ -309,7 +307,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     mockedSendChatTurn.mockResolvedValueOnce(
       makeChatResponse({
-        session_id: "sess-preserve-thread",
         reply: "نتائج المحادثة المحفوظة",
       }),
     );
@@ -394,7 +391,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     expect(screen.getByText("نتائج المحادثة المحفوظة")).toBeInTheDocument();
   });
 
-  it("Compare Saved Offers requires an active Chat sessionId with >= 2 offers and dispatches comparison chat turn cleanly", async () => {
+  it("Compare Saved Offers requires an active Chat session with >= 2 offers and dispatches comparison chat turn cleanly", async () => {
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
 
@@ -417,7 +414,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     mockedSendChatTurn
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-cmp",
           top_offers: singleOffer,
           ranking_result: {
             ranked_offers: singleOffer,
@@ -430,7 +426,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-cmp",
           top_offers: twoOffers,
           ranking_result: {
             ranked_offers: twoOffers,
@@ -443,7 +438,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-cmp",
           action: "compare",
           status: "ok",
           reply: "مقارنة تفصيلية بين العرضين المحفوظين.",
@@ -471,7 +465,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       screen.queryByRole("button", { name: arDict.workspace.composer.compareSavedButton }),
     ).not.toBeInTheDocument();
 
-    // 2 offers from Direct Search only (sessionId === null) -> still absent
+    // 2 offers from Direct Search only (hasActiveSession === false) -> still absent
     await user.click(screen.getByRole("tab", { name: arDict.workspace.searchModeLabel }));
     await user.type(screen.getByLabelText(arDict.workspace.composer.searchLabel), "anker");
     await user.click(screen.getByRole("button", { name: arDict.workspace.composer.searchButton }));
@@ -490,7 +484,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       screen.queryByRole("button", { name: arDict.workspace.composer.compareSavedButton }),
     ).not.toBeInTheDocument();
 
-    // 2 offers with active Chat sessionId -> button appears
+    // 2 offers with active Chat session -> button appears
     await user.type(composer, "سماعتين أنكر");
     await user.click(screen.getByRole("button", { name: arDict.workspace.composer.sendButton }));
     await waitFor(() =>
@@ -508,7 +502,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
         3,
         expect.objectContaining({
           message: arDict.workspace.composer.compareSavedDefaultQuery,
-          session_id: "sess-cmp",
           country: "EG",
         }),
         expect.any(AbortSignal),
@@ -527,7 +520,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     mockedSendChatTurn.mockResolvedValueOnce(
       makeChatResponse({
-        session_id: "sess-eg-iso",
         reply: "نتائج مصر الجاهزة",
         top_offers: makeTop3Offers("EG"),
       }),
@@ -722,7 +714,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     expect(capturedSecondSignal?.aborted).toBe(true);
     resolveSecond(
       makeChatResponse({
-        session_id: "sess-stale-ae",
         reply: "عرض متأخر بعد محادثة جديدة",
       }),
     );
@@ -784,14 +775,12 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     mockedSendChatTurn
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           reply: "تمت إضافة العروض الأولية",
           top_offers: makeTop3Offers("EG"),
         }),
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           status: "clarify",
           action: "clarify",
           reply: "ما نوع المنتج الذي تبحث عنه؟",
@@ -802,7 +791,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           status: "off_topic",
           action: "off_topic",
           reply: "أساعدك فقط في التسوق.",
@@ -813,7 +801,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           status: "refused",
           action: "refuse",
           reply: "عذراً، لا يمكن قبول بيانات البطاقات أو المعلومات الحساسة.",
@@ -824,7 +811,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           status: "degraded",
           action: "search",
           reply: "تعذر الوصول لمزود العروض مؤقتاً.",
@@ -845,7 +831,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-status",
           status: "ok",
           action: "search",
           reply: "تم استعادة عروض اللابتوب.",
@@ -1011,7 +996,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       )
       .mockResolvedValueOnce(
         makeChatResponse({
-          session_id: "sess-recovered",
           reply: "تم الاسترداد وعرض أفضل 3 عروض.",
           top_offers: makeTop3Offers("EG"),
         }),
@@ -1092,7 +1076,6 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     mockedSendChatTurn.mockResolvedValueOnce(
       makeChatResponse({
-        session_id: "sess-bidi",
         reply: "تم العثور على Anker Soundcore R50i بسعر ممتاز.",
         top_offers: [
           makeOffer(1, "bidi-1", "سماعة أنكر Soundcore Liberty 4 NC", "3299.00", "noon", "EG"),
@@ -1123,5 +1106,84 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       name: "سماعة أنكر Soundcore Liberty 4 NC",
     });
     expect(mixedCardHeading).toHaveAttribute("dir", "auto");
+  });
+
+  it("renders Feature 5.1 daily quota (429), session-expired (401 + Retry recovery), and spend_cap banners preserving cached Top-3 cards", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+
+    const cachedSpendCapChat = makeChatResponse({
+      status: "ok",
+      reply: "عرض النتائج المحفوظة فقط.",
+      top_offers: makeTop3Offers("EG"),
+      telemetry: {
+        llm_calls: 0,
+        catalog_called: false,
+        catalog_cache_hit: true,
+        catalog_source_mode: "live",
+        used_rule_intent_fallback: true,
+        used_template_summary: true,
+        degraded_reason: "spend_cap_exceeded",
+        latency_ms: 8,
+      },
+      request_id: "req-spend-cap-hit",
+    });
+
+    mockedSendChatTurn
+      // 1. 401 session expired -> clears hasActiveSession -> Retry succeeds
+      .mockRejectedValueOnce(
+        new ApiClientError({
+          status: 401,
+          errorCode: "invalid_session_token",
+          message: "Session expired.",
+          retriable: false,
+          requestId: "req-401",
+        }),
+      )
+      // 2. Spend-cap cache hit -> preserves Top-3 cards + subtle spend_cap banner
+      .mockResolvedValueOnce(cachedSpendCapChat)
+      // 3. 429 daily quota -> daily_quota alert without Retry button
+      .mockRejectedValueOnce(
+        new ApiClientError({
+          status: 429,
+          errorCode: "daily_session_quota_exceeded",
+          message: "وصلت للحد اليومي من الرسائل، جرّب تاني بكرة.",
+          retriable: false,
+          retryAfterSeconds: 3600,
+          requestId: "req-daily-429",
+        }),
+      );
+
+    renderWorkspaceWithShell();
+
+    const composer = screen.getByLabelText(arDict.workspace.composer.chatLabel);
+    await user.type(composer, "سماعة أنكر{Enter}");
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(arDict.workspace.banners.sessionExpiredTitle);
+    });
+    const storedAfter401 = JSON.parse(
+      window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY) ?? "{}",
+    );
+    expect(storedAfter401.EG.hasActiveSession).toBe(false);
+
+    // Retry succeeds into spend-cap cached Top-3 results
+    await user.click(screen.getByRole("button", { name: arDict.workspace.banners.retryButton }));
+    await waitFor(() => {
+      expect(screen.getByText("Anker Soundcore Liberty 4 NC")).toBeInTheDocument();
+    });
+    const spendCapNotice = screen.getByText(arDict.workspace.banners.spendCapTitle).closest('[role="status"]');
+    expect(spendCapNotice).not.toBeNull();
+
+    // Daily quota 429 renders localized title and omits Retry button
+    await user.type(composer, "سؤال إضافي{Enter}");
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(arDict.workspace.banners.dailyQuotaTitle);
+      expect(alert).toHaveTextContent("للحد اليومي");
+    });
+    expect(
+      screen.queryByRole("button", { name: arDict.workspace.banners.retryButton }),
+    ).not.toBeInTheDocument();
   });
 });

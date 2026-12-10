@@ -20,6 +20,13 @@ from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMMessage, LLMRequest, LLMResponse
 from commerce_ai.domain.ports import LLMClient
+from commerce_ai.domain.resilience import (
+    CircuitBreaker,
+    CircuitBreakerRegistry,
+    DeadlineBudget,
+    bind_deadline_budget,
+    reset_deadline_budget,
+)
 
 
 def _sample_request(*, json_mode: bool = True) -> LLMRequest:
@@ -514,3 +521,134 @@ def test_live_smoke_marker_registered_and_deselected(
     registered_markers = "\n".join(str(marker) for marker in request.config.getini("markers"))
     assert "live:" in registered_markers
     assert request.config.option.markexpr == "not live"
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+async def test_llm_zero_retries_circuit_breaker_and_deadline_failover() -> None:
+    """T1.7 & T3.3 — 0 LLM retries, breaker open skips HTTP, failover obeys remaining budget."""
+    clock = _FakeClock()
+    gem_calls: list[httpx.Request] = []
+    groq_calls: list[httpx.Request] = []
+
+    def gem_503(request: httpx.Request) -> httpx.Response:
+        gem_calls.append(request)
+        clock.advance(2.4)
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    def groq_ok(request: httpx.Request) -> httpx.Response:
+        groq_calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "model": "llama-3.3-70b-versatile",
+                "choices": [{"message": {"content": '{"action":"search","query":"ok"}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    gem_breaker = CircuitBreaker("gemini", consecutive_failures=2, open_seconds=30.0, clock=clock)
+    groq_breaker = CircuitBreaker("groq", consecutive_failures=2, open_seconds=30.0, clock=clock)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(gem_503)) as gem_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(groq_ok)) as groq_http,
+    ):
+        gemini = GeminiLLMClient(
+            api_key=SecretStr("gem-key"),
+            timeout_seconds=1.2,
+            http_client=gem_http,
+            circuit_breaker=gem_breaker,
+        )
+        groq = OpenAICompatibleLLMClient(
+            api_key=SecretStr("groq-key"),
+            model="groq/llama-3.3-70b-versatile",
+            timeout_seconds=1.2,
+            http_client=groq_http,
+            circuit_breaker=groq_breaker,
+        )
+        router = ModelRouterLLMClient(
+            primary=gemini,
+            fallback=groq,
+            fallback_timeout_seconds=0.8,
+        )
+
+        # Call 1: Gemini takes 2.4s & fails 503 (0 retries -> 1 HTTP call);
+        # remaining budget is 0.6s (< 0.8s cap), so Groq receives timeout=0.6s.
+        budget = DeadlineBudget(3.0, clock=clock)
+        token = bind_deadline_budget(budget)
+        try:
+            resp = await router.complete(_sample_request())
+        finally:
+            reset_deadline_budget(token)
+
+        assert resp.used_fallback_model is True
+        assert len(gem_calls) == 1
+        assert len(groq_calls) == 1
+        assert groq_calls[0].extensions["timeout"]["read"] == pytest.approx(0.6)
+
+        # Call 2: Primary fails (trips gem_breaker to open after 2 consecutive failures),
+        # and remaining budget drops below 0.05s so fallback is skipped immediately (T3.3).
+        clock_exhaust = _FakeClock()
+
+        def gem_slow_fail(request: httpx.Request) -> httpx.Response:
+            gem_calls.append(request)
+            clock_exhaust.advance(2.98)
+            return httpx.Response(500, json={"error": "boom"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gem_slow_fail)) as slow_hc:
+            gemini_slow = GeminiLLMClient(
+                api_key=SecretStr("gem-key"),
+                timeout_seconds=1.2,
+                http_client=slow_hc,
+                circuit_breaker=gem_breaker,
+            )
+            router_exhaust = ModelRouterLLMClient(
+                primary=gemini_slow,
+                fallback=groq,
+                fallback_timeout_seconds=0.8,
+            )
+            budget2 = DeadlineBudget(3.0, clock=clock_exhaust)
+            tok2 = bind_deadline_budget(budget2)
+            try:
+                with pytest.raises(LLMProviderError) as exc_info:
+                    await router_exhaust.complete(_sample_request())
+                assert exc_info.value.provider == "gemini"
+            finally:
+                reset_deadline_budget(tok2)
+
+        assert len(gem_calls) == 2
+        assert len(groq_calls) == 1  # fallback skipped on exhausted budget
+        assert gem_breaker.snapshot() == "open"
+
+        # Call 3: With gem_breaker open, Gemini executes 0 HTTP requests and fails over to Groq
+        resp3 = await router.complete(_sample_request())
+        assert resp3.used_fallback_model is True
+        assert len(gem_calls) == 2  # still 2 — 0 HTTP calls when breaker is open
+        assert len(groq_calls) == 2
+
+    # Factory wires container CircuitBreakerRegistry cleanly
+    registry = CircuitBreakerRegistry.from_settings(AppSettings(_env_file=None))
+    routed = create_llm_client(
+        AppSettings(
+            _env_file=None,
+            llm_mode="auto",
+            gemini_api_key=SecretStr("gem-k"),
+            groq_api_key=SecretStr("groq-k"),
+        ),
+        circuit_breakers=registry,
+    )
+    assert isinstance(routed, ModelRouterLLMClient)
+    assert isinstance(routed.primary, GeminiLLMClient)
+    assert isinstance(routed.fallback, OpenAICompatibleLLMClient)
+    assert routed.primary._circuit_breaker is registry.get("gemini")
+    assert routed.fallback._circuit_breaker is registry.get("groq")

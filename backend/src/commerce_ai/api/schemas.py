@@ -39,7 +39,6 @@ class ChatRequest(BaseModel):
 
     # Raw str lets empty, oversized, injection, and PII inputs reach workflow guardrails -> refused.
     message: str
-    session_id: str | None = Field(default=None, min_length=1, max_length=128)
     country: CountryCode = CountryCode.EG
     store: StoreFilter | None = None
     max_budget: Decimal | None = Field(
@@ -50,25 +49,12 @@ class ChatRequest(BaseModel):
     )
     language: Literal["ar", "en"] | None = None
 
-    @field_validator("session_id")
-    @classmethod
-    def _validate_session_id(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if _has_control_or_bidi_chars(value):
-            raise ValueError("session_id must not contain control or bidi characters")
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("session_id must not be blank")
-        return cleaned
-
 
 class ChatResponse(BaseModel):
     """Structured conversational response wrapping bounded workflow output."""
 
     model_config = ConfigDict(extra="forbid")
 
-    session_id: str
     status: TurnStatus
     reply: str
     action: TurnAction

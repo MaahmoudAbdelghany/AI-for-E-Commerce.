@@ -301,3 +301,57 @@ def render_degraded_catalog_message(
             "Please try again in a moment."
         )
     return "The marketplace catalog provider is currently unavailable. Please try again later."
+
+
+def render_spend_cap_cache_miss_message(*, language: Literal["ar", "en"]) -> str:
+    """Render honest localized message when daily spend cap blocks live search on cache miss."""
+    if language == "ar":
+        return (
+            "عذراً، تم الوصول إلى الحد اليومي للبحث المباشر حالياً ولا تتوفر نتائج مخزنة "
+            "مطابقة لهذا الطلب. يرجى المحاولة لاحقاً أو تجربة البحث عن منتج شائع آخر."
+        )
+    return (
+        "The daily live-search budget limit has been reached and no cached offers are available "
+        "for this query right now. Please try again later or search for another popular product."
+    )
+
+
+def render_store_support_message(*, language: Literal["ar", "en"]) -> str:
+    """Redirect order tracking, refunds, returns, and account issues to Noon/Amazon support."""
+    if language == "ar":
+        return (
+            "أنا مساعد تسوق لمقارنة عروض المنتجات فقط ولا أستطيع متابعة الطلبات أو تنفيذ "
+            "المرتجعات أو الاسترداد. يُرجى التواصل مباشرة مع خدمة عملاء نون أو أمازون عبر "
+            "التطبيق أو الحساب الرسمي للمتجر."
+        )
+    return (
+        "I am a product comparison assistant and cannot track orders, process returns, "
+        "or issue refunds. Please contact Noon or Amazon customer support directly through "
+        "their official app or account help center."
+    )
+
+
+def render_greeting_message(*, language: Literal["ar", "en"]) -> str:
+    """Render zero-token bilingual greeting inviting a shopping query."""
+    if language == "ar":
+        return (
+            "أهلاً بك! أنا مساعدك للتسوق ومقارنة أفضل العروض الموثقة عبر نون وأمازون "
+            "في مصر والسعودية والإمارات. ما المنتج الذي تبحث عنه اليوم؟"
+        )
+    return (
+        "Hello! I am your shopping assistant for comparing verified Noon and Amazon offers "
+        "in Egypt, Saudi Arabia, and the UAE. What product are you looking for today?"
+    )
+
+
+def render_thanks_message(*, language: Literal["ar", "en"]) -> str:
+    """Render zero-token bilingual thank-you reply preserving session context."""
+    if language == "ar":
+        return (
+            "على الرحب والسعة! يسعدني مساعدتك دائماً في البحث عن المنتجات أو تعديل "
+            "الميزانية أو مقارنة العروض."
+        )
+    return (
+        "You're welcome! Let me know anytime if you want to search for another product, "
+        "adjust your budget, or compare offers."
+    )

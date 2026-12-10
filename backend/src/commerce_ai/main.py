@@ -17,6 +17,8 @@ from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
 from commerce_ai.adapters.observability.factory import create_telemetry_tracer
 from commerce_ai.adapters.observability.logging import configure_logging
+from commerce_ai.adapters.quota.factory import create_quota_store, create_spend_ledger
+from commerce_ai.adapters.quota.memory import InMemoryDailyQuotaStore, InMemorySpendLedger
 from commerce_ai.adapters.ratelimit.factory import create_rate_limiter
 from commerce_ai.adapters.ratelimit.redis_limiter import RedisSlidingWindowRateLimiter
 from commerce_ai.adapters.session.factory import create_session_repository
@@ -26,16 +28,20 @@ from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.errors import register_exception_handlers, scrub_error_text
 from commerce_ai.api.middleware import SlidingWindowRateLimiter, configure_middleware
 from commerce_ai.api.routes import router as api_router
+from commerce_ai.api.session_tokens import SessionTokenSigner
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import SessionStoreError
 from commerce_ai.domain.ports import (
     CacheStore,
     CatalogProvider,
+    DailyQuotaStore,
     LLMClient,
     RateLimiter,
     SessionRepository,
+    SpendLedger,
     TelemetryTracer,
 )
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +116,13 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
 
     try:
+        circuit_breakers: CircuitBreakerRegistry = getattr(
+            application.state,
+            "circuit_breakers",
+            CircuitBreakerRegistry.from_settings(settings),
+        )
+        application.state.circuit_breakers = circuit_breakers
+
         if application.state._owns_cache_store and application.state._owns_catalog_provider:
             previous_catalog = application.state.catalog_provider
             previous_cache = application.state.cache_store
@@ -125,6 +138,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 settings,
                 cache=upgraded_cache,
                 http_client=shared_http_client,
+                circuit_breakers=circuit_breakers,
             )
             await _safe_close_resource(previous_catalog, settings=settings)
             await _safe_close_resource(previous_cache, settings=settings)
@@ -134,6 +148,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             application.state.llm_client = create_llm_client(
                 settings,
                 http_client=shared_http_client,
+                circuit_breakers=circuit_breakers,
             )
             await _safe_close_resource(previous_llm, settings=settings)
 
@@ -193,6 +208,27 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 )
             await _safe_close_resource(previous_rate_limiter, settings=settings)
 
+        shared_redis_client = (
+            application.state.cache_store._client
+            if isinstance(application.state.cache_store, RedisCacheStore)
+            else None
+        )
+        if application.state._owns_daily_quota_store:
+            previous_quota_store = application.state.daily_quota_store
+            application.state.daily_quota_store = await create_quota_store(
+                settings,
+                redis_client=shared_redis_client,
+            )
+            await _safe_close_resource(previous_quota_store, settings=settings)
+
+        if application.state._owns_spend_ledger:
+            previous_spend_ledger = application.state.spend_ledger
+            application.state.spend_ledger = await create_spend_ledger(
+                settings,
+                redis_client=shared_redis_client,
+            )
+            await _safe_close_resource(previous_spend_ledger, settings=settings)
+
         active_rate_limiter: RateLimiter = application.state.rate_limiter
         structlog.get_logger("commerce_ai.ratelimit").info(
             "rate_limiter_initialized",
@@ -215,6 +251,10 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
         yield
     finally:
+        if application.state._owns_spend_ledger:
+            await _safe_close_resource(application.state.spend_ledger, settings=settings)
+        if application.state._owns_daily_quota_store:
+            await _safe_close_resource(application.state.daily_quota_store, settings=settings)
         if application.state._owns_rate_limiter:
             await _safe_close_resource(application.state.rate_limiter, settings=settings)
         if application.state._owns_catalog_provider:
@@ -240,10 +280,19 @@ def create_app(
     workflow: ShoppingAssistantWorkflow | None = None,
     telemetry_tracer: TelemetryTracer | None = None,
     rate_limiter: RateLimiter | None = None,
+    session_signer: SessionTokenSigner | None = None,
+    daily_quota_store: DailyQuotaStore | None = None,
+    spend_ledger: SpendLedger | None = None,
+    circuit_breakers: CircuitBreakerRegistry | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
     resolved_settings = settings if settings is not None else AppSettings()
     configure_logging(resolved_settings)
+    resolved_circuit_breakers = (
+        circuit_breakers
+        if circuit_breakers is not None
+        else CircuitBreakerRegistry.from_settings(resolved_settings)
+    )
 
     owns_cache_store = catalog_provider is None
     owns_catalog_provider = catalog_provider is None
@@ -252,6 +301,8 @@ def create_app(
     owns_workflow = workflow is None
     owns_telemetry_tracer = telemetry_tracer is None
     owns_rate_limiter = rate_limiter is None
+    owns_daily_quota_store = daily_quota_store is None
+    owns_spend_ledger = spend_ledger is None
 
     resolved_cache_store: CacheStore | None
     resolved_catalog_provider: CatalogProvider
@@ -264,6 +315,7 @@ def create_app(
         resolved_catalog_provider = create_catalog_provider(
             resolved_settings,
             cache=resolved_cache_store,
+            circuit_breakers=resolved_circuit_breakers,
         )
         cache_backend = "memory"
 
@@ -273,7 +325,10 @@ def create_app(
     elif workflow is not None:
         resolved_llm_client = None
     else:
-        resolved_llm_client = create_llm_client(resolved_settings)
+        resolved_llm_client = create_llm_client(
+            resolved_settings,
+            circuit_breakers=resolved_circuit_breakers,
+        )
 
     resolved_session_repo = (
         session_repository
@@ -297,6 +352,18 @@ def create_app(
         else SlidingWindowRateLimiter(limit_rpm=resolved_settings.rate_limit_rpm)
     )
     rate_limiter_backend, rate_limiter_degraded = _describe_rate_limiter(resolved_rate_limiter)
+
+    resolved_session_signer = (
+        session_signer
+        if session_signer is not None
+        else SessionTokenSigner.from_settings(resolved_settings)
+    )
+    resolved_quota_store: DailyQuotaStore = (
+        daily_quota_store if daily_quota_store is not None else InMemoryDailyQuotaStore()
+    )
+    resolved_spend_ledger: SpendLedger = (
+        spend_ledger if spend_ledger is not None else InMemorySpendLedger()
+    )
 
     resolved_workflow = (
         workflow
@@ -335,6 +402,10 @@ def create_app(
     application.state.rate_limiter = resolved_rate_limiter
     application.state.rate_limiter_backend = rate_limiter_backend
     application.state.rate_limiter_degraded = rate_limiter_degraded
+    application.state.session_signer = resolved_session_signer
+    application.state.daily_quota_store = resolved_quota_store
+    application.state.spend_ledger = resolved_spend_ledger
+    application.state.circuit_breakers = resolved_circuit_breakers
     application.state.workflow = resolved_workflow
 
     application.state._owns_cache_store = owns_cache_store
@@ -343,6 +414,8 @@ def create_app(
     application.state._owns_session_repository = owns_session_repository
     application.state._owns_telemetry_tracer = owns_telemetry_tracer
     application.state._owns_rate_limiter = owns_rate_limiter
+    application.state._owns_daily_quota_store = owns_daily_quota_store
+    application.state._owns_spend_ledger = owns_spend_ledger
     application.state._owns_workflow = owns_workflow
 
     register_exception_handlers(application)

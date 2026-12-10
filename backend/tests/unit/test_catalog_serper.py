@@ -28,6 +28,13 @@ from commerce_ai.domain.models import (
     StoreId,
 )
 from commerce_ai.domain.ports import CatalogProvider
+from commerce_ai.domain.resilience import (
+    CircuitBreaker,
+    CircuitBreakerRegistry,
+    DeadlineBudget,
+    bind_deadline_budget,
+    reset_deadline_budget,
+)
 
 
 async def test_serper_sends_single_configured_shopping_request(
@@ -41,7 +48,7 @@ async def test_serper_sends_single_configured_shopping_request(
         (CountryCode.AE, "en", StoreFilter.AMAZON, "iPhone 15", "ae", "iPhone 15 amazon"),
     ]
     default_timeout = AppSettings(_env_file=None).serper_timeout_seconds
-    assert default_timeout == 2.0
+    assert default_timeout == 1.0
 
     for country, language, store_filter, query, expected_gl, expected_q in cases:
         captured: list[httpx.Request] = []
@@ -77,8 +84,8 @@ async def test_serper_sends_single_configured_shopping_request(
         assert req.method == "POST"
         assert str(req.url) == SERPER_SHOPPING_URL
         assert req.headers["x-api-key"] == "test-serper-key"
-        assert req.extensions["timeout"]["read"] == 2.0
-        assert req.extensions["timeout"]["connect"] == 2.0
+        assert req.extensions["timeout"]["read"] == 1.0
+        assert req.extensions["timeout"]["connect"] == 1.0
 
         body = json.loads(req.content.decode("utf-8"))
         assert body == {
@@ -545,3 +552,137 @@ def test_catalog_factory_serper_mode_requires_api_key() -> None:
             create_catalog_provider(settings)
         assert exc_info.value.provider == "serper"
         assert exc_info.value.retriable is False
+
+
+class _SerperClock:
+    def __init__(self, start: float = 50.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+async def test_serper_single_in_budget_retry_breaker_and_non_retriable() -> None:
+    """T1.9, T3.3, T3.4 — Single in-budget retry, 0 retries on 4xx/half-open, open breaker skip."""
+    clock = _SerperClock()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+
+    # 1. Closed breaker + budget available -> 1 retry on 503 succeeds (2 HTTP calls total)
+    attempts = 0
+
+    def flaky_once_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            clock.advance(0.4)
+            return httpx.Response(503, json={"message": "temporary"})
+        return httpx.Response(200, json={"shopping": []})
+
+    breaker = CircuitBreaker("serper", consecutive_failures=2, open_seconds=30.0, clock=clock)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(flaky_once_handler)) as client:
+        provider = SerperShoppingProvider(
+            api_key=SecretStr("key-123"),
+            timeout_seconds=1.0,
+            max_retries=1,
+            circuit_breaker=breaker,
+            client=client,
+        )
+        budget = DeadlineBudget(3.0, clock=clock)
+        token = bind_deadline_budget(budget)
+        try:
+            res = await provider.search_offers(intent)
+        finally:
+            reset_deadline_budget(token)
+        assert res.source_mode == CatalogSourceMode.LIVE
+        assert attempts == 2
+        assert breaker.snapshot() == "closed"
+
+    # 2. Non-retriable 401 -> 0 retries (strictly 1 HTTP call) (T3.4)
+    non_retriable_calls = 0
+
+    def unauthorized_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal non_retriable_calls
+        non_retriable_calls += 1
+        return httpx.Response(401, json={"message": "Unauthorized"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unauthorized_handler)) as client:
+        provider_401 = SerperShoppingProvider(
+            api_key=SecretStr("key-123"),
+            max_retries=1,
+            client=client,
+        )
+        with pytest.raises(CatalogProviderError) as exc_401:
+            await provider_401.search_offers(intent)
+        assert exc_401.value.retriable is False
+        assert non_retriable_calls == 1
+
+    # 3. Exhausted budget (< 0.15s) skips retry cleanly (T3.3)
+    low_budget_calls = 0
+
+    def timeout_with_low_budget(request: httpx.Request) -> httpx.Response:
+        nonlocal low_budget_calls
+        low_budget_calls += 1
+        clock.advance(2.9)
+        return httpx.Response(503, json={"message": "unavailable"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_with_low_budget)) as client:
+        provider_low = SerperShoppingProvider(
+            api_key=SecretStr("key-123"),
+            timeout_seconds=1.0,
+            max_retries=1,
+            circuit_breaker=breaker,
+            client=client,
+        )
+        budget_low = DeadlineBudget(3.0, clock=clock)
+        tok_low = bind_deadline_budget(budget_low)
+        try:
+            with pytest.raises(CatalogProviderError):
+                await provider_low.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok_low)
+        assert low_budget_calls == 1
+        assert breaker.snapshot() == "closed"  # 1 failure < consecutive_failures=2
+
+    # 4. Trip breaker open -> next call makes 0 HTTP calls; after 30s half-open allows 1 probe
+    always_503_calls = 0
+
+    def always_503(request: httpx.Request) -> httpx.Response:
+        nonlocal always_503_calls
+        always_503_calls += 1
+        return httpx.Response(503, json={"message": "down"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_503)) as client:
+        provider_trip = SerperShoppingProvider(
+            api_key=SecretStr("key-123"),
+            max_retries=1,
+            circuit_breaker=breaker,
+            client=client,
+        )
+        with pytest.raises(CatalogProviderError):
+            await provider_trip.search_offers(intent)
+        assert breaker.snapshot() == "open"
+        calls_when_opened = always_503_calls
+
+        # Breaker open -> 0 HTTP calls
+        with pytest.raises(CatalogProviderError, match="circuit breaker is open"):
+            await provider_trip.search_offers(intent)
+        assert always_503_calls == calls_when_opened
+
+        # Advance 30s -> half-open probe suppresses retries (strictly 1 HTTP call)
+        clock.advance(30.0)
+        with pytest.raises(CatalogProviderError):
+            await provider_trip.search_offers(intent)
+        assert always_503_calls == calls_when_opened + 1
+        assert breaker.snapshot() == "open"
+
+    # Factory wires serper CircuitBreaker from registry
+    registry = CircuitBreakerRegistry.from_settings(AppSettings(_env_file=None))
+    wired = create_catalog_provider(
+        AppSettings(_env_file=None, catalog_mode="serper", serper_api_key=SecretStr("live-k")),
+        circuit_breakers=registry,
+    )
+    assert isinstance(wired, SerperShoppingProvider)
+    assert wired._circuit_breaker is registry.get("serper")

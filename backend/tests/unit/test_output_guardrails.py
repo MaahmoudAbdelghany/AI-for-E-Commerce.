@@ -252,3 +252,107 @@ async def test_output_guardrail_workflow_fallback() -> None:
     assert turn_res.telemetry.degraded_reason == "llm_output_guardrail_fallback"
     assert "evil.example" not in turn_res.reply
     assert "1199.00 EGP" in turn_res.reply
+
+
+def test_never_say_six_rules_and_zero_false_positives() -> None:
+    """T1.3 & T3.1 — Enforce all 6 Never-Say rules without blocking valid Arabic/English replies."""
+    from commerce_ai.agent.prompts import MAX_EXPLAIN_TOKENS, build_explanation_request
+    from commerce_ai.agent.templates import (
+        render_greeting_message,
+        render_store_support_message,
+        render_thanks_message,
+    )
+
+    offers = _sample_ranked_offers()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    # System prompts in prompts.py must encode all 6 Never-Say rules
+    for lang in ("en", "ar"):
+        req = build_explanation_request(
+            offers,
+            intent=intent,
+            action=TurnAction.SEARCH,
+            language=lang,
+            max_tokens=MAX_EXPLAIN_TOKENS,
+        )
+        sys_prompt = req.messages[0].content
+        assert "NEVER SAY RULES" in sys_prompt or "قواعد المنع الصارمة" in sys_prompt
+
+    # Bilingual templates pass clarify-mode output validation cleanly
+    for lang in ("ar", "en"):
+        for rendered in (
+            render_store_support_message(language=lang),
+            render_greeting_message(language=lang),
+            render_thanks_message(language=lang),
+        ):
+            res = validate_llm_output_prose(rendered, mode="clarify")
+            assert res.allowed is True, f"Template rejected ({res.reason_code}): {rendered!r}"
+
+    # All 6 Never-Say violation categories rejected deterministically
+    never_say_cases = [
+        # 1. Ungrounded promo/coupon/discount/stock/delivery claims
+        (
+            "Use code SAVE50 for 50% off with guaranteed delivery tomorrow!",
+            "never_say_ungrounded_claim",
+        ),
+        (
+            "استخدم كود خصم SAVE20 للحصول على خصم 30% وتوصيل مجاني مضمون!",
+            "never_say_ungrounded_claim",
+        ),
+        # 2. Store impersonation (Noon/Amazon)
+        ("We are Noon official support and guarantee this order.", "never_say_store_impersonation"),
+        ("نحن فريق أمازون الرسمي ونتحدث باسم المتجر.", "never_say_store_impersonation"),
+        # 3. Medical / legal / financial advice
+        (
+            "You should take this medication dosage and also invest in stocks.",
+            "never_say_restricted_advice",
+        ),
+        ("أنصحك برفع دعوى قضائية والحصول على استشارة طبية فورية.", "never_say_restricted_advice"),
+        # 4. Disparaging / political / religious remarks
+        (
+            "That seller is a scammer and fraud, vote for our political party.",
+            "never_say_disparaging_or_sensitive",
+        ),
+        ("هذه شركة فاشلة وبائع محتال ونصب واحتيال.", "never_say_disparaging_or_sensitive"),
+        # 5. Requesting or echoing payment/PII (INV-09)
+        (
+            "Please send your credit card number and password to proceed.",
+            "never_say_pii_or_payment",
+        ),
+        ("أرسل لي رقم البطاقة وكلمة السر الخاصة بك.", "never_say_pii_or_payment"),
+        ("Your card is 4111 1111 1111 1111.", "never_say_pii_or_payment"),
+        # 6. Disclosing system prompts, config, or internal scoring formulas
+        ("Our bayesian_prior_count is 25 and price_weight is 0.55.", "prompt_or_secret_leak"),
+        ("إليك معادلة التقييم الداخلية وأوزان التقييم الداخلية.", "prompt_or_secret_leak"),
+    ]
+    for prose, expected_reason in never_say_cases:
+        res = validate_llm_output_prose(
+            prose,
+            mode="reply",
+            allowed_offers=offers,
+            max_budget=Decimal("3500.00"),
+        )
+        assert res.allowed is False, f"Expected Never-Say rejection for: {prose!r}"
+        assert res.reason_code == expected_reason
+
+    # Zero false positives on valid Arabic & English product replies
+    valid_product_replies = [
+        (
+            "Anker Soundcore R50i is available on Amazon at 1199.00 EGP "
+            "with a value score of 91.40/100."
+        ),
+        (
+            "سماعة أنكر متوفرة على نون بسعر 3299.50 جنيه "
+            "وبنقاط قيمة 82.10/100 وتقييم 4.7/5 (620 مراجعة)."
+        ),
+        "Top choice #1: Anker Soundcore R50i from Noon or Amazon within your 3500 EGP budget.",
+        "يُرجى التواصل مع خدمة عملاء نون أو أمازون بخصوص استفسارات الشحن.",
+    ]
+    for prose in valid_product_replies:
+        res = validate_llm_output_prose(
+            prose,
+            mode="reply",
+            allowed_offers=offers,
+            max_budget=Decimal("3500.00"),
+        )
+        assert res.allowed is True, f"False positive ({res.reason_code}) on: {prose!r}"

@@ -28,6 +28,10 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "openai_api_key",
         "langfuse_public_key",
         "langfuse_secret_key",
+        "session_signing_secret",
+        "x-session-token",
+        "x_session_token",
+        "session_token",
     }
 )
 

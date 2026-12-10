@@ -46,7 +46,7 @@ function getSafeStorage(): Storage | null {
 
 export function createEmptyMarketSession(): MarketWorkspaceSession {
   return {
-    sessionId: null,
+    hasActiveSession: false,
     messages: [],
     activeComparison: null,
   };
@@ -297,10 +297,9 @@ function sanitizeMarketSession(raw: unknown): MarketWorkspaceSession {
   if (!isRecord(raw)) {
     return createEmptyMarketSession();
   }
-  const sessionId =
-    typeof raw.sessionId === "string" && raw.sessionId.trim().length > 0 ? raw.sessionId.trim() : null;
+  const hasActiveSession = typeof raw.hasActiveSession === "boolean" ? raw.hasActiveSession : false;
   return {
-    sessionId,
+    hasActiveSession,
     messages: sanitizeMessages(raw.messages),
     activeComparison: sanitizeActiveComparison(raw.activeComparison),
   };
