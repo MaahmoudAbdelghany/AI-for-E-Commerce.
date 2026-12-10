@@ -39,8 +39,25 @@
 
 ---
 
+## Phase 5 — Security, Cost Controls & Reliability Hardening
+**Goal**: Harden anonymous session identity, enforce per-session/per-IP quotas and a hard daily spend cap (`LLM` + search), add scope & "Never Say" guardrails, introduce Tier-0 deterministic routing with template summaries as default, and enforce a 3 s deadline budget with per-container provider circuit breakers.
+
+- [ ] **Feature 5.1**: Server-signed anonymous sessions (backend HMAC signing, `Next.js` `HttpOnly` per-market cookie map, header token for API clients, remove raw `session_id` with `401` on invalid/unsigned tokens), per-session (`150/day`) and per-IP (`500/day`) daily quotas, and global daily spend cap (`\$40` prod / `\$5` closed-beta default covering `LLM` + search; cache-only degraded fallback when exceeded; `Redis` fail-open with local counter for quotas, fail-closed for spend cap) (`G1`, `G2` — *Sensitive Area*)
+- [ ] **Feature 5.2**: Zero-extra-call `scope` classification (`shopping` / `out_of_scope` / `store_support`) and documented "Never Say" guardrail + evals, Tier-0 deterministic rule router for greetings/follow-ups with template summary as default, and 3 s per-request deadline budget with per-container provider circuit breakers (`Gemini`, `Groq`, `Serper`) and single in-budget `Serper` retry (`G3`, `G4`, `G5`)
+
+---
+
+## Phase 6 — Performance, Streaming & Production Operations
+**Goal**: Reduce peak latency and unit cost via multi-layer caching, freshness controls, and progressive SSE streaming; add observability dashboards, alerts, thumbs feedback, and a weekly live eval gate; and prepare sale-day scaling and offline load testing.
+
+- [ ] **Feature 6.1**: L2 post-guardrail response cache, L3 provider prompt caching, version-in-key invalidation (`PROMPT_VERSION`, `SCORING_VERSION`, `catalog_version`), `SALE_MODE` TTL (`30 min` → `10 min`) + visible "last updated" on cards, and `POST /api/v1/chat/stream` SSE progressive rendering (`intent` → `offers` → `summary` → `done`/`error`) (`G6`, `G7`, `G8`)
+- [ ] **Feature 6.2**: Thumbs 👍/👎 feedback (`POST /api/v1/feedback` logged to `Langfuse` trace score + `structlog`, no new DB table/migrations), `CloudWatch` dashboard & five alert templates + rollback trigger runbook, and scheduled + manual weekly live eval `GitHub Actions` workflow (skips gracefully when secrets are absent, capped case count per run, `>= 90%` gate) (`G9`, `G10` — *Sensitive Area*)
+- [ ] **Feature 6.3**: `Redis` distributed single-flight locking, configurable autoscaling templates (`99.9%` GA target min `2–10` / Multi-AZ; `99.5%` closed-beta default min `1`), pre-sale L1 cache warming script, and local mock-provider `120 req/s` load test script (`k6` or `Locust`) (`G11`)
+
+---
+
 ## Post-MVP Expansion Horizon (Uncommitted — Schedule via `sdd-replan`)
-- **Enterprise B2B Catalog & ERP Adapter**: Connect client-owned product databases, Salla/Zid/Shopify APIs, or SAP/Odoo `OData` feeds as native `CatalogProvider` plugins with per-tenant scoring weights.
+- **Enterprise B2B Catalog & ERP Adapter** (`G12`): Connect client-owned product databases, Salla/Zid/Shopify APIs, or SAP/Odoo `OData` feeds as native `CatalogProvider` plugins with per-tenant API keys, quotas, and scoring weights.
 - **Embeddable B2B Storefront Widget**: Lightweight `<script>` web component for enterprise e-commerce sites.
 - **Regional Messaging Channels**: WhatsApp Business Cloud API and Telegram bot adapters calling `/api/v1/chat`.
 - **Semantic Caching & Price Alerts**: `pgvector` semantic query cache and opt-in price-drop notifications.
