@@ -1,14 +1,17 @@
-"""Pure hexagonal domain ports for catalog, cache, LLM, session, telemetry, and rate limiting."""
+"""Pure hexagonal domain ports for catalog, cache, LLM, session, telemetry, and quotas."""
 
-from typing import Protocol, runtime_checkable
+from decimal import Decimal
+from typing import Literal, Protocol, runtime_checkable
 
 from commerce_ai.domain.models import (
     CatalogSearchResult,
     LLMRequest,
     LLMResponse,
+    QuotaCheckResult,
     SearchIntent,
     SearchTraceRecord,
     SessionState,
+    SpendCheckResult,
     TurnTraceRecord,
 )
 
@@ -19,6 +22,15 @@ class CatalogProvider(Protocol):
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
         """Fetch grounded marketplace offers matching the given search intent."""
+        ...
+
+
+@runtime_checkable
+class CacheOnlyCatalogProvider(Protocol):
+    """Optional read-only L1 catalog cache lookup port for spend-cap degraded mode."""
+
+    async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
+        """Return cached offers for intent without calling upstream search, or None on miss."""
         ...
 
 
@@ -93,6 +105,42 @@ class RateLimiter(Protocol):
 
     async def check(self, client_key: str) -> tuple[bool, int]:
         """Record a request if under limit; return (allowed, retry_after_seconds)."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying connection or transport resources cleanly."""
+        ...
+
+
+@runtime_checkable
+class DailyQuotaStore(Protocol):
+    """Abstract asynchronous UTC-daily per-session and per-IP quota port."""
+
+    async def check_and_increment(
+        self,
+        scope: Literal["session", "ip"],
+        identifier: str,
+        *,
+        limit: int,
+    ) -> QuotaCheckResult:
+        """Increment daily counter when under limit and return QuotaCheckResult."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying connection or transport resources cleanly."""
+        ...
+
+
+@runtime_checkable
+class SpendLedger(Protocol):
+    """Abstract asynchronous UTC-daily combined LLM + Serper spend cap ledger port."""
+
+    async def check_spend_cap(self, *, cap_usd: Decimal) -> SpendCheckResult:
+        """Check whether daily spend has reached cap_usd or the ledger is unavailable."""
+        ...
+
+    async def record_spend(self, amount_usd: Decimal) -> Decimal:
+        """Atomically record amount_usd into today's UTC spend total and return updated USD."""
         ...
 
     async def aclose(self) -> None:

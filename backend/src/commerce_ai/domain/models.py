@@ -432,6 +432,20 @@ class TurnTelemetry(BaseModel):
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
 
+class CostBreakdown(BaseModel):
+    """Deterministic Decimal USD cost breakdown across LLM calls and live catalog search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    llm_input_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    llm_output_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    llm_total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    catalog_search_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    pricing_fallback: bool = False
+    per_call_costs_usd: tuple[Decimal, ...] = ()
+
+
 class ChatTurnResult(BaseModel):
     """Complete workflow response for a single conversational shopping turn."""
 
@@ -445,6 +459,7 @@ class ChatTurnResult(BaseModel):
     top_offers: list[RankedOffer] = Field(default_factory=list)
     ranking_result: RankingResult | None = None
     telemetry: TurnTelemetry
+    cost: CostBreakdown | None = None
 
     @field_validator("session_id")
     @classmethod
@@ -465,20 +480,6 @@ class LLMCallUsage(BaseModel):
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
     guardrail_fallback: bool = False
-
-
-class CostBreakdown(BaseModel):
-    """Deterministic Decimal USD cost breakdown across LLM calls and live catalog search."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    llm_input_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    llm_output_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    llm_total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    catalog_search_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    total_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    pricing_fallback: bool = False
-    per_call_costs_usd: tuple[Decimal, ...] = ()
 
 
 class TurnTraceRecord(BaseModel):
@@ -526,3 +527,28 @@ class SearchTraceRecord(BaseModel):
     degraded_fewer_than_k: bool = False
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     cost: CostBreakdown | None = None
+
+
+class QuotaCheckResult(BaseModel):
+    """Outcome of one UTC-daily session or IP quota check-and-increment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool
+    current_count: int = Field(ge=0)
+    limit: int = Field(ge=0)
+    retry_after_seconds: int = Field(default=0, ge=0)
+    degraded: bool = False
+
+
+class SpendCheckResult(BaseModel):
+    """Outcome of a UTC-daily LLM + Serper spend cap check."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spend_cap_active: bool
+    cap_exceeded: bool = False
+    reason: str | None = None
+    current_spend_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    cap_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    degraded: bool = False

@@ -245,6 +245,12 @@ export interface TranslationDictionary {
       rateLimitTitle: string;
       rateLimitWithSeconds: string;
       rateLimitGeneric: string;
+      dailyQuotaTitle: string;
+      dailyQuotaHint: string;
+      spendCapTitle: string;
+      spendCapHint: string;
+      sessionExpiredTitle: string;
+      sessionExpiredHint: string;
       networkErrorTitle: string;
       networkErrorBody: string;
       retryButton: string;
@@ -395,6 +401,12 @@ const AR_DICTIONARY: TranslationDictionary = {
       rateLimitTitle: "تم تجاوز الحد المؤقت للطلبات (429)",
       rateLimitWithSeconds: "يرجى الانتظار {seconds} ثانية ثم إعادة المحاولة.",
       rateLimitGeneric: "يرجى الانتظار لحظات ثم إعادة المحاولة.",
+      dailyQuotaTitle: "وصلت للحد اليومي من الرسائل، جرّب تاني بكرة (429)",
+      dailyQuotaHint: "يتم تجديد الحصة اليومية تلقائياً عند منتصف الليل بتوقيت UTC.",
+      spendCapTitle: "الوضع التوفيري المؤقت (بيانات محفوظة فقط)",
+      spendCapHint: "نعمل حالياً في الوضع المخفّض لتوفير التكلفة؛ قد تظهر النتائج المحفوظة فقط.",
+      sessionExpiredTitle: "انتهت صلاحية الجلسة أو تعذّر التحقق منها (401)",
+      sessionExpiredHint: "تم مسح الجلسة السابقة. اضغط إعادة المحاولة لبدء جلسة جديدة بأمان.",
       networkErrorTitle: "تعذر الاتصال بالخادم (503)",
       networkErrorBody: "الخادم الخلفي غير متاح حالياً أو انتهت مهلة الاتصال.",
       retryButton: "إعادة المحاولة",
@@ -553,6 +565,14 @@ const EN_DICTIONARY: TranslationDictionary = {
       rateLimitTitle: "Rate limit exceeded (429)",
       rateLimitWithSeconds: "Please wait {seconds} seconds before retrying.",
       rateLimitGeneric: "Please wait a moment before retrying.",
+      dailyQuotaTitle: "Daily message limit reached — please try again tomorrow (429)",
+      dailyQuotaHint: "Your daily quota resets automatically at midnight UTC.",
+      spendCapTitle: "Low-cost cached mode active",
+      spendCapHint:
+        "Live AI and fresh search calls are paused under today's spend cap; cached results remain available.",
+      sessionExpiredTitle: "Session expired or invalid (401)",
+      sessionExpiredHint:
+        "The stale session token was cleared. Click Retry to start a fresh session.",
       networkErrorTitle: "Backend service unreachable (503)",
       networkErrorBody: "The backend API is currently offline or timed out.",
       retryButton: "Retry",

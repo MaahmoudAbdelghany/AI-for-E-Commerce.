@@ -659,9 +659,11 @@ async def extract_turn_intent(
     has_saved_offers: bool = False,
     llm_client: LLMClient | None = None,
     settings: AppSettings | None = None,
+    force_rule_fallback: bool = False,
+    forced_degraded_reason: str | None = None,
 ) -> IntentExtractionResult:
     """Classify turn action and extract validated SearchIntent (Call #1 or rule fallback)."""
-    if llm_client is None:
+    if force_rule_fallback or llm_client is None:
         return _parse_with_rules(
             message,
             default_country=default_country,
@@ -669,7 +671,7 @@ async def extract_turn_intent(
             max_budget_override=max_budget_override,
             language_hint=language_hint,
             prior_intent=prior_intent,
-            degraded_reason=None,
+            degraded_reason=forced_degraded_reason if force_rule_fallback else None,
             llm_calls_used=0,
         )
 

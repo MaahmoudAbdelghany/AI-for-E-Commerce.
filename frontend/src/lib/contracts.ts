@@ -85,7 +85,6 @@ export interface TurnTelemetry {
 
 export interface ChatRequest {
   message: string;
-  session_id?: string | null;
   country?: CountryCode;
   store?: StoreFilter | null;
   max_budget?: string | number | null;
@@ -93,7 +92,6 @@ export interface ChatRequest {
 }
 
 export interface ChatResponse {
-  session_id: string;
   status: TurnStatus;
   reply: string;
   action: TurnAction;
@@ -198,7 +196,7 @@ export interface ActiveComparisonState {
 }
 
 export interface MarketWorkspaceSession {
-  sessionId: string | null;
+  hasActiveSession: boolean;
   messages: ChatMessageItem[];
   activeComparison: ActiveComparisonState | null;
 }

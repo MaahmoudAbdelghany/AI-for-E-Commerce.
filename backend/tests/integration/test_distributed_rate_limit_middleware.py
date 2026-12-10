@@ -18,6 +18,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from commerce_ai.adapters.cache import redis_store as redis_store_module
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.adapters.observability.logging import configure_logging
+from commerce_ai.adapters.quota import InMemoryDailyQuotaStore, InMemorySpendLedger
 from commerce_ai.adapters.ratelimit import RedisSlidingWindowRateLimiter
 from commerce_ai.adapters.ratelimit import redis_limiter as redis_limiter_module
 from commerce_ai.api.middleware import SlidingWindowRateLimiter
@@ -197,6 +198,7 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
         _sqlite_url(tmp_path / "fallback.db"),
         redis_url=secret_url,
         rate_limit_rpm=2,
+        spend_cap_enabled=False,
     )
     fallback_app = create_app(fallback_settings)
     log_stream = io.StringIO()
@@ -271,6 +273,9 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
             async def delete(self, key: str) -> Any:
                 return await self._inner.delete(key)
 
+            async def expire(self, key: str, seconds: int) -> Any:
+                return await self._inner.expire(key, seconds)
+
             def pipeline(self, *, transaction: bool = True) -> Any:
                 return self._inner.pipeline(transaction=transaction)
 
@@ -317,6 +322,8 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
         standalone_app = create_app(
             healthy_settings,
             catalog_provider=SeedCatalogProvider(),
+            daily_quota_store=InMemoryDailyQuotaStore(),
+            spend_ledger=InMemorySpendLedger(),
         )
         async with standalone_app.router.lifespan_context(standalone_app):
             assert isinstance(standalone_app.state.rate_limiter, RedisSlidingWindowRateLimiter)

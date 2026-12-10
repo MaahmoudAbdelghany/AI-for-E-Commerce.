@@ -17,6 +17,7 @@ from pydantic import SecretStr, ValidationError
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.observability import LangfuseTracer, configure_logging
 from commerce_ai.api.schemas import (
+    ChatRequest,
     ChatResponse,
     ErrorResponse,
     HealthResponse,
@@ -111,7 +112,7 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
         ):
             chat_res = await client.post(
                 "/api/v1/chat",
-                json={"message": "عايز سماعة أنكر في مصر", "session_id": "obs-sess-1"},
+                json={"message": "عايز سماعة أنكر في مصر"},
                 headers={"X-Request-ID": "req-e2e-chat-1"},
             )
             assert chat_res.status_code == 200
@@ -252,9 +253,9 @@ async def test_middleware_json_logging_and_refused_pii_redaction(tmp_path: Path)
 
 
 def test_public_rest_schemas_unchanged_contract() -> None:
-    """T2.3 — Public Phase 2/3 REST schemas preserve exact field keys and extra='forbid'."""
+    """T2.3 — Public Phase 5 REST schemas preserve exact field keys and extra='forbid'."""
+    assert "session_id" not in ChatRequest.model_fields
     assert set(ChatResponse.model_fields.keys()) == {
-        "session_id",
         "status",
         "reply",
         "action",

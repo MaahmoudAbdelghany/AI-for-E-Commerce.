@@ -19,6 +19,7 @@ from commerce_ai.agent.templates import (
     render_off_topic_message,
     render_offers_summary,
     render_refused_message,
+    render_spend_cap_cache_miss_message,
 )
 from commerce_ai.config.scoring import ScoringConfig
 from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
@@ -42,11 +43,13 @@ from commerce_ai.domain.models import (
     TurnTraceRecord,
 )
 from commerce_ai.domain.ports import (
+    CacheOnlyCatalogProvider,
     CatalogProvider,
     LLMClient,
     SessionRepository,
     TelemetryTracer,
 )
+from commerce_ai.domain.pricing import calculate_turn_cost
 from commerce_ai.domain.ranking import rank_top_offers
 
 logger = logging.getLogger(__name__)
@@ -71,6 +74,8 @@ class _WorkflowState(TypedDict, total=False):
     store_override: StoreFilter | None
     max_budget_override: Decimal | None
     language_hint: Literal["ar", "en"] | None
+    spend_cap_mode: bool
+    spend_cap_reason: str | None
 
     guard_allowed: bool
     guard_reason_code: str | None
@@ -240,6 +245,8 @@ class ShoppingAssistantWorkflow:
         recent_turns = list(loaded.turns[-6:])
         has_saved_offers = len(loaded.last_ranked_offers) > 0
 
+        spend_cap_mode = bool(state.get("spend_cap_mode", False))
+        spend_cap_reason = state.get("spend_cap_reason")
         intent_res = await extract_turn_intent(
             state["sanitized_message"],
             default_country=state["default_country"],
@@ -251,6 +258,8 @@ class ShoppingAssistantWorkflow:
             has_saved_offers=has_saved_offers,
             llm_client=self._llm_client,
             settings=self._settings,
+            force_rule_fallback=spend_cap_mode,
+            forced_degraded_reason=spend_cap_reason,
         )
 
         reasons = _append_reason(
@@ -364,6 +373,37 @@ class ShoppingAssistantWorkflow:
                 "used_template_summary": True,
             }
 
+        if state.get("spend_cap_mode", False):
+            cached_result: CatalogSearchResult | None = None
+            if isinstance(self._catalog_provider, CacheOnlyCatalogProvider):
+                cached_result = await self._catalog_provider.get_cached_offers(intent)
+            if cached_result is not None:
+                return {
+                    "catalog_called": True,
+                    "catalog_cache_hit": True,
+                    "catalog_source_mode": cached_result.source_mode,
+                    "catalog_candidates_count": len(cached_result.offers),
+                    "catalog_offers": tuple(cached_result.offers),
+                    "catalog_degraded": False,
+                }
+            reasons = _append_reason(
+                list(state.get("degraded_reasons", [])),
+                state.get("spend_cap_reason") or "spend_cap_exceeded",
+            )
+            return {
+                "catalog_called": False,
+                "catalog_cache_hit": False,
+                "catalog_source_mode": None,
+                "catalog_offers": (),
+                "catalog_degraded": True,
+                "status": TurnStatus.DEGRADED,
+                "top_offers": [],
+                "ranking_result": None,
+                "reply": render_spend_cap_cache_miss_message(language=language),
+                "used_template_summary": True,
+                "degraded_reasons": reasons,
+            }
+
         try:
             catalog_result: CatalogSearchResult = await self._catalog_provider.search_offers(intent)
         except CatalogProviderError as exc:
@@ -432,6 +472,8 @@ class ShoppingAssistantWorkflow:
         }
 
     def _should_call_explain_llm(self, state: _WorkflowState) -> bool:
+        if state.get("spend_cap_mode", False):
+            return False
         if self._llm_client is None:
             return False
         if len(state.get("top_offers", [])) == 0:
@@ -613,6 +655,8 @@ class ShoppingAssistantWorkflow:
         max_budget_override: Decimal | None = None,
         language_hint: Literal["ar", "en"] | None = None,
         request_id: str | None = None,
+        spend_cap_mode: bool = False,
+        spend_cap_reason: str | None = None,
     ) -> ChatTurnResult:
         """Run one bounded conversational shopping turn and return verified ChatTurnResult."""
         started = time.perf_counter()
@@ -626,6 +670,9 @@ class ShoppingAssistantWorkflow:
             if request_id is not None and request_id.strip()
             else str(uuid.uuid4())
         )
+        effective_spend_cap_reason = (
+            (spend_cap_reason or "spend_cap_exceeded") if spend_cap_mode else None
+        )
         initial_state: _WorkflowState = {
             "request_id": effective_request_id,
             "raw_message": message,
@@ -634,9 +681,13 @@ class ShoppingAssistantWorkflow:
             "store_override": store_override,
             "max_budget_override": max_budget_override,
             "language_hint": language_hint,
+            "spend_cap_mode": spend_cap_mode,
+            "spend_cap_reason": effective_spend_cap_reason,
             "llm_calls": 0,
             "llm_call_usages": [],
-            "degraded_reasons": [],
+            "degraded_reasons": (
+                [effective_spend_cap_reason] if effective_spend_cap_reason else []
+            ),
             "catalog_called": False,
             "catalog_cache_hit": False,
             "catalog_source_mode": None,
@@ -668,6 +719,15 @@ class ShoppingAssistantWorkflow:
             latency_ms=round(latency_ms, 3),
         )
 
+        llm_call_usages = tuple(final_state.get("llm_call_usages", []))
+        turn_cost = calculate_turn_cost(
+            llm_call_usages,
+            catalog_called=telemetry.catalog_called,
+            catalog_source_mode=telemetry.catalog_source_mode,
+            catalog_cache_hit=telemetry.catalog_cache_hit,
+            serper_cost_per_call_usd=self._settings.serper_cost_per_call_usd,
+        )
+
         if self._telemetry_tracer is not None:
             safe_user_input = (
                 "[REDACTED_REFUSED_INPUT]" if status == TurnStatus.REFUSED else message
@@ -681,7 +741,7 @@ class ShoppingAssistantWorkflow:
                 language=final_state["language"],
                 country=active_intent.country if active_intent is not None else default_country,
                 intent=active_intent,
-                llm_calls=tuple(final_state.get("llm_call_usages", [])),
+                llm_calls=llm_call_usages,
                 catalog_called=telemetry.catalog_called,
                 catalog_cache_hit=telemetry.catalog_cache_hit,
                 catalog_source_mode=telemetry.catalog_source_mode,
@@ -698,6 +758,7 @@ class ShoppingAssistantWorkflow:
                 degraded_reason=degraded_reason,
                 guardrail_reason_code=final_state.get("guard_reason_code"),
                 latency_ms=telemetry.latency_ms,
+                cost=turn_cost,
             )
             try:
                 await self._telemetry_tracer.record_chat_turn(trace_record)
@@ -716,4 +777,5 @@ class ShoppingAssistantWorkflow:
             top_offers=top_offers,
             ranking_result=ranking_result,
             telemetry=telemetry,
+            cost=turn_cost,
         )

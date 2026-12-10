@@ -221,6 +221,9 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
             json={"message": "عايز سماعة بلوتوث أنكر", "country": "EG"},
         )
         assert ar_t1.status_code == 200
+        assert "session_id" not in ar_t1.json()
+        ar_token = ar_t1.headers["X-Session-Token"]
+        assert ar_token.startswith("v1.")
         body_1 = ChatResponse.model_validate(ar_t1.json())
         assert body_1.status == TurnStatus.OK
         assert body_1.action == TurnAction.SEARCH
@@ -232,11 +235,8 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
 
         ar_t2 = await client.post(
             "/api/v1/chat",
-            json={
-                "message": "أرخص تحت ٢٠٠٠",
-                "session_id": body_1.session_id,
-                "country": "EG",
-            },
+            json={"message": "أرخص تحت ٢٠٠٠", "country": "EG"},
+            headers={"X-Session-Token": ar_token},
         )
         assert ar_t2.status_code == 200
         body_2 = ChatResponse.model_validate(ar_t2.json())
@@ -250,10 +250,8 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
 
         ar_t3 = await client.post(
             "/api/v1/chat",
-            json={
-                "message": "قارن بين الأول والثاني",
-                "session_id": body_1.session_id,
-            },
+            json={"message": "قارن بين الأول والثاني"},
+            headers={"X-Session-Token": ar_token},
         )
         assert ar_t3.status_code == 200
         body_3 = ChatResponse.model_validate(ar_t3.json())
@@ -266,13 +264,11 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         # English AE session flow
         en_t1 = await client.post(
             "/api/v1/chat",
-            json={
-                "message": "Find Anker earbuds",
-                "country": "AE",
-                "session_id": "en-ae-1",
-            },
+            json={"message": "Find Anker earbuds", "country": "AE"},
         )
         assert en_t1.status_code == 200
+        en_token = en_t1.headers["X-Session-Token"]
+        assert en_token != ar_token
         en_body_1 = ChatResponse.model_validate(en_t1.json())
         assert en_body_1.status == TurnStatus.OK
         assert all(item.offer.currency == CurrencyCode.AED for item in en_body_1.top_offers)
@@ -280,7 +276,8 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
 
         en_t2 = await client.post(
             "/api/v1/chat",
-            json={"message": "compare the top options", "session_id": "en-ae-1"},
+            json={"message": "compare the top options"},
+            headers={"X-Session-Token": en_token},
         )
         assert en_t2.status_code == 200
         en_body_2 = ChatResponse.model_validate(en_t2.json())
@@ -320,7 +317,7 @@ async def test_openapi_schema_contract_for_frontend_codegen(tmp_path: Path) -> N
             resp = paths[path][method]["responses"][status]
             return resp["content"]["application/json"]["schema"].get("$ref")
 
-        for status in ("422", "429", "500"):
+        for status in ("401", "422", "429", "500"):
             assert _response_schema_ref("/api/v1/chat", "post", status) == (
                 "#/components/schemas/ErrorResponse"
             )
@@ -348,11 +345,11 @@ async def test_openapi_schema_contract_for_frontend_codegen(tmp_path: Path) -> N
             "TurnStatus",
         }.issubset(set(schemas))
 
-        assert {"message", "session_id", "country", "store", "max_budget", "language"}.issubset(
+        assert {"message", "country", "store", "max_budget", "language"}.issubset(
             set(schemas["ChatRequest"]["properties"])
         )
+        assert "session_id" not in schemas["ChatRequest"]["properties"]
         assert {
-            "session_id",
             "status",
             "reply",
             "action",
@@ -360,6 +357,7 @@ async def test_openapi_schema_contract_for_frontend_codegen(tmp_path: Path) -> N
             "telemetry",
             "request_id",
         }.issubset(set(schemas["ChatResponse"]["properties"]))
+        assert "session_id" not in schemas["ChatResponse"]["properties"]
         assert {
             "query",
             "country",
@@ -429,10 +427,13 @@ async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
         ) as client:
             seed_res = await client.post(
                 "/api/v1/chat",
-                json={"message": "Anker earbuds", "session_id": "guard-sess"},
+                json={"message": "Anker earbuds"},
             )
             assert seed_res.status_code == 200
-            before_state = await repo.get_session("guard-sess")
+            guard_token = seed_res.headers["X-Session-Token"]
+            guard_sid = app.state.session_signer.verify(guard_token)
+            assert guard_sid is not None
+            before_state = await repo.get_session(guard_sid)
             assert before_state is not None
             calls_before = spy_llm.call_count
 
@@ -445,7 +446,8 @@ async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
             ):
                 refused = await client.post(
                     "/api/v1/chat",
-                    json={"message": blocked_message, "session_id": "guard-sess"},
+                    json={"message": blocked_message},
+                    headers={"X-Session-Token": guard_token},
                 )
                 assert refused.status_code == 200
                 body = ChatResponse.model_validate(refused.json())
@@ -457,7 +459,7 @@ async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
                 assert "4111111111111111" not in refused.text
 
             assert spy_llm.call_count == calls_before
-            after_state = await repo.get_session("guard-sess")
+            after_state = await repo.get_session(guard_sid)
             assert after_state == before_state
 
             for invalid_payload in (
@@ -467,7 +469,7 @@ async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
                 {"message": "Anker", "max_budget": "10000000.01"},
                 {"message": "Anker", "unknown": True},
                 {"message": "Anker", "country": "US"},
-                {"message": "Anker", "session_id": "   "},
+                {"message": "Anker", "session_id": "raw-sid"},
             ):
                 bad_res = await client.post("/api/v1/chat", json=invalid_payload)
                 assert bad_res.status_code == 422
@@ -680,7 +682,7 @@ async def test_lifespan_db_fallback_and_500_error_masking(
 
         chat_res = await client.post(
             "/api/v1/chat",
-            json={"message": "Anker earbuds", "country": "EG", "session_id": "fb-1"},
+            json={"message": "Anker earbuds", "country": "EG"},
         )
         assert chat_res.status_code == 200
         chat_body = ChatResponse.model_validate(chat_res.json())
@@ -804,7 +806,8 @@ async def test_lifespan_db_fallback_and_500_error_masking(
     ):
         wf_res = await client.post("/api/v1/chat", json={"message": "hello"})
         assert wf_res.status_code == 200
+        assert "session_id" not in wf_res.json()
+        assert wf_res.headers["X-Session-Token"].startswith("v1.")
         wf_body = ChatResponse.model_validate(wf_res.json())
-        assert wf_body.session_id == "custom-wf-sess"
         assert wf_body.reply == "injected workflow reply"
         assert custom_wf.calls == 1

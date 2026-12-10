@@ -2,19 +2,25 @@
 
 import logging
 import time
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.dependencies import (
     get_catalog_provider,
+    get_daily_quota_store,
     get_request_id,
+    get_session_signer,
     get_settings,
+    get_spend_ledger,
     get_telemetry_tracer,
     get_workflow,
 )
 from commerce_ai.api.errors import scrub_error_text
+from commerce_ai.api.middleware import extract_client_ip
 from commerce_ai.api.schemas import (
     ChatRequest,
     ChatResponse,
@@ -26,10 +32,18 @@ from commerce_ai.api.schemas import (
     SearchRequest,
     SearchResponse,
 )
+from commerce_ai.api.session_tokens import SessionTokenSigner
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import CountryCode, SearchIntent, SearchTraceRecord, StoreId
-from commerce_ai.domain.ports import CatalogProvider, TelemetryTracer
+from commerce_ai.domain.ports import (
+    CacheOnlyCatalogProvider,
+    CatalogProvider,
+    DailyQuotaStore,
+    SpendLedger,
+    TelemetryTracer,
+)
+from commerce_ai.domain.pricing import calculate_search_cost, calculate_turn_cost
 from commerce_ai.domain.ranking import rank_top_offers
 
 logger = logging.getLogger(__name__)
@@ -57,14 +71,15 @@ _MARKET_DISPLAY_METADATA: dict[CountryCode, dict[str, str]] = {
 }
 
 _CHAT_RESPONSES: dict[int | str, dict[str, Any]] = {
+    401: {"model": ErrorResponse, "description": "Invalid or malformed X-Session-Token"},
     422: {"model": ErrorResponse, "description": "Invalid request structure"},
-    429: {"model": ErrorResponse, "description": "Per-client rate limit exceeded"},
+    429: {"model": ErrorResponse, "description": "Per-client rate limit or daily quota exceeded"},
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
 
 _SEARCH_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: {"model": ErrorResponse, "description": "Invalid search parameters"},
-    429: {"model": ErrorResponse, "description": "Per-client rate limit exceeded"},
+    429: {"model": ErrorResponse, "description": "Per-client rate limit or daily quota exceeded"},
     503: {"model": ErrorResponse, "description": "Upstream catalog provider unavailable"},
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
@@ -72,6 +87,76 @@ _SEARCH_RESPONSES: dict[int | str, dict[str, Any]] = {
 _DEFAULT_RESPONSES: dict[int | str, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
+
+
+def _resolve_error_language(
+    explicit: Literal["ar", "en"] | None,
+    text: str = "",
+) -> Literal["ar", "en"]:
+    if explicit is not None:
+        return explicit
+    if any("\u0600" <= ch <= "\u06ff" for ch in text):
+        return "ar"
+    if text.strip() and text.isascii():
+        return "en"
+    return "ar"
+
+
+def _error_json_response(
+    *,
+    status_code: int,
+    error_code: str,
+    message: str,
+    retriable: bool,
+    request_id: str,
+    extra_headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    envelope = ErrorResponse(
+        error_code=error_code,
+        message=message,
+        retriable=retriable,
+        request_id=request_id,
+        details=None,
+    )
+    headers = {"X-Request-ID": request_id}
+    if extra_headers:
+        headers.update(extra_headers)
+    return JSONResponse(
+        status_code=status_code,
+        content=envelope.model_dump(mode="json"),
+        headers=headers,
+    )
+
+
+def _daily_quota_exceeded_response(
+    *,
+    scope: Literal["session", "ip"],
+    language: Literal["ar", "en"],
+    retry_after_seconds: int,
+    request_id: str,
+) -> JSONResponse:
+    if scope == "session":
+        error_code = "daily_session_quota_exceeded"
+        message = (
+            "وصلت للحد اليومي من الرسائل، جرّب تاني بكرة."
+            if language == "ar"
+            else "You have reached the daily message limit. Please try again tomorrow."
+        )
+    else:
+        error_code = "daily_ip_quota_exceeded"
+        message = (
+            "تم تجاوز الحد اليومي للطلبات من هذا العنوان، جرّب تاني بكرة."
+            if language == "ar"
+            else "Daily request limit reached for this IP address. Please try again tomorrow."
+        )
+    return _error_json_response(
+        status_code=429,
+        error_code=error_code,
+        message=message,
+        retriable=True,
+        request_id=request_id,
+        extra_headers={"Retry-After": str(max(1, retry_after_seconds))},
+    )
 
 
 @router.post(
@@ -82,22 +167,104 @@ _DEFAULT_RESPONSES: dict[int | str, dict[str, Any]] = {
     responses=_CHAT_RESPONSES,
 )
 async def chat_turn(
+    request: Request,
+    response: Response,
     payload: ChatRequest,
+    settings: Annotated[AppSettings, Depends(get_settings)],
     workflow: Annotated[ShoppingAssistantWorkflow, Depends(get_workflow)],
+    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
+    daily_quota_store: Annotated[DailyQuotaStore, Depends(get_daily_quota_store)],
+    spend_ledger: Annotated[SpendLedger, Depends(get_spend_ledger)],
     request_id: Annotated[str, Depends(get_request_id)],
-) -> ChatResponse:
-    """Delegate conversational shopping turn to the bounded LangGraph workflow."""
+) -> ChatResponse | JSONResponse:
+    """Authenticate signed X-Session-Token, enforce quotas/spend cap, and run turn workflow."""
+    error_language = _resolve_error_language(payload.language, payload.message)
+    raw_token = request.headers.get("x-session-token")
+    if raw_token is not None:
+        verified_sid = session_signer.verify(raw_token)
+        if verified_sid is None:
+            msg = (
+                "جلسة غير صالحة أو منتهية. يرجى بدء محادثة جديدة."
+                if error_language == "ar"
+                else "Invalid or expired session token. Please start a new session."
+            )
+            return _error_json_response(
+                status_code=401,
+                error_code="invalid_session_token",
+                message=msg,
+                retriable=False,
+                request_id=request_id,
+            )
+        session_id = verified_sid
+        signed_token = raw_token
+    else:
+        session_id, signed_token = session_signer.mint()
+
+    client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
+    ip_quota = await daily_quota_store.check_and_increment(
+        "ip",
+        client_ip,
+        limit=settings.daily_ip_quota,
+    )
+    if not ip_quota.allowed:
+        return _daily_quota_exceeded_response(
+            scope="ip",
+            language=error_language,
+            retry_after_seconds=ip_quota.retry_after_seconds,
+            request_id=request_id,
+        )
+
+    session_quota = await daily_quota_store.check_and_increment(
+        "session",
+        session_id,
+        limit=settings.daily_session_quota,
+    )
+    if not session_quota.allowed:
+        return _daily_quota_exceeded_response(
+            scope="session",
+            language=error_language,
+            retry_after_seconds=session_quota.retry_after_seconds,
+            request_id=request_id,
+        )
+
+    spend_cap_mode = False
+    spend_cap_reason: str | None = None
+    if settings.spend_cap_enabled:
+        spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
+        if spend_check.spend_cap_active:
+            spend_cap_mode = True
+            spend_cap_reason = spend_check.reason or "spend_cap_exceeded"
+
     turn_result = await workflow.run_turn(
         message=payload.message,
-        session_id=payload.session_id,
+        session_id=session_id,
         default_country=payload.country,
         store_override=payload.store,
         max_budget_override=payload.max_budget,
         language_hint=payload.language,
         request_id=request_id,
+        spend_cap_mode=spend_cap_mode,
+        spend_cap_reason=spend_cap_reason,
     )
+
+    if turn_result.cost is not None:
+        turn_cost_usd = turn_result.cost.total_cost_usd
+    else:
+        turn_cost_usd = calculate_turn_cost(
+            (),
+            catalog_called=turn_result.telemetry.catalog_called,
+            catalog_source_mode=turn_result.telemetry.catalog_source_mode,
+            catalog_cache_hit=turn_result.telemetry.catalog_cache_hit,
+            serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+        ).total_cost_usd
+    if turn_cost_usd > Decimal("0"):
+        await spend_ledger.record_spend(turn_cost_usd)
+
+    response.headers["X-Session-Token"] = signed_token
+    if spend_cap_mode:
+        response.headers["X-Degraded-Mode"] = "spend_cap"
+
     return ChatResponse(
-        session_id=turn_result.session_id,
         status=turn_result.status,
         reply=turn_result.reply,
         action=turn_result.action,
@@ -117,14 +284,32 @@ async def chat_turn(
     responses=_SEARCH_RESPONSES,
 )
 async def direct_search(
+    request: Request,
+    response: Response,
     payload: SearchRequest,
     settings: Annotated[AppSettings, Depends(get_settings)],
     catalog_provider: Annotated[CatalogProvider, Depends(get_catalog_provider)],
     telemetry_tracer: Annotated[TelemetryTracer, Depends(get_telemetry_tracer)],
+    daily_quota_store: Annotated[DailyQuotaStore, Depends(get_daily_quota_store)],
+    spend_ledger: Annotated[SpendLedger, Depends(get_spend_ledger)],
     request_id: Annotated[str, Depends(get_request_id)],
-) -> SearchResponse:
+) -> SearchResponse | JSONResponse:
     """Search regional Noon/Amazon offers and rank Top-3 deterministically with 0 LLM calls."""
     started = time.perf_counter()
+    client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
+    ip_quota = await daily_quota_store.check_and_increment(
+        "ip",
+        client_ip,
+        limit=settings.daily_ip_quota,
+    )
+    if not ip_quota.allowed:
+        return _daily_quota_exceeded_response(
+            scope="ip",
+            language=payload.language,
+            retry_after_seconds=ip_quota.retry_after_seconds,
+            request_id=request_id,
+        )
+
     intent = SearchIntent(
         query=payload.query,
         country=payload.country,
@@ -134,13 +319,51 @@ async def direct_search(
         include_accessories=payload.include_accessories,
         language=payload.language,
     )
-    catalog_result = await catalog_provider.search_offers(intent)
+
+    spend_cap_mode = False
+    if settings.spend_cap_enabled:
+        spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
+        spend_cap_mode = spend_check.spend_cap_active
+
+    if spend_cap_mode:
+        cached_result = (
+            await catalog_provider.get_cached_offers(intent)
+            if isinstance(catalog_provider, CacheOnlyCatalogProvider)
+            else None
+        )
+        if cached_result is None:
+            miss_msg = (
+                "تم الوصول إلى الحد اليومي للبحث المباشر حالياً ولا تتوفر نتائج مخزنة مطابقة."
+                if payload.language == "ar"
+                else "Daily live-search budget cap reached and no cached results are available."
+            )
+            return _error_json_response(
+                status_code=503,
+                error_code="spend_cap_cache_miss",
+                message=miss_msg,
+                retriable=True,
+                request_id=request_id,
+                extra_headers={"X-Degraded-Mode": "spend_cap"},
+            )
+        catalog_result = cached_result
+        response.headers["X-Degraded-Mode"] = "spend_cap"
+    else:
+        catalog_result = await catalog_provider.search_offers(intent)
+
     ranking_result = rank_top_offers(
         catalog_result.offers,
         intent,
         config=settings.scoring,
     )
     latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+    search_cost = calculate_search_cost(
+        source_mode=catalog_result.source_mode,
+        cache_hit=catalog_result.cache_hit,
+        serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+    )
+    if search_cost.total_cost_usd > Decimal("0"):
+        await spend_ledger.record_spend(search_cost.total_cost_usd)
+
     search_trace = SearchTraceRecord(
         request_id=request_id,
         intent=intent,
@@ -152,6 +375,7 @@ async def direct_search(
         filtered_outliers_count=ranking_result.filtered_outliers_count,
         degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
         latency_ms=latency_ms,
+        cost=search_cost,
     )
     try:
         await telemetry_tracer.record_direct_search(search_trace)

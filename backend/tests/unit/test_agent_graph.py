@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 import commerce_ai.agent.graph as graph_module
+from commerce_ai.adapters.cache.memory import InMemoryTTLCache
+from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.agent.intent import IntentExtractionResult, extract_turn_intent
@@ -22,6 +24,7 @@ from commerce_ai.agent.templates import (
     render_off_topic_message,
     render_offers_summary,
     render_refused_message,
+    render_spend_cap_cache_miss_message,
 )
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CatalogProviderError, LLMProviderError, SessionStoreError
@@ -998,3 +1001,82 @@ async def test_explain_mode_auto_skips_call2_when_call1_failed() -> None:
     assert res.telemetry.used_template_summary is True
     assert res.telemetry.degraded_reason == "llm_provider_error:gemini"
     assert len(res.top_offers) >= 1
+
+
+async def test_spend_cap_mode_zero_llm_zero_live_catalog_and_cache_hit_miss() -> None:
+    """T1.7 — spend_cap_mode=True runs 0 LLM calls, 0 live catalog calls, hits cache or degrades."""
+    upstream = _SpyCatalogProvider(offers=_sample_offers(), source_mode=CatalogSourceMode.LIVE)
+    cache = InMemoryTTLCache(max_entries=32)
+    cached_provider = CachedCatalogProvider(upstream, cache, ttl_seconds=600)
+    # Warm L1 cache for "Anker earbuds" (en/EG/both) without touching spend_cap_mode yet
+    warm_res = await cached_provider.search_offers(
+        _sample_intent(query="Anker earbuds", language="en")
+    )
+    assert warm_res.cache_hit is False
+    assert upstream.calls == 1
+
+    llm = FakeLLMClient(
+        responses=[
+            '{"action": "search", "query": "should never be called"}',
+            "Explain should never be called",
+        ]
+    )
+    store = InMemorySessionStore()
+    workflow = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(explain_mode="llm"),
+        catalog_provider=cached_provider,
+        session_repository=store,
+        llm_client=llm,
+    )
+
+    # 1. Cache hit under spend_cap_mode=True -> OK, Top-3 offers, 0 LLM, 0 upstream catalog
+    hit_res = await workflow.run_turn(
+        message="Anker earbuds",
+        session_id="sess-cap-1",
+        spend_cap_mode=True,
+        spend_cap_reason="spend_cap_exceeded",
+    )
+    assert hit_res.status == TurnStatus.OK
+    assert hit_res.action == TurnAction.SEARCH
+    assert len(hit_res.top_offers) == 3
+    assert hit_res.telemetry.llm_calls == 0
+    assert hit_res.telemetry.catalog_called is True
+    assert hit_res.telemetry.catalog_cache_hit is True
+    assert hit_res.telemetry.used_rule_intent_fallback is True
+    assert hit_res.telemetry.used_template_summary is True
+    assert hit_res.telemetry.degraded_reason == "spend_cap_exceeded"
+    assert llm.call_count == 0
+    assert upstream.calls == 1
+
+    # 2. Cache miss under spend_cap_mode=True (EN and AR) -> DEGRADED, 0 offers, 0 calls
+    miss_en = await workflow.run_turn(
+        message="Samsung Galaxy S24",
+        session_id="sess-cap-1",
+        spend_cap_mode=True,
+        spend_cap_reason="spend_ledger_unavailable",
+    )
+    assert miss_en.status == TurnStatus.DEGRADED
+    assert miss_en.top_offers == []
+    assert miss_en.ranking_result is None
+    assert miss_en.reply == render_spend_cap_cache_miss_message(language="en")
+    assert miss_en.telemetry.llm_calls == 0
+    assert miss_en.telemetry.catalog_called is False
+    assert miss_en.telemetry.degraded_reason == "spend_ledger_unavailable"
+
+    miss_ar = await workflow.run_turn(
+        message="قلاية هوائية",
+        session_id="sess-cap-1",
+        spend_cap_mode=True,
+        spend_cap_reason="spend_cap_exceeded",
+    )
+    assert miss_ar.status == TurnStatus.DEGRADED
+    assert miss_ar.top_offers == []
+    assert miss_ar.reply == render_spend_cap_cache_miss_message(language="ar")
+    assert miss_ar.telemetry.llm_calls == 0
+    assert llm.call_count == 0
+    assert upstream.calls == 1
+
+    # Saved offers from the cache hit turn remain preserved in session state
+    persisted = await store.get_session("sess-cap-1")
+    assert persisted is not None
+    assert len(persisted.last_ranked_offers) == 3

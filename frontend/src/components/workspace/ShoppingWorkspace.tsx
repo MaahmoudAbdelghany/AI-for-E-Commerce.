@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useShopSession } from "@/context/ShopSessionContext";
-import { ApiClientError, searchOffers, sendChatTurn } from "@/lib/api";
+import { ApiClientError, extractDegradedMode, searchOffers, sendChatTurn } from "@/lib/api";
 import {
   MAX_SEARCH_QUERY_LENGTH,
   type ActiveComparisonState,
@@ -44,7 +44,13 @@ type RetryDescriptor =
     };
 
 interface WorkspaceErrorState {
-  kind: "rate_limit" | "network_error" | "generic_error";
+  kind:
+    | "rate_limit"
+    | "daily_quota"
+    | "session_expired"
+    | "spend_cap"
+    | "network_error"
+    | "generic_error";
   retryAfterSeconds?: number | null;
   message?: string | null;
   retriable: boolean;
@@ -106,7 +112,16 @@ export function ShoppingWorkspace() {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [activeError, setActiveError] = useState<WorkspaceErrorState | null>(null);
   const [turnBannerByCountry, setTurnBannerByCountry] = useState<
-    Partial<Record<CountryCode, { kind: StatusBannerKind; retryDescriptor?: RetryDescriptor }>>
+    Partial<
+      Record<
+        CountryCode,
+        {
+          kind: StatusBannerKind;
+          detailMessage?: string | null;
+          retryDescriptor?: RetryDescriptor;
+        }
+      >
+    >
   >({});
 
   const countryRef = useRef<CountryCode>(country);
@@ -227,6 +242,10 @@ export function ShoppingWorkspace() {
       };
 
       let comparisonToSave: ActiveComparisonState | null | undefined;
+      const isSpendCapTurn =
+        extractDegradedMode(response) === "spend_cap" ||
+        response.telemetry.degraded_reason === "spend_cap_exceeded" ||
+        response.telemetry.degraded_reason === "spend_ledger_unavailable";
 
       if (response.status === "ok") {
         if (response.action === "compare") {
@@ -267,20 +286,28 @@ export function ShoppingWorkspace() {
           };
         }
 
-        setTurnBannerByCountry((prev) => ({ ...prev, [targetCountry]: undefined }));
+        setTurnBannerByCountry((prev) => ({
+          ...prev,
+          [targetCountry]: isSpendCapTurn ? { kind: "spend_cap" } : undefined,
+        }));
       } else if (response.status === "degraded") {
         comparisonToSave = null;
         setTurnBannerByCountry((prev) => ({
           ...prev,
-          [targetCountry]: {
-            kind: "degraded",
-            retryDescriptor: {
-              kind: "chat",
-              message: submittedText,
-              isCompare,
-              targetCountry,
-            },
-          },
+          [targetCountry]: isSpendCapTurn
+            ? {
+                kind: "spend_cap",
+                detailMessage: response.reply,
+              }
+            : {
+                kind: "degraded",
+                retryDescriptor: {
+                  kind: "chat",
+                  message: submittedText,
+                  isCompare,
+                  targetCountry,
+                },
+              },
         }));
       } else {
         // clarify, off_topic, refused: preserve prior valid ActiveComparisonState intact.
@@ -295,7 +322,7 @@ export function ShoppingWorkspace() {
 
       appendMarketTurn({
         country: targetCountry,
-        sessionId: response.session_id,
+        hasActiveSession: true,
         userMessage,
         assistantMessage,
         ...(comparisonToSave !== undefined ? { comparison: comparisonToSave } : {}),
@@ -306,11 +333,43 @@ export function ShoppingWorkspace() {
 
   const mapApiError = useCallback((err: unknown, retryDescriptor: RetryDescriptor): WorkspaceErrorState => {
     if (err instanceof ApiClientError) {
+      if (err.status === 401 || err.errorCode === "invalid_session_token") {
+        return {
+          kind: "session_expired",
+          message: err.message,
+          retriable: true,
+          retryDescriptor,
+        };
+      }
       if (err.status === 429) {
+        if (
+          err.errorCode === "daily_session_quota_exceeded" ||
+          err.errorCode === "daily_ip_quota_exceeded"
+        ) {
+          return {
+            kind: "daily_quota",
+            retryAfterSeconds: err.retryAfterSeconds,
+            message: err.message,
+            retriable: false,
+            retryDescriptor,
+          };
+        }
         return {
           kind: "rate_limit",
           retryAfterSeconds: err.retryAfterSeconds,
           retriable: true,
+          retryDescriptor,
+        };
+      }
+      if (
+        (err.status === 503 &&
+          (err.errorCode === "spend_cap_cache_miss" || err.degradedMode === "spend_cap")) ||
+        err.errorCode === "spend_cap_cache_miss"
+      ) {
+        return {
+          kind: "spend_cap",
+          message: err.message,
+          retriable: false,
           retryDescriptor,
         };
       }
@@ -357,7 +416,6 @@ export function ShoppingWorkspace() {
       }
 
       const targetCountry = countryRef.current;
-      const sessionSnapshot = activeSessionRef.current;
       const requestEpoch = requestEpochRef.current + 1;
       requestEpochRef.current = requestEpoch;
 
@@ -372,7 +430,6 @@ export function ShoppingWorkspace() {
         const response = await sendChatTurn(
           {
             message: trimmed,
-            session_id: sessionSnapshot.sessionId,
             country: targetCountry,
             store,
             ...(budgetCheck.normalized !== null ? { max_budget: budgetCheck.normalized } : {}),
@@ -394,6 +451,15 @@ export function ShoppingWorkspace() {
         if (requestEpoch !== requestEpochRef.current || targetCountry !== countryRef.current) {
           return;
         }
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 401 || err.errorCode === "invalid_session_token")
+        ) {
+          appendMarketTurn({
+            country: targetCountry,
+            hasActiveSession: false,
+          });
+        }
         setActiveError(
           mapApiError(err, {
             kind: "chat",
@@ -410,7 +476,14 @@ export function ShoppingWorkspace() {
         }
       }
     },
-    [language, mapApiError, mapChatResponseToTurn, store, validateBudgetBeforeSubmit],
+    [
+      appendMarketTurn,
+      language,
+      mapApiError,
+      mapChatResponseToTurn,
+      store,
+      validateBudgetBeforeSubmit,
+    ],
   );
 
   const executeDirectSearch = useCallback(
@@ -487,7 +560,11 @@ export function ShoppingWorkspace() {
           updatedAtIso: new Date().toISOString(),
         };
 
-        setTurnBannerByCountry((prev) => ({ ...prev, [targetCountry]: undefined }));
+        const searchSpendCap = extractDegradedMode(response) === "spend_cap";
+        setTurnBannerByCountry((prev) => ({
+          ...prev,
+          [targetCountry]: searchSpendCap ? { kind: "spend_cap" } : undefined,
+        }));
         setActiveComparison(nextComparison, targetCountry);
       } catch (err) {
         if (requestEpoch !== requestEpochRef.current || targetCountry !== countryRef.current) {
@@ -536,7 +613,7 @@ export function ShoppingWorkspace() {
 
   const activeComparison = activeMarketSession.activeComparison;
   const activeOffers = activeComparison?.rankedOffers ?? [];
-  const canCompareSaved = activeMarketSession.sessionId !== null && activeOffers.length >= 2;
+  const canCompareSaved = activeMarketSession.hasActiveSession && activeOffers.length >= 2;
   const activeTurnBanner = turnBannerByCountry[country];
 
   const showPartialBanner =
@@ -589,6 +666,7 @@ export function ShoppingWorkspace() {
             <StatusBanner
               kind={activeTurnBanner.kind}
               t={t}
+              detailMessage={activeTurnBanner.detailMessage ?? null}
               onRetry={
                 activeTurnBanner.retryDescriptor
                   ? () => handleRetryDescriptor(activeTurnBanner.retryDescriptor!)

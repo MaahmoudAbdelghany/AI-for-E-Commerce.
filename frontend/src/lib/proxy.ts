@@ -1,7 +1,11 @@
 import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 
-import type { ErrorResponse } from "@/lib/contracts";
+import type { CountryCode, ErrorResponse } from "@/lib/contracts";
+
+export const SESSION_COOKIE_NAME = "commerce_ai_sessions";
+const SESSION_COOKIE_MAX_AGE_SECONDS = 86_400;
+const VALID_MARKETS = new Set<CountryCode>(["EG", "SA", "AE"]);
 
 const DEFAULT_BACKEND_API_URL = "http://127.0.0.1:8000";
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -20,6 +24,7 @@ const ALLOWED_V1_ROUTES: Record<string, AllowedRouteSpec> = {
   markets: { method: "GET", upstreamPath: "/api/v1/markets" },
   chat: { method: "POST", upstreamPath: "/api/v1/chat" },
   search: { method: "POST", upstreamPath: "/api/v1/search" },
+  "session-reset": { method: "POST", upstreamPath: "" },
 };
 
 export function resolveBackendApiUrl(): string {
@@ -97,6 +102,170 @@ function isJsonContentType(rawContentType: string | null): boolean {
   }
   const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mediaType === "application/json" || (mediaType.includes("/") && mediaType.endsWith("+json"));
+}
+
+function shouldUseSecureCookie(request: NextRequest): boolean {
+  if (process.env.NODE_ENV === "production") {
+    return true;
+  }
+  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim().toLowerCase();
+  if (forwardedProto === "https") {
+    return true;
+  }
+  try {
+    const parsedUrl = new URL(request.url);
+    return parsedUrl.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function parseSessionCookieMap(rawValue: string | undefined): {
+  map: Partial<Record<CountryCode, string>>;
+  hadCookie: boolean;
+  corrupted: boolean;
+} {
+  if (rawValue === undefined) {
+    return { map: {}, hadCookie: false, corrupted: false };
+  }
+  if (!rawValue.trim()) {
+    return { map: {}, hadCookie: true, corrupted: true };
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawValue);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { map: {}, hadCookie: true, corrupted: true };
+    }
+    const map: Partial<Record<CountryCode, string>> = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (VALID_MARKETS.has(key as CountryCode) && typeof val === "string") {
+        const cleaned = sanitizeHeaderValue(val);
+        if (cleaned) {
+          map[key as CountryCode] = cleaned;
+        }
+      }
+    }
+    return { map, hadCookie: true, corrupted: false };
+  } catch {
+    return { map: {}, hadCookie: true, corrupted: true };
+  }
+}
+
+function writeSessionCookie(
+  response: NextResponse,
+  request: NextRequest,
+  sessionMap: Partial<Record<CountryCode, string>>,
+): void {
+  const secure = shouldUseSecureCookie(request);
+  const entries = Object.entries(sessionMap).filter(
+    (entry): entry is [CountryCode, string] =>
+      VALID_MARKETS.has(entry[0] as CountryCode) && typeof entry[1] === "string" && entry[1].length > 0,
+  );
+  if (entries.length === 0) {
+    response.cookies.set(SESSION_COOKIE_NAME, "", {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      secure,
+      maxAge: 0,
+    });
+    return;
+  }
+  const serialized = JSON.stringify(Object.fromEntries(entries));
+  response.cookies.set(SESSION_COOKIE_NAME, serialized, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure,
+    maxAge: SESSION_COOKIE_MAX_AGE_SECONDS,
+  });
+}
+
+function resolveCountryFromJsonBody(rawBody: string | undefined): CountryCode {
+  if (!rawBody) {
+    return "EG";
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const candidate = (parsed as Record<string, unknown>).country;
+      if (typeof candidate === "string" && VALID_MARKETS.has(candidate as CountryCode)) {
+        return candidate as CountryCode;
+      }
+    }
+  } catch {
+    // Let backend validate malformed JSON body as usual.
+  }
+  return "EG";
+}
+
+async function handleLocalSessionReset(request: NextRequest, requestId: string): Promise<NextResponse> {
+  const bounded = await readBoundedPostBody(request);
+  if (!bounded.ok) {
+    return jsonErrorResponse(413, {
+      error_code: "payload_too_large",
+      message: "Request body exceeds the maximum allowed size of 64 KiB.",
+      retriable: false,
+      request_id: requestId,
+      details: null,
+    });
+  }
+
+  let country: CountryCode = "EG";
+  const trimmed = bounded.body.trim();
+  if (trimmed.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return jsonErrorResponse(422, {
+          error_code: "validation_error",
+          message: "Request validation failed.",
+          retriable: false,
+          request_id: requestId,
+          details: null,
+        });
+      }
+      const rawCountry = (parsed as Record<string, unknown>).country;
+      if (rawCountry !== undefined) {
+        if (typeof rawCountry !== "string" || !VALID_MARKETS.has(rawCountry as CountryCode)) {
+          return jsonErrorResponse(422, {
+            error_code: "validation_error",
+            message: "Unsupported country code.",
+            retriable: false,
+            request_id: requestId,
+            details: null,
+          });
+        }
+        country = rawCountry as CountryCode;
+      }
+    } catch {
+      return jsonErrorResponse(422, {
+        error_code: "validation_error",
+        message: "Malformed JSON body.",
+        retriable: false,
+        request_id: requestId,
+        details: null,
+      });
+    }
+  }
+
+  const cookieState = parseSessionCookieMap(request.cookies.get(SESSION_COOKIE_NAME)?.value);
+  const nextMap: Partial<Record<CountryCode, string>> = { ...cookieState.map };
+  delete nextMap[country];
+
+  const response = new NextResponse(JSON.stringify({ ok: true, country }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "X-Request-ID": requestId,
+      "Cache-Control": "no-store",
+    },
+  });
+  if (cookieState.hadCookie) {
+    writeSessionCookie(response, request, nextMap);
+  }
+  return response;
 }
 
 function createUpstreamAbortSignal(
@@ -217,6 +386,7 @@ async function forwardToBackend(
   upstreamPath: string,
   timeoutMs: number,
   requestId: string,
+  options: { manageSessionCookie?: boolean } = {},
 ): Promise<NextResponse> {
   const backendBase = resolveBackendApiUrl();
   let targetUrl: string;
@@ -263,6 +433,21 @@ async function forwardToBackend(
       });
     }
     body = bounded.body;
+  }
+
+  const manageCookie = options.manageSessionCookie === true;
+  const activeMarket = manageCookie ? resolveCountryFromJsonBody(body) : "EG";
+  const cookieState = manageCookie
+    ? parseSessionCookieMap(request.cookies.get(SESSION_COOKIE_NAME)?.value)
+    : { map: {}, hadCookie: false, corrupted: false };
+
+  if (manageCookie) {
+    // Strip any browser-supplied X-Session-Token and inject strictly from HttpOnly cookie map.
+    forwardHeaders.delete("X-Session-Token");
+    const marketToken = cookieState.map[activeMarket];
+    if (marketToken) {
+      forwardHeaders.set("X-Session-Token", marketToken);
+    }
   }
 
   const { signal, cleanup } = createUpstreamAbortSignal(timeoutMs, request.signal);
@@ -329,10 +514,35 @@ async function forwardToBackend(
     responseHeaders.set("Retry-After", retryAfter);
   }
 
-  return new NextResponse(responseText, {
+  const degradedMode = sanitizeHeaderValue(upstreamResponse.headers.get("x-degraded-mode"));
+  if (degradedMode) {
+    responseHeaders.set("X-Degraded-Mode", degradedMode);
+  }
+
+  // Never expose X-Session-Token to browser JavaScript.
+  const upstreamSessionToken = sanitizeHeaderValue(upstreamResponse.headers.get("x-session-token"));
+
+  const nextResponse = new NextResponse(responseText, {
     status: upstreamResponse.status,
     headers: responseHeaders,
   });
+
+  if (manageCookie) {
+    if (upstreamResponse.status === 401) {
+      if (cookieState.corrupted || cookieState.map[activeMarket] !== undefined) {
+        const nextMap = { ...cookieState.map };
+        delete nextMap[activeMarket];
+        writeSessionCookie(nextResponse, request, nextMap);
+      }
+    } else if (upstreamResponse.ok && upstreamSessionToken) {
+      if (cookieState.map[activeMarket] !== upstreamSessionToken || cookieState.corrupted) {
+        const nextMap = { ...cookieState.map, [activeMarket]: upstreamSessionToken };
+        writeSessionCookie(nextResponse, request, nextMap);
+      }
+    }
+  }
+
+  return nextResponse;
 }
 
 export async function proxyV1Request(
@@ -383,7 +593,13 @@ export async function proxyV1Request(
     );
   }
 
-  return forwardToBackend(request, routeSpec.upstreamPath, resolveV1TimeoutMs(), requestId);
+  if (segment === "session-reset") {
+    return handleLocalSessionReset(request, requestId);
+  }
+
+  return forwardToBackend(request, routeSpec.upstreamPath, resolveV1TimeoutMs(), requestId, {
+    manageSessionCookie: segment === "chat",
+  });
 }
 
 export async function proxyHealthRequest(request: NextRequest): Promise<NextResponse> {

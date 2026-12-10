@@ -48,7 +48,7 @@ ACCESSORY_MARKERS = (
 def test_ports_have_no_vendor_imports() -> None:
     """T1.1 — domain/ports.py exposes exact async Protocols with zero vendor imports."""
     tree = ast.parse(PORTS_PATH.read_text(encoding="utf-8"), filename=str(PORTS_PATH))
-    allowed_top_modules = {"typing", "commerce_ai"}
+    allowed_top_modules = {"typing", "decimal", "commerce_ai"}
     forbidden_substrings = ("adapters", "httpx", "redis", "fakeredis", "serper", "langfuse")
 
     for node in ast.walk(tree):

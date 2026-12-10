@@ -2,6 +2,7 @@ import {
   MAX_BUDGET_LIMIT,
   type ChatRequest,
   type ChatResponse,
+  type CountryCode,
   type ErrorResponse,
   type HealthResponse,
   type MarketsResponse,
@@ -17,6 +18,7 @@ export interface ApiClientErrorParams {
   retriable: boolean;
   requestId?: string;
   retryAfterSeconds?: number | null;
+  degradedMode?: string | null;
   details?: Array<Record<string, unknown>> | null;
 }
 
@@ -26,6 +28,7 @@ export class ApiClientError extends Error {
   readonly retriable: boolean;
   readonly requestId: string;
   readonly retryAfterSeconds: number | null;
+  readonly degradedMode: string | null;
   readonly details: Array<Record<string, unknown>> | null;
 
   constructor(params: ApiClientErrorParams) {
@@ -36,9 +39,18 @@ export class ApiClientError extends Error {
     this.retriable = params.retriable;
     this.requestId = params.requestId ?? "";
     this.retryAfterSeconds = params.retryAfterSeconds ?? null;
+    this.degradedMode = params.degradedMode ?? null;
     this.details = params.details ?? null;
     Object.setPrototypeOf(this, ApiClientError.prototype);
   }
+}
+
+export function extractDegradedMode(payload: unknown): string | null {
+  if (typeof payload !== "object" || payload === null) {
+    return null;
+  }
+  const value = (payload as { degradedMode?: unknown }).degradedMode;
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
 export function resolveApiBaseUrl(): string {
@@ -122,6 +134,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
 
   const headerRequestId = response.headers.get("x-request-id") ?? "";
   const retryAfterSeconds = parseRetryAfter(response.headers.get("retry-after"));
+  const degradedMode = response.headers.get("x-degraded-mode")?.trim() || null;
   const rawBody = await response.text();
 
   let parsed: unknown = null;
@@ -151,6 +164,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
             ? parsed.request_id
             : headerRequestId,
         retryAfterSeconds,
+        degradedMode,
         details: Array.isArray(parsed.details) ? parsed.details : null,
       });
     }
@@ -162,6 +176,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
       retriable: response.status === 429 || response.status >= 500,
       requestId: headerRequestId,
       retryAfterSeconds,
+      degradedMode,
       details: null,
     });
   }
@@ -173,6 +188,15 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
       message: "Received malformed JSON response from server.",
       retriable: false,
       requestId: headerRequestId,
+      degradedMode,
+    });
+  }
+
+  if (degradedMode && typeof parsed === "object" && parsed !== null) {
+    Object.defineProperty(parsed, "degradedMode", {
+      value: degradedMode,
+      enumerable: false,
+      configurable: true,
     });
   }
 
@@ -228,6 +252,18 @@ export async function searchOffers(
   return requestJson<SearchResponse>(`${base}/api/v1/search`, {
     method: "POST",
     body: JSON.stringify(bodyPayload),
+    signal,
+  });
+}
+
+export async function resetMarketSession(
+  country: CountryCode,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; country: CountryCode }> {
+  const base = resolveApiBaseUrl();
+  return requestJson<{ ok: boolean; country: CountryCode }>(`${base}/api/v1/session-reset`, {
+    method: "POST",
+    body: JSON.stringify({ country }),
     signal,
   });
 }

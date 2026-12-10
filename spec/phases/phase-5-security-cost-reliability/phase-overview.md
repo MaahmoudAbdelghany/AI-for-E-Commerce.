@@ -30,7 +30,7 @@ Phase 5 hardens the **AI for E-Commerce** platform for safe, predictable public 
 
 | Order | Roadmap ID | Folder | Size | Status | Depends on |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Feature 5.1** | [`spec/features/feature-501-signed-sessions-quotas-spend-cap/`](../../features/feature-501-signed-sessions-quotas-spend-cap/) | Medium | ⏳ Spec ready (verified) | Phases 1–4 (`main`) |
+| 1 | **Feature 5.1** | [`spec/features/feature-501-signed-sessions-quotas-spend-cap/`](../../features/feature-501-signed-sessions-quotas-spend-cap/) | Medium | ✅ Committed | Phases 1–4 (`main`) |
 | 2 | **Feature 5.2** | [`spec/features/feature-502-scope-tier0-deadline-breakers/`](../../features/feature-502-scope-tier0-deadline-breakers/) | Medium | ⏳ Spec ready (verified) | **Feature 5.1** |
 
 ### Execution Ordering & Scope Partition Rationale
@@ -180,5 +180,5 @@ All automated commands below come directly from [`spec/sdd-profile.md`](../../sd
 
 | Feature | Subagent result | Validation | Local commit | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Feature 5.1** | Pending | Pending | Pending | Signed sessions, per-session/per-IP quotas, global daily spend cap + degraded flag *(Sensitive Area)* |
+| **Feature 5.1** | ✅ Implemented by fresh subagent (`4ac6ddd8`) across Groups 1–5 (HMAC session signing, `HttpOnly` proxy cookie jar, daily quotas, spend ledger, `spend_cap_mode` hand-off, UI banners) | ✅ Orchestrator re-verified: `230 passed, 2 deselected` full backend (`29.09s`), `tests/evals` `1 passed, 1 deselected` (`2.22s`), `uv lock --check`, `ruff check .`, `ruff format --check .` (`90` files), `mypy src` (`58` files), `43 passed` frontend (`15.59s`), `eslint`, `tsc --noEmit`, `next build`; subagent `T7.1` ASGI smoke green; `T6.1` manual browser check preserved `[ ]` | `feat(security-cost): implement Feature 5.1 signed sessions, daily quotas and global spend cap` | Sensitive Areas (`session_tokens.py`, `settings.py`, `routes.py`, `proxy.ts`); small spec sync in `plan.md` §8 (`domain/pricing.py` extracted from `adapters/observability/pricing.py` for `INV-02`) |
 | **Feature 5.2** | Pending | Pending | Pending | `scope` + "Never Say" guardrails/evals, Tier-0 router, `template` summary default, 3.0 s deadline budget, per-container circuit breakers, Serper retry *(Sensitive Area: guardrails)* |

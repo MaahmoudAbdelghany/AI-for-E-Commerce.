@@ -6,8 +6,14 @@ from typing import cast
 from fastapi import Request
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+from commerce_ai.api.session_tokens import SessionTokenSigner
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.ports import CatalogProvider, TelemetryTracer
+from commerce_ai.domain.ports import (
+    CatalogProvider,
+    DailyQuotaStore,
+    SpendLedger,
+    TelemetryTracer,
+)
 
 
 def get_settings(request: Request) -> AppSettings:
@@ -40,6 +46,30 @@ def get_telemetry_tracer(request: Request) -> TelemetryTracer:
     if tracer is None:
         raise RuntimeError("TelemetryTracer is not initialized on app.state")
     return cast(TelemetryTracer, tracer)
+
+
+def get_session_signer(request: Request) -> SessionTokenSigner:
+    """Return the SessionTokenSigner attached to app.state."""
+    signer = getattr(request.app.state, "session_signer", None)
+    if signer is None:
+        raise RuntimeError("SessionTokenSigner is not initialized on app.state")
+    return cast(SessionTokenSigner, signer)
+
+
+def get_daily_quota_store(request: Request) -> DailyQuotaStore:
+    """Return the DailyQuotaStore attached to app.state."""
+    quota_store = getattr(request.app.state, "daily_quota_store", None)
+    if quota_store is None:
+        raise RuntimeError("DailyQuotaStore is not initialized on app.state")
+    return cast(DailyQuotaStore, quota_store)
+
+
+def get_spend_ledger(request: Request) -> SpendLedger:
+    """Return the SpendLedger attached to app.state."""
+    spend_ledger = getattr(request.app.state, "spend_ledger", None)
+    if spend_ledger is None:
+        raise RuntimeError("SpendLedger is not initialized on app.state")
+    return cast(SpendLedger, spend_ledger)
 
 
 def get_request_id(request: Request) -> str:

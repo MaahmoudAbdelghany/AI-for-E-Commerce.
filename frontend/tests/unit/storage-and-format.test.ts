@@ -137,7 +137,7 @@ describe("format, i18n, and storage (unit & edge)", () => {
 
     const initial = loadMarketSessions();
     initial.EG = {
-      sessionId: "sess-eg",
+      hasActiveSession: true,
       messages: [
         {
           id: "m1",
@@ -149,7 +149,7 @@ describe("format, i18n, and storage (unit & edge)", () => {
       activeComparison: egComparison,
     };
     initial.SA = {
-      sessionId: "sess-sa",
+      hasActiveSession: true,
       messages: [
         {
           id: "m2",
@@ -163,15 +163,18 @@ describe("format, i18n, and storage (unit & edge)", () => {
     saveMarketSessions(initial);
 
     const reloaded = loadMarketSessions();
-    expect(reloaded.EG.sessionId).toBe("sess-eg");
-    expect(reloaded.SA.sessionId).toBe("sess-sa");
-    expect(reloaded.AE.sessionId).toBeNull();
+    expect(reloaded.EG.hasActiveSession).toBe(true);
+    expect(reloaded.SA.hasActiveSession).toBe(true);
+    expect(reloaded.AE.hasActiveSession).toBe(false);
+    const rawSaved = window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY) ?? "";
+    expect(rawSaved).not.toBe("");
+    expect(rawSaved).not.toContain("sessionId");
 
     const afterClear = clearMarketSession("EG");
-    expect(afterClear.EG.sessionId).toBeNull();
+    expect(afterClear.EG.hasActiveSession).toBe(false);
     expect(afterClear.EG.messages).toEqual([]);
     expect(afterClear.EG.activeComparison).toBeNull();
-    expect(afterClear.SA.sessionId).toBe("sess-sa");
+    expect(afterClear.SA.hasActiveSession).toBe(true);
     expect(afterClear.SA.messages).toHaveLength(1);
 
     // SSR mode (window undefined)
@@ -179,9 +182,9 @@ describe("format, i18n, and storage (unit & edge)", () => {
     expect(loadPreferences()).toEqual(DEFAULT_USER_PREFERENCES);
     expect(() => savePreferences({ country: "AE", store: "both", language: "ar" })).not.toThrow();
     const ssrSessions = loadMarketSessions();
-    expect(ssrSessions.EG.sessionId).toBeNull();
-    expect(ssrSessions.SA.sessionId).toBeNull();
-    expect(ssrSessions.AE.sessionId).toBeNull();
+    expect(ssrSessions.EG.hasActiveSession).toBe(false);
+    expect(ssrSessions.SA.hasActiveSession).toBe(false);
+    expect(ssrSessions.AE.hasActiveSession).toBe(false);
     expect(() => saveMarketSessions(ssrSessions)).not.toThrow();
     expect(() => clearMarketSession("SA")).not.toThrow();
   });
@@ -256,9 +259,21 @@ describe("format, i18n, and storage (unit & edge)", () => {
 
     expect(loadPreferences()).toEqual(DEFAULT_USER_PREFERENCES);
     const recoveredSessions = loadMarketSessions();
-    expect(recoveredSessions.EG).toEqual({ sessionId: null, messages: [], activeComparison: null });
-    expect(recoveredSessions.SA).toEqual({ sessionId: null, messages: [], activeComparison: null });
-    expect(recoveredSessions.AE).toEqual({ sessionId: null, messages: [], activeComparison: null });
+    expect(recoveredSessions.EG).toEqual({
+      hasActiveSession: false,
+      messages: [],
+      activeComparison: null,
+    });
+    expect(recoveredSessions.SA).toEqual({
+      hasActiveSession: false,
+      messages: [],
+      activeComparison: null,
+    });
+    expect(recoveredSessions.AE).toEqual({
+      hasActiveSession: false,
+      messages: [],
+      activeComparison: null,
+    });
 
     window.localStorage.setItem(
       PREFS_STORAGE_KEY,
@@ -357,7 +372,7 @@ describe("format, i18n, and storage (unit & edge)", () => {
     expect(loadPreferences()).toEqual(DEFAULT_USER_PREFERENCES);
     const reloaded = loadMarketSessions();
     expect(reloaded.EG).toEqual({
-      sessionId: null,
+      hasActiveSession: false,
       messages: [
         {
           id: "m-valid-with-bad-telemetry",
@@ -368,7 +383,9 @@ describe("format, i18n, and storage (unit & edge)", () => {
       ],
       activeComparison: null,
     });
-    expect(reloaded.SA.sessionId).toBe("sess-sa-nested");
+    // Legacy sessionId fields stored before Feature 5.1 are ignored completely (cookie-only session).
+    expect(reloaded.SA.hasActiveSession).toBe(false);
+    expect("sessionId" in reloaded.SA).toBe(false);
     expect(reloaded.SA.activeComparison?.rankedOffers).toHaveLength(1);
     expect(reloaded.SA.activeComparison?.rankingResult).toBeNull();
     expect(reloaded.AE.activeComparison).toBeNull();

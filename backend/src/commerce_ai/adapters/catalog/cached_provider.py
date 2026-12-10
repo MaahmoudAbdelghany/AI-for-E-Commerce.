@@ -120,6 +120,15 @@ class CachedCatalogProvider:
                     if self._in_flight.get(cache_key) is current_task:
                         self._in_flight.pop(cache_key, None)
 
+    async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
+        """Read cached offers for intent without calling the upstream CatalogProvider."""
+        cache_key = intent.catalog_cache_key()
+        async with self._use_key_lock(cache_key):
+            cached_result = await self._read_cached_result(cache_key)
+            if cached_result is None:
+                return None
+            return cached_result.model_copy(update={"offers": list(cached_result.offers)})
+
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
         """Serve cached CatalogSearchResult on hit or coalesce concurrent cold misses."""
         cache_key = intent.catalog_cache_key()

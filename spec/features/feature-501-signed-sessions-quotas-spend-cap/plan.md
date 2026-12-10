@@ -4,7 +4,7 @@
 - **Folder**: `spec/features/feature-501-signed-sessions-quotas-spend-cap/`
 - **Phase branch**: `phase/5-security-cost-reliability`
 - **Size**: Medium (5 execution groups across backend HMAC session signing, hexagonal Redis/in-memory daily quotas and spend ledger, workflow spend-cap mode flag, Next.js `HttpOnly` per-market cookie proxy, and frontend banner/session updates)
-- **Status**: Draft
+- **Status**: Committed
 
 ---
 
@@ -162,7 +162,11 @@ flowchart TD
 | `backend/src/commerce_ai/config/settings.py` | Modify | Add 9 quota/spend/signing settings, validators, `collect_settings_secrets()`, `safe_summary()`, production secret check |
 | `backend/.env.example` | Modify | Document new env vars (`SESSION_SIGNING_SECRET`, `DAILY_SESSION_QUOTA`, `DAILY_IP_QUOTA`, `DAILY_SPEND_CAP_USD`, etc.) with empty/safe placeholders |
 | `backend/src/commerce_ai/adapters/observability/logging.py` | Modify | Add `session_signing_secret` / `x-session-token` scrubbing keys |
-| `backend/src/commerce_ai/domain/ports.py` | Modify | Add `DailyQuotaStore` and `SpendLedger` protocols (`INV-02`) |
+| `backend/src/commerce_ai/domain/ports.py` | Modify | Add `DailyQuotaStore`, `SpendLedger`, and `CacheOnlyCatalogProvider` protocols (`INV-02`) |
+| `backend/src/commerce_ai/domain/models.py` | Modify | Add `QuotaCheckResult`, `SpendCheckResult`, and `ChatTurnResult.cost` (`INV-02`) |
+| `backend/src/commerce_ai/domain/__init__.py` | Modify | Re-export `QuotaCheckResult` and `SpendCheckResult` |
+| `backend/src/commerce_ai/domain/pricing.py` | Create | Extract pure-domain Decimal LLM + Serper pricing from `adapters/observability/pricing.py` so `agent/graph.py` preserves `INV-02` |
+| `backend/src/commerce_ai/adapters/observability/pricing.py` | Modify | Re-export pricing helpers from `commerce_ai.domain.pricing` for backward compatibility |
 | `backend/src/commerce_ai/api/session_tokens.py` | Create | `SessionTokenSigner` (128-bit CSPRNG ID + HMAC-SHA256 `v1.<sid>.<sig>` + `hmac.compare_digest`) |
 | `backend/src/commerce_ai/adapters/quota/__init__.py` | Create | Export quota store, spend ledger, and factories |
 | `backend/src/commerce_ai/adapters/quota/memory.py` | Create | `InMemoryDailyQuotaStore` (UTC-day bounded LRU) & `InMemorySpendLedger` |
@@ -189,6 +193,8 @@ flowchart TD
 | `backend/tests/unit/test_quota_and_spend_ledger.py` | Create | Unit tests for UTC-midnight TTL, session/IP quotas, fail-open fallback, spend-cap micro-dollar math, and fail-closed Redis outage + alert |
 | `backend/tests/integration/test_session_quota_spend_endpoints.py` | Create | End-to-end FastAPI tests: missing token mints, invalid token -> 401, raw `session_id` rejected -> 422, 150/500 quotas -> 429, spend-cap -> 0 LLM/Serper calls + cache-hit/miss |
 | `backend/tests/unit/test_api_middleware_and_schemas.py` | Modify | Update `ChatRequest` / `ChatResponse` schema tests for `session_id` removal and `422` rejection |
+| `backend/tests/unit/test_catalog_seed.py` | Modify | Allow `decimal` import in `domain/ports.py` AST boundary check for `SpendLedger` |
+| `backend/tests/integration/test_distributed_rate_limit_middleware.py` | Modify | Provide explicit `spend_cap_enabled=False` / in-memory quota & spend overrides for isolated RPM rate-limit tests |
 | `backend/tests/integration/test_fastapi_endpoints.py` | Modify | Update existing `POST /api/v1/chat` test calls to use `X-Session-Token` header and omit `session_id` |
 | `backend/tests/integration/test_phase2_e2e.py` | Modify | Update `POST /api/v1/chat` E2E assertions to use `X-Session-Token` header instead of JSON `session_id` |
 | `backend/tests/integration/test_observability_pipeline.py` | Modify | Update `POST /api/v1/chat` observability test calls to use `X-Session-Token` header |

@@ -301,3 +301,16 @@ def render_degraded_catalog_message(
             "Please try again in a moment."
         )
     return "The marketplace catalog provider is currently unavailable. Please try again later."
+
+
+def render_spend_cap_cache_miss_message(*, language: Literal["ar", "en"]) -> str:
+    """Render honest localized message when daily spend cap blocks live search on cache miss."""
+    if language == "ar":
+        return (
+            "عذراً، تم الوصول إلى الحد اليومي للبحث المباشر حالياً ولا تتوفر نتائج مخزنة "
+            "مطابقة لهذا الطلب. يرجى المحاولة لاحقاً أو تجربة البحث عن منتج شائع آخر."
+        )
+    return (
+        "The daily live-search budget limit has been reached and no cached offers are available "
+        "for this query right now. Please try again later or search for another popular product."
+    )

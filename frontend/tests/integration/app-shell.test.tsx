@@ -72,13 +72,13 @@ function SessionProbe() {
       <div data-testid="probe-country">{country}</div>
       <div data-testid="probe-store">{store}</div>
       <div data-testid="probe-budget">{parsedMaxBudget ?? "none"}</div>
-      <div data-testid="probe-session-id">{activeMarketSession.sessionId ?? "null"}</div>
+      <div data-testid="probe-session-active">{String(activeMarketSession.hasActiveSession)}</div>
       <div data-testid="probe-messages-count">{activeMarketSession.messages.length}</div>
       <button
         type="button"
         onClick={() =>
           appendMarketTurn({
-            sessionId: `sess-${country}`,
+            hasActiveSession: true,
             userMessage: {
               id: `u-${country}`,
               role: "user",
@@ -109,6 +109,12 @@ function mockHealthyEndpoints() {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (url.endsWith("/api/v1/session-reset")) {
+      return new Response(JSON.stringify({ ok: true, country: "EG" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     return new Response("Not Found", { status: 404 });
   });
 }
@@ -118,9 +124,10 @@ describe("AppShell & ShopSessionContext (integration)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("ShopSessionProvider hydrates markets/health, isolates EG/SA/AE sessions, and preserves sessionId on store/budget change", async () => {
+  it("ShopSessionProvider hydrates markets/health, isolates EG/SA/AE sessions, and preserves active session state on store/budget change", async () => {
     const user = userEvent.setup();
-    vi.stubGlobal("fetch", mockHealthyEndpoints());
+    const fetchMock = mockHealthyEndpoints();
+    vi.stubGlobal("fetch", fetchMock);
 
     render(
       <ShopSessionProvider>
@@ -136,42 +143,47 @@ describe("AppShell & ShopSessionContext (integration)", () => {
 
     expect(screen.getByTestId("probe-country")).toHaveTextContent("EG");
     expect(screen.getByTestId("probe-store")).toHaveTextContent("both");
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("null");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("false");
 
     // Seed EG session
     await user.click(screen.getByRole("button", { name: "Seed Active Turn" }));
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("sess-EG");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
     expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("1");
 
-    // Changing store and budget preserves EG sessionId
+    // Changing store and budget preserves EG active session
     await user.click(screen.getByRole("radio", { name: "نون" }));
     const budgetInput = screen.getByLabelText(/أقصى ميزانية/);
     await user.type(budgetInput, "2500");
 
     expect(screen.getByTestId("probe-store")).toHaveTextContent("noon");
     expect(screen.getByTestId("probe-budget")).toHaveTextContent("2500.00");
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("sess-EG");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
 
     // Switch to Saudi Arabia -> isolated empty session
     await user.click(screen.getByRole("radio", { name: /السعودية/ }));
     expect(screen.getByTestId("probe-country")).toHaveTextContent("SA");
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("null");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("false");
     expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("0");
 
-    // Seed SA session, switch back to EG, then click New Chat (clears EG only)
+    // Seed SA session, switch back to EG, then click New Chat (clears EG only + calls session-reset)
     await user.click(screen.getByRole("button", { name: "Seed Active Turn" }));
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("sess-SA");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
 
     await user.click(screen.getByRole("radio", { name: /مصر/ }));
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("sess-EG");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
 
     await user.click(screen.getByRole("button", { name: /محادثة جديدة/ }));
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("null");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("false");
     expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("0");
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/v1/session-reset")),
+      ).toBe(true);
+    });
 
     // Verify SA session survived EG New Chat reset
     await user.click(screen.getByRole("radio", { name: /السعودية/ }));
-    expect(screen.getByTestId("probe-session-id")).toHaveTextContent("sess-SA");
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
     expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("1");
   });
 
