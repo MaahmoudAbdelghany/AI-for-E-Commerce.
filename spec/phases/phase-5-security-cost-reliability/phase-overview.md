@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/5-security-cost-reliability`
 - **Roadmap section**: `spec/roadmap.md` → Phase 5
 - **Execution mode**: Phase mode (7 steps, stop after each; Sensitive Areas flagged for STOP 1, STOP 2, and `launch-review`)
-- **Status**: Validated
+- **Status**: Merged
 - **Architecture explanation**: [phase-5-architecture.md](file:///C:/Users/sadim/.gemini/antigravity/brain/a3f9c856-6e63-4047-998c-825194bb1c3f/phase-5-architecture.md)
 - **Sensitive areas touched**:
   - **Security boundaries & session signing (`spec/sdd-profile.md`)**: `backend/src/commerce_ai/config/settings.py` (`session_signing_secret` via `SecretStr` / env / Secrets Manager), `backend/src/commerce_ai/api/session_tokens.py` (`SessionTokenSigner` HMAC-SHA256 mint/verify), `backend/src/commerce_ai/api/routes.py` & `middleware.py` (`401` enforcement, quota/spend-cap enforcement), and `frontend/src/lib/proxy.ts` (`HttpOnly; SameSite=Lax` + `Secure` in prod/HTTPS `commerce_ai_sessions` per-market cookie map & local `/api/v1/session-reset`).
