@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/5-security-cost-reliability`
 - **Roadmap section**: `spec/roadmap.md` → Phase 5
 - **Execution mode**: Phase mode (7 steps, stop after each; Sensitive Areas flagged for STOP 1, STOP 2, and `launch-review`)
-- **Status**: Approved → Ready for Step 3 (Build)
+- **Status**: Validated
 - **Architecture explanation**: [phase-5-architecture.md](file:///C:/Users/sadim/.gemini/antigravity/brain/a3f9c856-6e63-4047-998c-825194bb1c3f/phase-5-architecture.md)
 - **Sensitive areas touched**:
   - **Security boundaries & session signing (`spec/sdd-profile.md`)**: `backend/src/commerce_ai/config/settings.py` (`session_signing_secret` via `SecretStr` / env / Secrets Manager), `backend/src/commerce_ai/api/session_tokens.py` (`SessionTokenSigner` HMAC-SHA256 mint/verify), `backend/src/commerce_ai/api/routes.py` & `middleware.py` (`401` enforcement, quota/spend-cap enforcement), and `frontend/src/lib/proxy.ts` (`HttpOnly; SameSite=Lax` + `Secure` in prod/HTTPS `commerce_ai_sessions` per-market cookie map & local `/api/v1/session-reset`).
@@ -130,33 +130,34 @@ flowchart TD
 
 All automated commands below come directly from [`spec/sdd-profile.md`](../../sdd-profile.md):
 
-- [ ] **PI.1** — **End-to-End Integration Scenarios across Feature 5.1 & Feature 5.2** (executed offline via `tests/integration/` + `tests/evals/` + frontend Vitest suite):
+- [x] **PI.1** — **End-to-End Integration Scenarios across Feature 5.1 & Feature 5.2** (executed offline via `tests/integration/` + `tests/evals/` + frontend Vitest suite):
   1. *Signed session + Tier-0 follow-up + template default*: Fresh client receives signed session (cookie map via Next.js proxy / header token for API), executes a search turn, then issues follow-ups (`"أرخص"`, `"بدّل للسعودية"`, `"نون بس"`, `"قارن الأول والتاني"`) → verified Tier-0 handles follow-ups with `0` LLM calls and `template` summary while preserving signed session isolation.
   2. *Invalid/raw `session_id` rejection*: Sending a raw `session_id` field in the JSON body (`HTTP 422`) or a tampered/unsigned/empty `X-Session-Token` header (`HTTP 401 invalid_session_token`) to `POST /api/v1/chat` → rejected with structured `ErrorResponse` and zero session state read/write.
   3. *Daily quota & Redis fail-open vs spend-cap fail-closed*: Exceeding `150/session/day` or `500/IP/day` returns `HTTP 429` + `Retry-After` + localized Arabic/English message; simulating Redis down keeps quotas fail-open (local counter) while forcing spend-cap into **degraded mode** (alert logged, Tier-0 + cache-only catalog, zero LLM/Serper calls, honest degraded reply on cache miss).
   4. *Spend-cap active hand-off (5.1 → 5.2)*: Reaching the daily USD spend cap (`LLM + Serper`) flips the per-request degraded flag, triggering Feature 5.2's Tier-0 path + cache-only lookup without calling `Gemini`, `Groq`, or `Serper`.
   5. *Scope & Never-Say enforcement*: `out_of_scope` (*"اكتبلي مقال عن الفضاء"*), `store_support` (Noon/Amazon refund/order query), and adversarial "Never Say" LLM output probes → fixed localized templates / guardrail fallback with `0` extra LLM calls and `0` hallucinations.
   6. *3.0 s deadline budget & per-container circuit breakers*: Simulated slow/failing `Gemini`, `Groq`, and `Serper` providers trip in-memory breakers after threshold (`5` consecutive or `>= 50%` in `30 s`), skip open providers instantly (`30 s` cooldown, `1` half-open probe), enforce `0` LLM retries and `<= 1` in-budget `Serper` retry, and stay bounded within the `3.0 s` turn deadline.
-- [ ] **PI.2** — **Full Offline Test Suites**:
+- [x] **PI.2** — **Full Offline Test Suites**:
   - Backend: `uv run --directory backend pytest -v`
   - Frontend: `npm --prefix frontend test` *(use `npm.cmd` in Windows PowerShell)*
-- [ ] **PI.3** — **Lint, Format, Lockfile, Type Check & Build**:
+- [x] **PI.3** — **Lint, Format, Lockfile, Type Check & Build**:
   - Lock check: `uv lock --directory backend --check`
   - Backend lint: `uv run --directory backend ruff check .`
   - Backend format: `uv run --directory backend ruff format --check .`
   - Backend types: `uv run --directory backend mypy src`
   - Frontend lint & types: `npm --prefix frontend run lint && npm --prefix frontend run typecheck`
   - Frontend build: `npm --prefix frontend run build`
-- [ ] **PI.4** — **Mandatory Extra Gate (Golden Evals)**:
+- [x] **PI.4** — **Mandatory Extra Gate (Golden Evals)**:
   - Evals: `uv run --directory backend pytest tests/evals -v` *(must include new `out_of_scope`, `store_support`, "Never Say", and Tier-0 cases; `>= 90%` pass rate, `0%` hallucination, `<= 2` LLM calls)*
 
 | Check | Command | Result | Date |
 | :--- | :--- | :--- | :--- |
-| Full backend suite | `uv run --directory backend pytest -v` | Pending Step 5 | — |
-| Golden eval gate | `uv run --directory backend pytest tests/evals -v` | Pending Step 5 | — |
-| Backend lock / lint / format / types | `uv lock --directory backend --check`, `uv run --directory backend ruff check .`, `uv run --directory backend ruff format --check .`, `uv run --directory backend mypy src` | Pending Step 5 | — |
-| Frontend tests | `npm --prefix frontend test` | Pending Step 5 | — |
-| Frontend lint / typecheck / build | `npm --prefix frontend run lint && npm --prefix frontend run typecheck && npm --prefix frontend run build` | Pending Step 5 | — |
+| Cross-feature integration (`PI.1`) | `uv run --directory backend pytest tests/integration/test_phase5_e2e.py -v` (+ existing 5.1/5.2 backend & frontend integration tests) | `7 passed` (`test_phase5_e2e.py`, `13.29s`; plus existing `test_session_quota_spend_endpoints.py`, `test_reliability_pipeline.py`, `proxy-routes.test.ts` `6 passed`, `shopping-workspace.test.tsx` `12 passed`) | `2026-12-10` |
+| Full backend suite (`PI.2`) | `uv run --directory backend pytest -v` | `254 passed, 2 deselected` (`44.88s`; 2 `@pytest.mark.live` deselected) | `2026-12-10` |
+| Golden eval gate (`PI.4`) | `uv run --directory backend pytest tests/evals -v` | `1 passed, 1 deselected` (`2.61s`; `39/39`, `100.00%` pass, `0.00%` hallucination, `100.00%` anti-acc/safety, `max_llm=2`, `max_cost=$0.0008090`) | `2026-12-10` |
+| Backend lock / lint / format / types (`PI.3`) | `uv lock --directory backend --check`, `uv run --directory backend ruff check .`, `uv run --directory backend ruff format --check .`, `uv run --directory backend mypy src` | `uv lock --check` (`71` packages), `ruff check .` (`0` errors), `ruff format --check .` (`97` files), `mypy src` (`61` source files, `0` errors) | `2026-12-10` |
+| Frontend tests (`PI.2`) | `npm --prefix frontend test` | `7 passed` files, `43 passed` tests (`16.00s`) | `2026-12-10` |
+| Frontend lint / typecheck / build (`PI.3`) | `npm --prefix frontend run lint && npm --prefix frontend run typecheck && npm --prefix frontend run build` | `eslint` (`0` errors/warnings), `tsc --noEmit` (`0` errors), `next build` (`4/4` static pages, `0` errors, `33s`) | `2026-12-10` |
 
 ---
 
