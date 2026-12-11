@@ -35,3 +35,7 @@ class LLMProviderError(DomainError):
 
 class SessionStoreError(DomainError):
     """Raised when a session persistence backend encounters an initialization or I/O failure."""
+
+
+class DistributedLockError(DomainError):
+    """Raised when a distributed lock backend fails during acquire, release, or cleanup."""

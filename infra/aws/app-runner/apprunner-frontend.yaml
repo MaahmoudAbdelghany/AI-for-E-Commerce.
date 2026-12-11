@@ -16,6 +16,19 @@ service:
     minSize: 1
     maxSize: 5
     maxConcurrency: 100
+    profiles:
+      closedBeta:
+        minSize: 1
+        maxSize: 5
+        maxConcurrency: 100
+        availabilitySlo: "99.5%"
+        multiAz: "Managed by AWS App Runner"
+      ga:
+        minSize: 2
+        maxSize: 10
+        maxConcurrency: 80
+        availabilitySlo: "99.9%"
+        multiAz: "Managed by AWS App Runner"
   healthCheck:
     protocol: HTTP
     path: /

@@ -5,7 +5,7 @@
 - **Phase branch**: `phase/6-performance-streaming-ops`
 - **Phase overview (authoritative)**: [`spec/phases/phase-6-performance-streaming-ops/phase-overview.md`](../../phases/phase-6-performance-streaming-ops/phase-overview.md) — shared decisions `P1`–`P14` and the Cross-Feature Contract
 - **Size**: Medium (4 execution groups: lock port + adapters, single-flight wiring, sale-day tooling, infra + runbook). Several modules, one new dev-only dependency group, no new invariant.
-- **Status**: Spec ready
+- **Status**: Committed
 - **Depends on**: **Feature 6.1** (versioned L1 key incl. `catalog_version`, `effective_cache_ttl_seconds` helper / `SALE_MODE` TTL wired into the catalog factory, `POST /api/v1/chat/stream`), **Feature 6.2** (RUNBOOK structure: dashboard, alarms, rollback trigger sections; `test_infra_manifests.py` observability additions). Build order in the phase: 6.1 → 6.2 → 6.3.
 
 > [!WARNING]

@@ -7,7 +7,7 @@ from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.adapters.catalog.serper_provider import SerperShoppingProvider
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CatalogProviderError
-from commerce_ai.domain.ports import CacheStore, CatalogProvider
+from commerce_ai.domain.ports import CacheStore, CatalogProvider, DistributedLock
 from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 
@@ -17,6 +17,7 @@ def create_catalog_provider(
     cache: CacheStore | None = None,
     http_client: httpx.AsyncClient | None = None,
     circuit_breakers: CircuitBreakerRegistry | None = None,
+    distributed_lock: DistributedLock | None = None,
 ) -> CatalogProvider:
     """Resolve SeedCatalogProvider or SerperShoppingProvider and optionally wrap with cache."""
     api_key = settings.serper_api_key
@@ -64,5 +65,11 @@ def create_catalog_provider(
             cache=cache,
             ttl_seconds=settings.effective_cache_ttl_seconds,
             catalog_version=settings.catalog_version,
+            distributed_lock=distributed_lock,
+            lock_ttl_ms=settings.distributed_lock_ttl_ms,
+            lock_poll_interval_ms=settings.distributed_lock_poll_interval_ms,
+            lock_operation_timeout_seconds=settings.distributed_lock_operation_timeout_seconds,
+            lock_key_prefix=settings.distributed_lock_key_prefix,
+            waiter_fetch_reserve_seconds=settings.serper_timeout_seconds,
         )
     return provider

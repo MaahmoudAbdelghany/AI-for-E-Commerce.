@@ -1,0 +1,18 @@
+[
+  {"country": "EG", "query": "سماعة بلوتوث أنكر", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Anker earbuds", "language": "en", "store": "both"},
+  {"country": "EG", "query": "سماعة أنكر", "language": "ar", "store": "noon"},
+  {"country": "EG", "query": "سماعة أنكر", "language": "ar", "store": "amazon"},
+  {"country": "EG", "query": "أبل إيربودز برو", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Apple AirPods Pro", "language": "en", "store": "both"},
+  {"country": "EG", "query": "آيفون 15", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "iPhone 15", "language": "en", "store": "both"},
+  {"country": "EG", "query": "سامسونج جالكسي A55", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Samsung Galaxy A55", "language": "en", "store": "both"},
+  {"country": "EG", "query": "لابتوب لينوفو", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Lenovo IdeaPad laptop", "language": "en", "store": "both"},
+  {"country": "EG", "query": "ماك بوك إير M2", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Apple Watch Series 9", "language": "en", "store": "both"},
+  {"country": "EG", "query": "قلاية هوائية فيليبس", "language": "ar", "store": "both"},
+  {"country": "EG", "query": "Ninja Air Fryer", "language": "en", "store": "both"}
+]

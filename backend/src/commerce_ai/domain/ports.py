@@ -151,3 +151,20 @@ class SpendLedger(Protocol):
     async def aclose(self) -> None:
         """Release any underlying connection or transport resources cleanly."""
         ...
+
+
+@runtime_checkable
+class DistributedLock(Protocol):
+    """Abstract asynchronous distributed lock port for cross-container single-flight."""
+
+    async def acquire(self, key: str, *, ttl_ms: int) -> str | None:
+        """Acquire an exclusive lock for key and ttl_ms, returning an owner token or None."""
+        ...
+
+    async def release(self, key: str, token: str) -> bool:
+        """Release the lock only if the stored token matches; return True when released."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying connection or transport resources cleanly."""
+        ...

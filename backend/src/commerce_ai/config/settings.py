@@ -271,6 +271,16 @@ class AppSettings(BaseSettings):
     log_json: bool = True
     feedback_binding_ttl_seconds: int = Field(default=86400, gt=0)
     feedback_key_prefix: str = "commerce_ai:feedback"
+    distributed_lock_enabled: bool = True
+    distributed_lock_ttl_ms: int = Field(default=3000, ge=500, le=10000)
+    distributed_lock_poll_interval_ms: int = Field(default=50, ge=10, le=500)
+    distributed_lock_operation_timeout_seconds: float = Field(
+        default=0.25, gt=0.0, le=1.0, allow_inf_nan=False
+    )
+    distributed_lock_redis_cooldown_seconds: float = Field(
+        default=30.0, gt=0.0, allow_inf_nan=False
+    )
+    distributed_lock_key_prefix: str = "commerce_ai:lock:catalog"
 
     @field_validator(
         "serper_api_key",
@@ -306,6 +316,7 @@ class AppSettings(BaseSettings):
         "quota_key_prefix",
         "spend_ledger_key_prefix",
         "feedback_key_prefix",
+        "distributed_lock_key_prefix",
         mode="before",
     )
     @classmethod
@@ -368,6 +379,14 @@ class AppSettings(BaseSettings):
             raise ValueError("catalog_version must match ^[A-Za-z0-9._-]{1,32}$")
         return cleaned
 
+    @field_validator("distributed_lock_key_prefix")
+    @classmethod
+    def _validate_distributed_lock_key_prefix(cls, value: str) -> str:
+        cleaned = value.strip().rstrip(":")
+        if not cleaned:
+            raise ValueError("distributed_lock_key_prefix must not be empty")
+        return cleaned
+
     @field_validator(
         "app_env",
         "log_level",
@@ -404,6 +423,11 @@ class AppSettings(BaseSettings):
         "langfuse_timeout_seconds",
         "log_json",
         "feedback_binding_ttl_seconds",
+        "distributed_lock_enabled",
+        "distributed_lock_ttl_ms",
+        "distributed_lock_poll_interval_ms",
+        "distributed_lock_operation_timeout_seconds",
+        "distributed_lock_redis_cooldown_seconds",
         mode="before",
     )
     @classmethod
@@ -498,5 +522,15 @@ class AppSettings(BaseSettings):
             "log_json": self.log_json,
             "feedback_binding_ttl_seconds": self.feedback_binding_ttl_seconds,
             "feedback_key_prefix": self.feedback_key_prefix,
+            "distributed_lock_enabled": self.distributed_lock_enabled,
+            "distributed_lock_ttl_ms": self.distributed_lock_ttl_ms,
+            "distributed_lock_poll_interval_ms": self.distributed_lock_poll_interval_ms,
+            "distributed_lock_operation_timeout_seconds": (
+                self.distributed_lock_operation_timeout_seconds
+            ),
+            "distributed_lock_redis_cooldown_seconds": (
+                self.distributed_lock_redis_cooldown_seconds
+            ),
+            "distributed_lock_key_prefix": self.distributed_lock_key_prefix,
             "scoring": self.scoring.model_dump(),
         }

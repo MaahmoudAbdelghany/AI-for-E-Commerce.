@@ -3,6 +3,7 @@
 from commerce_ai.domain.errors import (
     CacheStoreError,
     CatalogProviderError,
+    DistributedLockError,
     DomainError,
     LLMProviderError,
     OfferValidationError,
@@ -61,6 +62,7 @@ __all__ = [
     "CountryCode",
     "CurrencyCode",
     "DeadlineBudget",
+    "DistributedLockError",
     "DomainError",
     "FeedbackRating",
     "FeedbackRecord",

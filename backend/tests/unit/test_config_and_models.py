@@ -27,6 +27,7 @@ from commerce_ai.domain import (
     ChatTurnResult,
     CountryCode,
     CurrencyCode,
+    DistributedLockError,
     DomainError,
     IntentScope,
     LLMMessage,
@@ -49,7 +50,7 @@ from commerce_ai.domain import (
     TurnTraceRecord,
 )
 from commerce_ai.domain.models import _validate_positive_currency_decimal
-from commerce_ai.domain.ports import LLMClient, SessionRepository
+from commerce_ai.domain.ports import DistributedLock, LLMClient, SessionRepository
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = BACKEND_DIR.parent
@@ -225,6 +226,12 @@ def test_app_settings_defaults_and_env_loading(
         "CORS_ALLOWED_ORIGINS",
         "RATE_LIMIT_RPM",
         "TRUSTED_PROXY_CIDRS",
+        "DISTRIBUTED_LOCK_ENABLED",
+        "DISTRIBUTED_LOCK_TTL_MS",
+        "DISTRIBUTED_LOCK_POLL_INTERVAL_MS",
+        "DISTRIBUTED_LOCK_OPERATION_TIMEOUT_SECONDS",
+        "DISTRIBUTED_LOCK_REDIS_COOLDOWN_SECONDS",
+        "DISTRIBUTED_LOCK_KEY_PREFIX",
     ):
         monkeypatch.delenv(env_var, raising=False)
 
@@ -265,8 +272,20 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.catalog_version == "1"
     assert defaults.response_cache_enabled is True
     assert defaults.effective_cache_ttl_seconds == 1800
+    assert defaults.distributed_lock_enabled is True
+    assert defaults.distributed_lock_ttl_ms == 3000
+    assert defaults.distributed_lock_poll_interval_ms == 50
+    assert defaults.distributed_lock_operation_timeout_seconds == 0.25
+    assert defaults.distributed_lock_redis_cooldown_seconds == 30.0
+    assert defaults.distributed_lock_key_prefix == "commerce_ai:lock:catalog"
     summary = defaults.safe_summary()
     assert summary["trusted_proxy_cidrs"] == ["127.0.0.1/32", "::1/128"]
+    assert summary["distributed_lock_enabled"] is True
+    assert summary["distributed_lock_ttl_ms"] == 3000
+    assert summary["distributed_lock_poll_interval_ms"] == 50
+    assert summary["distributed_lock_operation_timeout_seconds"] == 0.25
+    assert summary["distributed_lock_redis_cooldown_seconds"] == 30.0
+    assert summary["distributed_lock_key_prefix"] == "commerce_ai:lock:catalog"
     assert summary["sale_mode"] is False
     assert summary["sale_mode_cache_ttl_seconds"] == 600
     assert summary["effective_cache_ttl_seconds"] == 1800
@@ -309,6 +328,12 @@ def test_app_settings_defaults_and_env_loading(
     assert loaded.sale_mode_cache_ttl_seconds == 600
     assert loaded.catalog_version == "1"
     assert loaded.response_cache_enabled is True
+    assert loaded.distributed_lock_enabled is True
+    assert loaded.distributed_lock_ttl_ms == 3000
+    assert loaded.distributed_lock_poll_interval_ms == 50
+    assert loaded.distributed_lock_operation_timeout_seconds == 0.25
+    assert loaded.distributed_lock_redis_cooldown_seconds == 30.0
+    assert loaded.distributed_lock_key_prefix == "commerce_ai:lock:catalog"
     assert loaded.serper_timeout_seconds == 1.0
     assert loaded.serper_max_retries == 1
     assert loaded.explain_mode == "template"
@@ -1361,3 +1386,55 @@ def test_app_settings_freshness_versioning_and_product_offer_fetched_at(
         is None
     )
     assert timedelta(seconds=1).total_seconds() == 1.0
+
+
+def test_distributed_lock_settings_bounds_and_domain_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1.1/T1.6 — distributed_lock_* settings validation, .env.example, and domain exports."""
+    assert issubclass(DistributedLockError, DomainError)
+    assert hasattr(DistributedLock, "acquire")
+    assert hasattr(DistributedLock, "release")
+    assert hasattr(DistributedLock, "aclose")
+
+    monkeypatch.setenv("DISTRIBUTED_LOCK_ENABLED", "false  # off")
+    monkeypatch.setenv("DISTRIBUTED_LOCK_TTL_MS", "5000  # 5s")
+    monkeypatch.setenv("DISTRIBUTED_LOCK_POLL_INTERVAL_MS", "100  # 100ms")
+    monkeypatch.setenv("DISTRIBUTED_LOCK_OPERATION_TIMEOUT_SECONDS", "0.5  # 500ms")
+    monkeypatch.setenv("DISTRIBUTED_LOCK_REDIS_COOLDOWN_SECONDS", "45.0  # cooldown")
+    monkeypatch.setenv("DISTRIBUTED_LOCK_KEY_PREFIX", "custom:lock:catalog:  # trimmed")
+
+    parsed = AppSettings(_env_file=None)
+    assert parsed.distributed_lock_enabled is False
+    assert parsed.distributed_lock_ttl_ms == 5000
+    assert parsed.distributed_lock_poll_interval_ms == 100
+    assert parsed.distributed_lock_operation_timeout_seconds == 0.5
+    assert parsed.distributed_lock_redis_cooldown_seconds == 45.0
+    assert parsed.distributed_lock_key_prefix == "custom:lock:catalog"
+
+    for bad_ttl in (499, 10001):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, distributed_lock_ttl_ms=bad_ttl)
+    for bad_poll in (9, 501):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, distributed_lock_poll_interval_ms=bad_poll)
+    for bad_op_timeout in (0.0, -0.1, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, distributed_lock_operation_timeout_seconds=bad_op_timeout)
+    for bad_cooldown in (0.0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, distributed_lock_redis_cooldown_seconds=bad_cooldown)
+    for bad_prefix in ("", "   ", "# comment only", ":::"):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, distributed_lock_key_prefix=bad_prefix)
+
+    env_example = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
+    for expected_line in (
+        "DISTRIBUTED_LOCK_ENABLED=true",
+        "DISTRIBUTED_LOCK_TTL_MS=3000",
+        "DISTRIBUTED_LOCK_POLL_INTERVAL_MS=50",
+        "DISTRIBUTED_LOCK_OPERATION_TIMEOUT_SECONDS=0.25",
+        "DISTRIBUTED_LOCK_REDIS_COOLDOWN_SECONDS=30.0",
+        "DISTRIBUTED_LOCK_KEY_PREFIX=commerce_ai:lock:catalog",
+    ):
+        assert expected_line in env_example
