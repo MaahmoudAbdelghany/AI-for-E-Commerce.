@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/6-performance-streaming-ops`
 - **Roadmap section**: `spec/roadmap.md` → Phase 6
 - **Execution mode**: Phase mode (7 steps, stop after each; Sensitive Areas flagged for STOP 1, STOP 2, and `launch-review`)
-- **Status**: Validated
+- **Status**: Merged
 - **Architecture explanation**: [phase-6-architecture.md](file:///C:/Users/sadim/.gemini/antigravity/brain/23ff8a91-2da7-490a-856b-140edd88a49f/phase-6-architecture.md)
 - **Sensitive areas touched** (`spec/sdd-profile.md`):
   - **CI/CD pipelines**: `.github/workflows/live-evals.yml` (new, Feature 6.2). `ci.yml` stays unchanged unless a check must be added for new test files (none expected).
