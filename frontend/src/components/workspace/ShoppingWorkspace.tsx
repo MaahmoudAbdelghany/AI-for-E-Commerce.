@@ -7,6 +7,7 @@ import {
   ApiClientError,
   extractDegradedMode,
   searchOffers,
+  sendFeedback,
   streamChatTurn,
 } from "@/lib/api";
 import {
@@ -15,6 +16,7 @@ import {
   type ChatMessageItem,
   type ChatResponse,
   type CountryCode,
+  type FeedbackRating,
   type RankedOffer,
   type RankingResult,
   type WorkspaceMode,
@@ -116,6 +118,7 @@ export function ShoppingWorkspace() {
     sessionResetNonce,
     appendMarketTurn,
     setActiveComparison,
+    setMessageFeedback,
     t,
   } = useShopSession();
 
@@ -128,6 +131,12 @@ export function ShoppingWorkspace() {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [streamingPreview, setStreamingPreview] = useState<StreamingTurnPreview | null>(null);
   const [activeError, setActiveError] = useState<WorkspaceErrorState | null>(null);
+  const [pendingFeedbackByMessageId, setPendingFeedbackByMessageId] = useState<
+    Record<string, boolean>
+  >({});
+  const [feedbackErrorByMessageId, setFeedbackErrorByMessageId] = useState<Record<string, string>>(
+    {},
+  );
   const [turnBannerByCountry, setTurnBannerByCountry] = useState<
     Partial<
       Record<
@@ -146,6 +155,8 @@ export function ShoppingWorkspace() {
   const requestEpochRef = useRef<number>(0);
   const inFlightRef = useRef<boolean>(false);
   const inFlightControllerRef = useRef<AbortController | null>(null);
+  const pendingFeedbackIdsRef = useRef<Set<string>>(new Set());
+  const feedbackControllersRef = useRef<Record<string, AbortController>>({});
 
   useEffect(() => {
     countryRef.current = country;
@@ -167,12 +178,23 @@ export function ShoppingWorkspace() {
     setStreamingPreview(null);
     setActiveError(null);
     setComposerError(null);
+    for (const controller of Object.values(feedbackControllersRef.current)) {
+      controller.abort();
+    }
+    feedbackControllersRef.current = {};
+    pendingFeedbackIdsRef.current.clear();
+    setPendingFeedbackByMessageId({});
+    setFeedbackErrorByMessageId({});
 
     return () => {
       if (inFlightControllerRef.current) {
         inFlightControllerRef.current.abort();
         inFlightControllerRef.current = null;
       }
+      for (const controller of Object.values(feedbackControllersRef.current)) {
+        controller.abort();
+      }
+      feedbackControllersRef.current = {};
     };
   }, [country, sessionResetNonce]);
 
@@ -679,6 +701,70 @@ export function ShoppingWorkspace() {
     [executeChatTurn, executeDirectSearch],
   );
 
+  const handleSubmitFeedback = useCallback(
+    async (message: ChatMessageItem, rating: FeedbackRating) => {
+      if (!message.requestId || pendingFeedbackIdsRef.current.has(message.id)) {
+        return;
+      }
+
+      const targetCountry = country;
+      const targetLanguage = language;
+      const requestEpoch = requestEpochRef.current;
+      const previousRating = message.feedback;
+      const controller = new AbortController();
+
+      pendingFeedbackIdsRef.current.add(message.id);
+      feedbackControllersRef.current[message.id] = controller;
+      setPendingFeedbackByMessageId((prev) => ({ ...prev, [message.id]: true }));
+      setFeedbackErrorByMessageId((prev) => {
+        if (!(message.id in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[message.id];
+        return next;
+      });
+      setMessageFeedback(message.id, rating, targetCountry);
+
+      try {
+        const response = await sendFeedback(
+          {
+            request_id: message.requestId,
+            rating,
+            country: targetCountry,
+            language: targetLanguage,
+          },
+          controller.signal,
+        );
+        if (requestEpochRef.current === requestEpoch) {
+          setMessageFeedback(message.id, response.rating, targetCountry);
+        }
+      } catch {
+        setMessageFeedback(message.id, previousRating, targetCountry);
+        if (requestEpochRef.current === requestEpoch && !controller.signal.aborted) {
+          setFeedbackErrorByMessageId((prev) => ({
+            ...prev,
+            [message.id]: t.workspace.feedback.errorText,
+          }));
+        }
+      } finally {
+        pendingFeedbackIdsRef.current.delete(message.id);
+        delete feedbackControllersRef.current[message.id];
+        if (requestEpochRef.current === requestEpoch) {
+          setPendingFeedbackByMessageId((prev) => {
+            if (!(message.id in prev)) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[message.id];
+            return next;
+          });
+        }
+      }
+    },
+    [country, language, setMessageFeedback, t.workspace.feedback.errorText],
+  );
+
   const activeComparison = activeMarketSession.activeComparison;
   const isStreamingForCountry = streamingPreview?.country === country;
   const previewOffers = isStreamingForCountry ? streamingPreview.offers : undefined;
@@ -773,6 +859,11 @@ export function ShoppingWorkspace() {
                 isStreamingForCountry ? streamingPreview.statusMessage : null
               }
               streamingReply={isStreamingForCountry ? (streamingPreview.reply ?? null) : null}
+              pendingFeedbackByMessageId={pendingFeedbackByMessageId}
+              feedbackErrorByMessageId={feedbackErrorByMessageId}
+              onSubmitFeedback={(message, rating) => {
+                void handleSubmitFeedback(message, rating);
+              }}
             />
           </>
         )}

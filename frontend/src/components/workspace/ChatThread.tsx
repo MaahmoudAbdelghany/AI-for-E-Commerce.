@@ -2,8 +2,10 @@
 
 import { useEffect, useRef } from "react";
 
-import type { ChatMessageItem } from "@/lib/contracts";
+import type { ChatMessageItem, FeedbackRating } from "@/lib/contracts";
 import type { TranslationDictionary } from "@/lib/i18n";
+
+import { FeedbackButtons } from "./FeedbackButtons";
 
 export interface ChatThreadProps {
   messages: ChatMessageItem[];
@@ -11,6 +13,9 @@ export interface ChatThreadProps {
   t: TranslationDictionary;
   streamingStatusMessage?: string | null;
   streamingReply?: string | null;
+  pendingFeedbackByMessageId?: Record<string, boolean>;
+  feedbackErrorByMessageId?: Record<string, string>;
+  onSubmitFeedback?: (message: ChatMessageItem, rating: FeedbackRating) => void;
 }
 
 /**
@@ -23,6 +28,9 @@ export function ChatThread({
   t,
   streamingStatusMessage = null,
   streamingReply = null,
+  pendingFeedbackByMessageId,
+  feedbackErrorByMessageId,
+  onSubmitFeedback,
 }: ChatThreadProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -100,6 +108,16 @@ export function ChatThread({
                 >
                   {msg.content}
                 </p>
+
+                {!isUser && Boolean(msg.requestId) && onSubmitFeedback && (
+                  <FeedbackButtons
+                    rating={msg.feedback}
+                    isPending={Boolean(pendingFeedbackByMessageId?.[msg.id])}
+                    errorMessage={feedbackErrorByMessageId?.[msg.id] ?? null}
+                    onSelect={(rating) => onSubmitFeedback(msg, rating)}
+                    t={t}
+                  />
+                )}
               </li>
             );
           })}

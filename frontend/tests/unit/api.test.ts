@@ -9,6 +9,7 @@ import {
   resetMarketSession,
   searchOffers,
   sendChatTurn,
+  sendFeedback,
   streamChatTurn,
 } from "@/lib/api";
 import type {
@@ -663,5 +664,54 @@ describe("api client (unit & edge)", () => {
     await streamChatTurn({ message: "Anker" });
     expect(killMock).toHaveBeenCalledTimes(1);
     expect(killMock.mock.calls[0]![0]).toBe("/api/v1/chat");
+  });
+
+  it("posts turn feedback and maps API failures cleanly (T1.10)", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ request_id: "req-fb-1", rating: "up", status: "recorded" }, 200),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error_code: "feedback_request_not_found",
+            message: "Turn not found.",
+            retriable: false,
+            request_id: "req-fb-404",
+            details: null,
+          },
+          404,
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const okResult = await sendFeedback({
+      request_id: "req-fb-1",
+      rating: "up",
+      country: "EG",
+      language: "ar",
+    });
+    expect(okResult).toEqual({
+      request_id: "req-fb-1",
+      rating: "up",
+      status: "recorded",
+    });
+    expect(fetchMock.mock.calls[0]![0]).toBe("/api/v1/feedback");
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({
+      request_id: "req-fb-1",
+      rating: "up",
+      country: "EG",
+      language: "ar",
+    });
+
+    await expect(
+      sendFeedback({ request_id: "req-missing", rating: "down", country: "SA", language: "en" }),
+    ).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 404,
+      errorCode: "feedback_request_not_found",
+    });
   });
 });

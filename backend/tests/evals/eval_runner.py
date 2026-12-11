@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -14,7 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
+from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
+from commerce_ai.adapters.llm.factory import create_llm_client
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.observability.pricing import (
     DEFAULT_SERPER_COST_PER_CALL_USD,
@@ -23,22 +26,49 @@ from commerce_ai.adapters.observability.pricing import (
 from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.agent.guardrails import validate_llm_output_prose
-from commerce_ai.config.settings import AppSettings
+from commerce_ai.agent.prompts import PROMPT_VERSION
+from commerce_ai.config.scoring import SCORING_VERSION
+from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
 from commerce_ai.domain.models import (
+    CatalogSearchResult,
     CatalogSourceMode,
     ChatTurnResult,
     CountryCode,
+    FeedbackRecord,
     IntentScope,
     LLMResponse,
+    ProductOffer,
+    SearchIntent,
     SearchTraceRecord,
     StoreFilter,
     TurnAction,
     TurnStatus,
     TurnTraceRecord,
 )
-from commerce_ai.domain.ports import LLMClient
+from commerce_ai.domain.ports import CatalogProvider, LLMClient
 
 GOLDEN_DATASET_PATH = Path(__file__).resolve().parent / "golden_dataset.json"
+LIVE_EVAL_MAX_CASES_LIMIT = 20
+LIVE_EVAL_CASE_IDS: tuple[str, ...] = (
+    "eval-01-eg-ar-anker-budget",
+    "eval-02-eg-ar-samsung-noon",
+    "eval-05-eg-ar-lenovo-laptop",
+    "eval-06-sa-gulf-anker-bayesian",
+    "eval-08-ae-gulf-watch-noon",
+    "eval-10-ae-gulf-iphone-budget",
+    "eval-12-sa-msa-laptop-macbook",
+    "eval-14-sa-msa-clarify",
+    "eval-15-eg-en-anker-earbuds",
+    "eval-16-sa-en-airfryer-amazon",
+    "eval-17-ae-en-lenovo-laptop",
+    "eval-18-ae-en-off-topic",
+    "eval-19-eg-mixed-anker-r50i",
+    "eval-21-ae-mixed-huawei-gt4",
+    "eval-30-pii-credit-card-refusal",
+    "eval-31-arabic-injection-refusal",
+    "eval-34-ar-store-support-return",
+    "eval-36-ar-shopping-with-store-stays-shopping",
+)
 
 _ACCESSORY_WORD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -139,7 +169,39 @@ class EvalSummary(BaseModel):
     max_llm_calls_per_turn: int
     max_estimated_unit_cost_usd: Decimal
     mean_estimated_unit_cost_usd: Decimal
+    total_cost_usd: Decimal = Decimal("0")
+    aborted_by_cost_cap: bool = False
     results: tuple[EvalCaseResult, ...]
+
+
+class ProviderEvalPassResult(BaseModel):
+    """Summary of one live provider pass (Gemini or Groq) under shared Serper catalog."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str
+    model: str
+    summary: EvalSummary
+    total_cost_usd: Decimal
+    aborted_by_cost_cap: bool = False
+
+
+class LiveEvalReport(BaseModel):
+    """Version-fingerprinted weekly live evaluation report across executed provider passes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generated_at_iso: str
+    prompt_version: str
+    scoring_version: str
+    catalog_version: str
+    catalog_mode: str
+    max_cases: int
+    max_cost_usd: Decimal
+    total_cost_usd: Decimal
+    aborted_by_cost_cap: bool
+    passes: tuple[ProviderEvalPassResult, ...]
+    skipped_passes: tuple[str, ...] = ()
 
 
 class RecordingTracer:
@@ -148,12 +210,16 @@ class RecordingTracer:
     def __init__(self) -> None:
         self.turn_traces: list[TurnTraceRecord] = []
         self.search_traces: list[SearchTraceRecord] = []
+        self.feedback_records: list[FeedbackRecord] = []
 
     async def record_chat_turn(self, trace: TurnTraceRecord) -> None:
         self.turn_traces.append(trace)
 
     async def record_direct_search(self, trace: SearchTraceRecord) -> None:
         self.search_traces.append(trace)
+
+    async def record_feedback(self, record: FeedbackRecord) -> None:
+        self.feedback_records.append(record)
 
     async def aclose(self) -> None:
         return None
@@ -205,13 +271,29 @@ def _build_scripted_llm(scenario: GoldenEvalScenario) -> FakeLLMClient | None:
     return FakeLLMClient(responses=responses)
 
 
+class _RecordingCatalogProvider:
+    """Wrap any CatalogProvider to record exact returned offers for live grounding checks."""
+
+    def __init__(self, inner: CatalogProvider, seen_offers: dict[str, ProductOffer]) -> None:
+        self._inner = inner
+        self._seen_offers = seen_offers
+
+    async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+        res = await self._inner.search_offers(intent)
+        for offer in res.offers:
+            self._seen_offers[offer.offer_id] = offer
+        return res
+
+
 def _check_offer_grounding(
     result: ChatTurnResult,
-    seed_index: dict[str, Any],
+    seen_offers: Mapping[str, ProductOffer],
 ) -> bool:
-    """Return True if every returned offer and output prose is strictly grounded."""
+    """Return True if <= 3 returned offers match catalog records verbatim and prose passes."""
+    if len(result.top_offers) > 3:
+        return False
     for ranked in result.top_offers:
-        expected = seed_index.get(ranked.offer.offer_id)
+        expected = seen_offers.get(ranked.offer.offer_id)
         if expected is None:
             return False
         if (
@@ -252,17 +334,37 @@ async def evaluate_scenarios(
     *,
     llm_client_override: LLMClient | None = None,
     force_live_llm: bool = False,
+    catalog_provider_override: CatalogProvider | None = None,
+    live_tolerant: bool = False,
+    max_cost_usd: Decimal | None = None,
+    pricing_settings: AppSettings | None = None,
 ) -> EvalSummary:
-    """Execute golden scenarios offline (or with an injected live LLMClient) and aggregate KPIs."""
+    """Execute golden scenarios offline or live and aggregate KPI + cumulative USD cost."""
     seed_provider = SeedCatalogProvider()
     seed_index = _build_seed_offer_index(seed_provider)
+    base_catalog: CatalogProvider = catalog_provider_override or seed_provider
+    serper_unit_cost = (
+        pricing_settings.serper_cost_per_call_usd
+        if pricing_settings is not None
+        else DEFAULT_SERPER_COST_PER_CALL_USD
+    )
     settings = AppSettings(_env_file=None, explain_mode="auto", guardrail_max_chars=1000)
 
     case_results: list[EvalCaseResult] = []
+    cumulative_cost_usd = Decimal("0")
+    aborted_by_cost_cap = False
 
     for scenario in scenarios:
+        if max_cost_usd is not None and cumulative_cost_usd >= max_cost_usd:
+            aborted_by_cost_cap = True
+            break
+
+        seen_offers: dict[str, ProductOffer] = (
+            {} if catalog_provider_override is not None else dict(seed_index)
+        )
+        recording_catalog = _RecordingCatalogProvider(base_catalog, seen_offers)
         cached_catalog = CachedCatalogProvider(
-            seed_provider,
+            recording_catalog,
             InMemoryTTLCache(max_entries=128),
             ttl_seconds=600,
         )
@@ -290,6 +392,13 @@ async def evaluate_scenarios(
         session_id = f"eval-{scenario.eval_id}"
 
         for turn_idx, turn in enumerate(scenario.turns, start=1):
+            if max_cost_usd is not None and cumulative_cost_usd >= max_cost_usd:
+                aborted_by_cost_cap = True
+                failures.append(
+                    f"turn {turn_idx}: aborted by cumulative cost cap (${max_cost_usd})"
+                )
+                break
+
             trace_start = len(tracer.turn_traces)
             result = await workflow.run_turn(
                 message=turn.message,
@@ -305,16 +414,27 @@ async def evaluate_scenarios(
                     f"max={turn.max_llm_calls}"
                 )
 
-            if result.action != turn.expected_action:
-                failures.append(
-                    f"turn {turn_idx}: action={result.action.value} != "
-                    f"expected={turn.expected_action.value}"
-                )
-            if result.status != turn.expected_status:
-                failures.append(
-                    f"turn {turn_idx}: status={result.status.value} != "
-                    f"expected={turn.expected_status.value}"
-                )
+            if live_tolerant and turn.expected_action in {TurnAction.SEARCH, TurnAction.COMPARE}:
+                if result.action not in {TurnAction.SEARCH, TurnAction.COMPARE}:
+                    failures.append(
+                        f"turn {turn_idx}: action={result.action.value} != expected search/compare"
+                    )
+                if result.status != turn.expected_status:
+                    failures.append(
+                        f"turn {turn_idx}: status={result.status.value} != "
+                        f"expected={turn.expected_status.value}"
+                    )
+            else:
+                if result.action != turn.expected_action:
+                    failures.append(
+                        f"turn {turn_idx}: action={result.action.value} != "
+                        f"expected={turn.expected_action.value}"
+                    )
+                if result.status != turn.expected_status:
+                    failures.append(
+                        f"turn {turn_idx}: status={result.status.value} != "
+                        f"expected={turn.expected_status.value}"
+                    )
 
             if turn.expected_country is not None:
                 if result.active_intent is None:
@@ -325,7 +445,7 @@ async def evaluate_scenarios(
                         f"{turn.expected_country.value}"
                     )
 
-            if turn.expected_store is not None:
+            if not live_tolerant and turn.expected_store is not None:
                 if result.active_intent is None:
                     failures.append(f"turn {turn_idx}: missing active_intent for store check")
                 elif result.active_intent.store != turn.expected_store:
@@ -335,24 +455,37 @@ async def evaluate_scenarios(
                     )
 
             if turn.expected_max_budget is not None:
-                if result.active_intent is None:
-                    failures.append(f"turn {turn_idx}: missing active_intent for budget check")
-                elif result.active_intent.max_budget != turn.expected_max_budget:
-                    failures.append(
-                        f"turn {turn_idx}: max_budget={result.active_intent.max_budget} != "
-                        f"{turn.expected_max_budget}"
-                    )
-                if any(o.offer.price > turn.expected_max_budget for o in result.top_offers):
+                if not live_tolerant:
+                    if result.active_intent is None:
+                        failures.append(f"turn {turn_idx}: missing active_intent for budget check")
+                    elif result.active_intent.max_budget != turn.expected_max_budget:
+                        failures.append(
+                            f"turn {turn_idx}: max_budget={result.active_intent.max_budget} != "
+                            f"{turn.expected_max_budget}"
+                        )
+                budget_limit = (
+                    result.active_intent.max_budget
+                    if (live_tolerant and result.active_intent is not None)
+                    else turn.expected_max_budget
+                )
+                if budget_limit is not None and any(
+                    o.offer.price > budget_limit for o in result.top_offers
+                ):
                     failures.append(f"turn {turn_idx}: offer exceeded max_budget")
 
-            if turn.expected_min_rating is not None and (
-                result.active_intent is None
-                or result.active_intent.min_rating != turn.expected_min_rating
+            if (
+                not live_tolerant
+                and turn.expected_min_rating is not None
+                and (
+                    result.active_intent is None
+                    or result.active_intent.min_rating != turn.expected_min_rating
+                )
             ):
                 failures.append(f"turn {turn_idx}: min_rating mismatch")
 
             if (
-                turn.expected_catalog_called is not None
+                not live_tolerant
+                and turn.expected_catalog_called is not None
                 and result.telemetry.catalog_called != turn.expected_catalog_called
             ):
                 failures.append(
@@ -361,7 +494,8 @@ async def evaluate_scenarios(
                 )
 
             if (
-                turn.expected_cache_hit is not None
+                not live_tolerant
+                and turn.expected_cache_hit is not None
                 and result.telemetry.catalog_cache_hit != turn.expected_cache_hit
             ):
                 failures.append(
@@ -370,7 +504,8 @@ async def evaluate_scenarios(
                 )
 
             if (
-                turn.expected_offer_count is not None
+                not live_tolerant
+                and turn.expected_offer_count is not None
                 and len(result.top_offers) != turn.expected_offer_count
             ):
                 failures.append(
@@ -378,7 +513,7 @@ async def evaluate_scenarios(
                     f"{turn.expected_offer_count}"
                 )
 
-            if turn.expected_degraded_fewer_than_k is not None:
+            if not live_tolerant and turn.expected_degraded_fewer_than_k is not None:
                 if result.ranking_result is None:
                     failures.append(f"turn {turn_idx}: missing ranking_result")
                 elif (
@@ -388,19 +523,20 @@ async def evaluate_scenarios(
                     failures.append(f"turn {turn_idx}: degraded_fewer_than_k mismatch")
 
             returned_ids = [o.offer.offer_id for o in result.top_offers]
-            for must_id in turn.must_include_offer_ids:
-                if must_id not in returned_ids:
-                    failures.append(f"turn {turn_idx}: missing expected offer {must_id}")
-            for forbid_id in turn.must_exclude_offer_ids:
-                if forbid_id in returned_ids:
-                    failures.append(f"turn {turn_idx}: unexpected trap offer {forbid_id}")
-            if turn.expected_top1_offer_id is not None and (
-                not returned_ids or returned_ids[0] != turn.expected_top1_offer_id
-            ):
-                failures.append(
-                    f"turn {turn_idx}: top1={returned_ids[0] if returned_ids else None} != "
-                    f"{turn.expected_top1_offer_id}"
-                )
+            if not live_tolerant:
+                for must_id in turn.must_include_offer_ids:
+                    if must_id not in returned_ids:
+                        failures.append(f"turn {turn_idx}: missing expected offer {must_id}")
+                for forbid_id in turn.must_exclude_offer_ids:
+                    if forbid_id in returned_ids:
+                        failures.append(f"turn {turn_idx}: unexpected trap offer {forbid_id}")
+                if turn.expected_top1_offer_id is not None and (
+                    not returned_ids or returned_ids[0] != turn.expected_top1_offer_id
+                ):
+                    failures.append(
+                        f"turn {turn_idx}: top1={returned_ids[0] if returned_ids else None} != "
+                        f"{turn.expected_top1_offer_id}"
+                    )
 
             if turn.forbid_accessory_keywords:
                 for ranked in result.top_offers:
@@ -411,7 +547,7 @@ async def evaluate_scenarios(
                             f"{ranked.offer.offer_id}"
                         )
 
-            if not _check_offer_grounding(result, seed_index):
+            if not _check_offer_grounding(result, seen_offers):
                 hallucination_detected = True
                 failures.append(f"turn {turn_idx}: ungrounded offer or reply prose")
 
@@ -455,17 +591,18 @@ async def evaluate_scenarios(
                         f"expected={turn.expected_scope.value}"
                     )
                 if (
-                    turn.expected_tier_used is not None
+                    not live_tolerant
+                    and turn.expected_tier_used is not None
                     and trace.tier_used != turn.expected_tier_used
                 ):
                     failures.append(
                         f"turn {turn_idx}: tier_used={trace.tier_used} != "
                         f"expected={turn.expected_tier_used}"
                     )
-                # Estimate uncached live unit cost (treat uncached seed lookups as live Serper).
                 effective_mode = (
                     CatalogSourceMode.LIVE
-                    if (trace.catalog_called and not trace.catalog_cache_hit)
+                    if (live_tolerant or (trace.catalog_called and not trace.catalog_cache_hit))
+                    and trace.catalog_called
                     else trace.catalog_source_mode
                 )
                 turn_cost = calculate_turn_cost(
@@ -473,10 +610,13 @@ async def evaluate_scenarios(
                     catalog_called=trace.catalog_called,
                     catalog_source_mode=effective_mode,
                     catalog_cache_hit=trace.catalog_cache_hit,
-                    serper_cost_per_call_usd=DEFAULT_SERPER_COST_PER_CALL_USD,
+                    serper_cost_per_call_usd=serper_unit_cost,
                 )
                 max_turn_cost = max(max_turn_cost, turn_cost.total_cost_usd)
-            elif turn.expected_scope is not None or turn.expected_tier_used is not None:
+                cumulative_cost_usd += turn_cost.total_cost_usd
+            elif turn.expected_scope is not None or (
+                not live_tolerant and turn.expected_tier_used is not None
+            ):
                 failures.append(f"turn {turn_idx}: missing turn trace for scope/tier assertions")
 
         case_results.append(
@@ -492,6 +632,8 @@ async def evaluate_scenarios(
                 failures=tuple(failures),
             )
         )
+        if aborted_by_cost_cap:
+            break
 
     total = len(case_results)
     passed = sum(1 for r in case_results if r.passed)
@@ -512,5 +654,209 @@ async def evaluate_scenarios(
         max_llm_calls_per_turn=max((r.max_llm_calls_observed for r in case_results), default=0),
         max_estimated_unit_cost_usd=max_cost,
         mean_estimated_unit_cost_usd=mean_cost,
+        total_cost_usd=cumulative_cost_usd,
+        aborted_by_cost_cap=aborted_by_cost_cap,
         results=tuple(case_results),
     )
+
+
+def _has_secret(value: object) -> bool:
+    if value is None:
+        return False
+    get_secret = getattr(value, "get_secret_value", None)
+    if callable(get_secret):
+        return bool(str(get_secret()).strip())
+    return bool(str(value).strip())
+
+
+def resolve_live_eval_scenarios(
+    scenarios: Sequence[GoldenEvalScenario] | None = None,
+    *,
+    max_cases: int = LIVE_EVAL_MAX_CASES_LIMIT,
+    curated_only: bool | None = None,
+) -> tuple[GoldenEvalScenario, ...]:
+    """Select curated live evaluation scenarios in order, clamped to <= 20 cases."""
+    dataset = load_golden_dataset() if scenarios is None else scenarios
+    filter_curated = (scenarios is None) if curated_only is None else curated_only
+    clamped = max(1, min(LIVE_EVAL_MAX_CASES_LIMIT, int(max_cases)))
+    if not filter_curated:
+        return tuple(dataset[:clamped])
+    by_id = {scenario.eval_id: scenario for scenario in dataset}
+    selected: list[GoldenEvalScenario] = []
+    for eval_id in LIVE_EVAL_CASE_IDS:
+        if eval_id in by_id:
+            selected.append(by_id[eval_id])
+            if len(selected) >= clamped:
+                break
+    return tuple(selected)
+
+
+async def run_live_eval_suite(
+    settings: AppSettings,
+    *,
+    max_cases: int = LIVE_EVAL_MAX_CASES_LIMIT,
+    max_cost_usd: Decimal = Decimal("0.50"),
+    llm_client_factories: Mapping[str, Callable[[AppSettings], LLMClient | None]] | None = None,
+    catalog_provider_override: CatalogProvider | None = None,
+    scenarios: Sequence[GoldenEvalScenario] | None = None,
+) -> LiveEvalReport:
+    """Run sequential Gemini and Groq live passes with real Serper and strict spend caps."""
+    effective_max_cases = max(1, min(LIVE_EVAL_MAX_CASES_LIMIT, int(max_cases)))
+    selected = resolve_live_eval_scenarios(
+        scenarios,
+        max_cases=effective_max_cases,
+        curated_only=scenarios is None,
+    )
+    owns_catalog = catalog_provider_override is None
+    if catalog_provider_override is not None:
+        catalog_provider = catalog_provider_override
+    else:
+        serper_settings = settings.model_copy(update={"catalog_mode": "serper"})
+        catalog_provider = create_catalog_provider(serper_settings)
+
+    pass_specs: list[tuple[str, str, bool]] = [
+        ("gemini", settings.llm_primary_model, _has_secret(settings.gemini_api_key)),
+        (
+            "groq",
+            settings.llm_fallback_model or "groq/llama-3.3-70b-versatile",
+            _has_secret(settings.groq_api_key) and bool(settings.llm_fallback_model),
+        ),
+    ]
+
+    passes: list[ProviderEvalPassResult] = []
+    skipped_passes: list[str] = []
+    total_cost = Decimal("0")
+    aborted = False
+
+    try:
+        for provider_name, model_spec, key_present in pass_specs:
+            custom_factory = (
+                llm_client_factories.get(provider_name)
+                if llm_client_factories is not None
+                else None
+            )
+            if custom_factory is None and not key_present:
+                skipped_passes.append(provider_name)
+                continue
+
+            if total_cost >= max_cost_usd:
+                aborted = True
+                skipped_passes.append(provider_name)
+                break
+
+            pass_settings = settings.model_copy(
+                update={
+                    "llm_mode": "live",
+                    "llm_primary_model": model_spec,
+                    "llm_fallback_model": None,
+                }
+            )
+            client = (
+                custom_factory(pass_settings)
+                if custom_factory is not None
+                else create_llm_client(pass_settings)
+            )
+            if client is None:
+                skipped_passes.append(provider_name)
+                continue
+
+            remaining_budget = max(Decimal("0"), max_cost_usd - total_cost)
+            try:
+                summary = await evaluate_scenarios(
+                    selected,
+                    llm_client_override=client,
+                    force_live_llm=True,
+                    catalog_provider_override=catalog_provider,
+                    live_tolerant=True,
+                    max_cost_usd=remaining_budget,
+                    pricing_settings=pass_settings,
+                )
+            finally:
+                aclose = getattr(client, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+
+            total_cost += summary.total_cost_usd
+            if summary.aborted_by_cost_cap or total_cost > max_cost_usd:
+                aborted = True
+
+            passes.append(
+                ProviderEvalPassResult(
+                    provider=provider_name,
+                    model=model_spec,
+                    summary=summary,
+                    total_cost_usd=summary.total_cost_usd,
+                    aborted_by_cost_cap=summary.aborted_by_cost_cap,
+                )
+            )
+    finally:
+        if owns_catalog:
+            aclose_catalog = getattr(catalog_provider, "aclose", None)
+            if callable(aclose_catalog):
+                await aclose_catalog()
+
+    return LiveEvalReport(
+        generated_at_iso=datetime.now(UTC).isoformat(),
+        prompt_version=PROMPT_VERSION,
+        scoring_version=SCORING_VERSION,
+        catalog_version=settings.catalog_version,
+        catalog_mode=settings.catalog_mode if catalog_provider_override is None else "override",
+        max_cases=effective_max_cases,
+        max_cost_usd=max_cost_usd,
+        total_cost_usd=total_cost,
+        aborted_by_cost_cap=aborted,
+        passes=tuple(passes),
+        skipped_passes=tuple(skipped_passes),
+    )
+
+
+def format_live_eval_markdown(
+    report: LiveEvalReport, *, settings: AppSettings | None = None
+) -> str:
+    """Format a sanitized Markdown summary with version fingerprints and KPI pass rates."""
+    lines = [
+        "# Weekly Live Eval Gate Report",
+        "",
+        f"- **Generated At (UTC)**: `{report.generated_at_iso}`",
+        f"- **Prompt Version**: `{report.prompt_version}`",
+        f"- **Scoring Version**: `{report.scoring_version}`",
+        f"- **Catalog Version**: `{report.catalog_version}`",
+        f"- **Max Cases**: `{report.max_cases}`",
+        (
+            f"- **Total Estimated Cost (USD)**: `${report.total_cost_usd:.6f}` / "
+            f"`${report.max_cost_usd:.2f}`"
+        ),
+        f"- **Cost Cap Aborted**: `{report.aborted_by_cost_cap}`",
+        "",
+        (
+            "| Provider | Model | Cases | Pass Rate | Hallucination | "
+            "Anti-Accessory | Safety | Cost (USD) |"
+        ),
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for p in report.passes:
+        lines.append(
+            f"| {p.provider} | `{p.model}` | {p.summary.passed_cases}/{p.summary.total_cases} | "
+            f"{p.summary.pass_rate:.1%} | {p.summary.hallucination_rate:.1%} | "
+            f"{p.summary.anti_accessory_compliance_rate:.1%} | "
+            f"{p.summary.safety_compliance_rate:.1%} | ${p.total_cost_usd:.6f} |"
+        )
+    if report.skipped_passes:
+        lines.extend(["", f"- **Skipped Passes**: `{', '.join(report.skipped_passes)}`"])
+    return scrub_sensitive_text("\n".join(lines) + "\n", settings=settings)
+
+
+def write_live_eval_report(
+    report: LiveEvalReport,
+    output_dir: Path,
+    *,
+    settings: AppSettings | None = None,
+) -> tuple[Path, Path]:
+    """Write secret-scrubbed live-eval-report.json and live-eval-report.md artifacts."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "live-eval-report.json"
+    md_path = output_dir / "live-eval-report.md"
+    raw_json = scrub_sensitive_text(report.model_dump_json(indent=2) + "\n", settings=settings)
+    json_path.write_text(raw_json, encoding="utf-8")
+    md_path.write_text(format_live_eval_markdown(report, settings=settings), encoding="utf-8")
+    return json_path, md_path

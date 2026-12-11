@@ -5,6 +5,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from commerce_ai.domain.models import (
     CatalogSearchResult,
+    FeedbackRecord,
     LLMRequest,
     LLMResponse,
     QuotaCheckResult,
@@ -87,6 +88,10 @@ class TelemetryTracer(Protocol):
 
     async def record_direct_search(self, trace: SearchTraceRecord) -> None:
         """Emit structured trace and cost telemetry for one direct search request."""
+        ...
+
+    async def record_feedback(self, record: FeedbackRecord) -> None:
+        """Emit user feedback score telemetry for a previously traced request."""
         ...
 
     async def aclose(self) -> None:

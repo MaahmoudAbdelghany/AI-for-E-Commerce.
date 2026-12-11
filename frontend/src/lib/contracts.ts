@@ -202,6 +202,20 @@ export type ChatStreamEvent =
 export type WorkspaceMode = "chat" | "search";
 export type BudgetValidationError = "invalid_number" | "non_positive" | "exceeds_max";
 export type HealthStatus = "checking" | "ok" | "degraded" | "offline";
+export type FeedbackRating = "up" | "down";
+
+export interface FeedbackRequest {
+  request_id: string;
+  rating: FeedbackRating;
+  country?: CountryCode;
+  language?: UiLanguage;
+}
+
+export interface FeedbackResponse {
+  request_id: string;
+  rating: FeedbackRating;
+  status: "recorded";
+}
 
 export interface ChatMessageItem {
   id: string;
@@ -213,6 +227,7 @@ export interface ChatMessageItem {
   requestId?: string;
   telemetry?: TurnTelemetry;
   offerCount?: number;
+  feedback?: FeedbackRating;
 }
 
 export interface ActiveComparisonState {

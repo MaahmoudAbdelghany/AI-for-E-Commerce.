@@ -11,6 +11,7 @@ import {
   fetchHealth,
   fetchMarkets,
   searchOffers,
+  sendFeedback,
   streamChatTurn,
 } from "@/lib/api";
 import type {
@@ -32,6 +33,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     fetchHealth: vi.fn(),
     streamChatTurn: vi.fn(),
     searchOffers: vi.fn(),
+    sendFeedback: vi.fn(),
   };
 });
 
@@ -39,6 +41,7 @@ const mockedFetchMarkets = vi.mocked(fetchMarkets);
 const mockedFetchHealth = vi.mocked(fetchHealth);
 const mockedStreamChatTurn = vi.mocked(streamChatTurn);
 const mockedSearchOffers = vi.mocked(searchOffers);
+const mockedSendFeedback = vi.mocked(sendFeedback);
 
 const MOCK_MARKETS: MarketsResponse = {
   markets: [
@@ -219,6 +222,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     mockedFetchHealth.mockResolvedValue(MOCK_HEALTH);
     mockedStreamChatTurn.mockReset();
     mockedSearchOffers.mockReset();
+    mockedSendFeedback.mockReset();
   });
 
   afterEach(() => {
@@ -1313,5 +1317,89 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       expect(screen.queryByText("رسالة متأخرة من مصر")).not.toBeInTheDocument();
       expect(screen.queryByText("رد متأخر من مصر")).not.toBeInTheDocument();
     });
+  });
+
+  it("submits thumbs feedback, persists in localStorage, blocks double-clicks, and reverts with localized error on failure (T2.9, T3.9)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+    const enDict = getDictionary("en");
+
+    mockedStreamChatTurn.mockResolvedValueOnce(
+      makeChatResponse({
+        request_id: "req-fb-ui-1",
+        reply: "أفضل عرض لسماعة أنكر جاهز.",
+      }),
+    );
+
+    let resolveFeedback!: (value: {
+      request_id: string;
+      rating: "up" | "down";
+      status: "recorded";
+    }) => void;
+    mockedSendFeedback.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFeedback = resolve;
+        }),
+    );
+
+    renderWorkspaceWithShell();
+    const composer = await screen.findByLabelText(arDict.workspace.composer.chatLabel);
+    await user.type(composer, "سماعة أنكر{Enter}");
+    expect(await screen.findByText("أفضل عرض لسماعة أنكر جاهز.")).toBeInTheDocument();
+
+    const upButton = screen.getByRole("button", { name: arDict.workspace.feedback.thumbsUpLabel });
+    const downButton = screen.getByRole("button", {
+      name: arDict.workspace.feedback.thumbsDownLabel,
+    });
+
+    await user.click(upButton);
+    expect(upButton).toBeDisabled();
+    expect(downButton).toBeDisabled();
+    await user.click(downButton);
+    expect(mockedSendFeedback).toHaveBeenCalledTimes(1);
+    expect(mockedSendFeedback).toHaveBeenCalledWith(
+      { request_id: "req-fb-ui-1", rating: "up", country: "EG", language: "ar" },
+      expect.any(AbortSignal),
+    );
+
+    resolveFeedback({ request_id: "req-fb-ui-1", rating: "up", status: "recorded" });
+    await waitFor(() => {
+      expect(upButton).toHaveAttribute("aria-pressed", "true");
+      expect(upButton).not.toBeDisabled();
+    });
+
+    const persistedRaw = window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY);
+    expect(persistedRaw).toContain('"feedback":"up"');
+
+    // Now test failure revert & Arabic error alert
+    mockedSendFeedback.mockRejectedValueOnce(
+      new ApiClientError({
+        status: 503,
+        errorCode: "feedback_unavailable",
+        message: "Service unavailable.",
+        retriable: true,
+      }),
+    );
+    await user.click(downButton);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(arDict.workspace.feedback.errorText);
+    });
+    expect(upButton).toHaveAttribute("aria-pressed", "true");
+    expect(downButton).toHaveAttribute("aria-pressed", "false");
+
+    // Switch UI language to EN and verify error message updates cleanly on retry failure
+    await user.click(screen.getByRole("button", { name: arDict.shell.languageToggleLabel }));
+    const enDownButton = await screen.findByRole("button", {
+      name: enDict.workspace.feedback.thumbsDownLabel,
+    });
+    mockedSendFeedback.mockRejectedValueOnce(new Error("network down"));
+    await user.click(enDownButton);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(enDict.workspace.feedback.errorText);
+    });
+    expect(
+      screen.getByRole("button", { name: enDict.workspace.feedback.thumbsUpLabel }),
+    ).toHaveAttribute("aria-pressed", "true");
   });
 });

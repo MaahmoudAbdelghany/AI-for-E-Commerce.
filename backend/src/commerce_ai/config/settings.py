@@ -269,6 +269,8 @@ class AppSettings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     langfuse_timeout_seconds: float = Field(default=1.5, gt=0.0, allow_inf_nan=False)
     log_json: bool = True
+    feedback_binding_ttl_seconds: int = Field(default=86400, gt=0)
+    feedback_key_prefix: str = "commerce_ai:feedback"
 
     @field_validator(
         "serper_api_key",
@@ -303,6 +305,7 @@ class AppSettings(BaseSettings):
         "rate_limit_key_prefix",
         "quota_key_prefix",
         "spend_ledger_key_prefix",
+        "feedback_key_prefix",
         mode="before",
     )
     @classmethod
@@ -400,6 +403,7 @@ class AppSettings(BaseSettings):
         "observability_mode",
         "langfuse_timeout_seconds",
         "log_json",
+        "feedback_binding_ttl_seconds",
         mode="before",
     )
     @classmethod
@@ -492,5 +496,7 @@ class AppSettings(BaseSettings):
             "langfuse_host": redact_url_password(self.langfuse_host),
             "langfuse_timeout_seconds": self.langfuse_timeout_seconds,
             "log_json": self.log_json,
+            "feedback_binding_ttl_seconds": self.feedback_binding_ttl_seconds,
+            "feedback_key_prefix": self.feedback_key_prefix,
             "scoring": self.scoring.model_dump(),
         }

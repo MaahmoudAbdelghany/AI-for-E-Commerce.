@@ -163,6 +163,13 @@ class IntentScope(StrEnum):
     STORE_SUPPORT = "store_support"
 
 
+class FeedbackRating(StrEnum):
+    """Binary user feedback rating for an assistant turn."""
+
+    UP = "up"
+    DOWN = "down"
+
+
 def _validate_positive_currency_decimal(
     value: Decimal,
     *,
@@ -503,6 +510,12 @@ class ChatTurnResult(BaseModel):
     ranking_result: RankingResult | None = None
     telemetry: TurnTelemetry
     cost: CostBreakdown | None = None
+    scope: IntentScope | None = None
+    tier_used: str | None = None
+    llm_fallback_used: bool = False
+    tokens_in: int = Field(default=0, ge=0)
+    tokens_out: int = Field(default=0, ge=0)
+    llm_provider: str = "none"
 
     @field_validator("session_id")
     @classmethod
@@ -628,3 +641,23 @@ class TurnStreamEvent(BaseModel):
 
     event: Literal["intent", "offers", "summary"]
     data: dict[str, Any]
+
+
+class FeedbackRecord(BaseModel):
+    """Sanitized user feedback telemetry payload (zero free text or raw session ID)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    session_hash: str
+    rating: FeedbackRating
+
+    @field_validator("request_id")
+    @classmethod
+    def _validate_request_id(cls, value: str) -> str:
+        return _require_non_empty_text(value, field_name="request_id")
+
+    @field_validator("session_hash")
+    @classmethod
+    def _validate_session_hash(cls, value: str) -> str:
+        return _require_non_empty_text(value, field_name="session_hash")

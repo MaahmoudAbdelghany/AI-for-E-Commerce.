@@ -27,7 +27,9 @@ INFRA_DIR = REPO_ROOT / "infra"
 DOCKER_DIR = INFRA_DIR / "docker"
 APP_RUNNER_DIR = INFRA_DIR / "aws" / "app-runner"
 ECS_FARGATE_DIR = INFRA_DIR / "aws" / "ecs-fargate"
+OBSERVABILITY_DIR = INFRA_DIR / "aws" / "observability"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LIVE_EVAL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "live-evals.yml"
 COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 RUNBOOK_PATH = INFRA_DIR / "aws" / "RUNBOOK.md"
@@ -236,7 +238,12 @@ def _contains_wildcard(value: Any) -> bool:
     return any("*" in s for s in _iter_value_strings(value))
 
 
-def _assert_iam_least_privilege(template: dict[str, Any], template_name: str) -> None:
+def _assert_iam_least_privilege(
+    template: dict[str, Any],
+    template_name: str,
+    *,
+    require_statements: bool = True,
+) -> None:
     resources = template.get("Resources", {})
     assert isinstance(resources, dict), f"{template_name}: missing Resources"
 
@@ -256,7 +263,8 @@ def _assert_iam_least_privilege(template: dict[str, Any], template_name: str) ->
                 )
 
     statements = list(_iter_iam_statements(template))
-    assert statements, f"{template_name}: expected IAM inline/managed policy statements"
+    if require_statements:
+        assert statements, f"{template_name}: expected IAM inline/managed policy statements"
 
     for role_id, stmt in statements:
         actions = [str(a) for a in _as_list(stmt.get("Action"))]
@@ -1091,7 +1099,13 @@ def _collect_scanned_infra_files() -> list[Path]:
     files: list[Path] = []
     if INFRA_DIR.is_dir():
         files.extend(sorted(p for p in INFRA_DIR.rglob("*") if p.is_file()))
-    for single in (COMPOSE_PATH, CI_WORKFLOW_PATH, DOCKERIGNORE_PATH, BACKEND_ENV_EXAMPLE_PATH):
+    for single in (
+        COMPOSE_PATH,
+        CI_WORKFLOW_PATH,
+        LIVE_EVAL_WORKFLOW_PATH,
+        DOCKERIGNORE_PATH,
+        BACKEND_ENV_EXAMPLE_PATH,
+    ):
         if single.is_file():
             files.append(single)
     return files
@@ -1114,7 +1128,7 @@ def test_t3_3_zero_leaked_secrets_and_no_insecure_policies() -> None:
             )
 
         # Explicitly ban GitHub Actions overly broad token permissions
-        if path == CI_WORKFLOW_PATH:
+        if path in {CI_WORKFLOW_PATH, LIVE_EVAL_WORKFLOW_PATH}:
             assert "write-all" not in text.lower(), (
                 f"Overly broad `permissions: write-all` forbidden in {rel}"
             )
@@ -1124,8 +1138,18 @@ def test_t3_3_zero_leaked_secrets_and_no_insecure_policies() -> None:
     assert len(cfn_files) >= 2, "Expected App Runner and ECS Fargate CloudFormation templates"
     for cfn_path in cfn_files:
         template = _load_cfn_yaml(cfn_path)
-        _assert_iam_least_privilege(template, str(cfn_path.relative_to(REPO_ROOT)))
         resources = template.get("Resources", {})
+        is_observability_stack = cfn_path.parent == OBSERVABILITY_DIR
+        if is_observability_stack:
+            assert not any(
+                isinstance(r, dict) and str(r.get("Type", "")).startswith("AWS::IAM::")
+                for r in resources.values()
+            ), f"{cfn_path.name}: observability stack must not define IAM resources"
+        _assert_iam_least_privilege(
+            template,
+            str(cfn_path.relative_to(REPO_ROOT)),
+            require_statements=not is_observability_stack,
+        )
         if any(
             isinstance(r, dict) and r.get("Type") == "AWS::EC2::SecurityGroup"
             for r in resources.values()

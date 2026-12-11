@@ -3,13 +3,12 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
 from pydantic import BaseModel
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
-from commerce_ai.agent.prompts import PROMPT_VERSION
 from commerce_ai.api.errors import scrub_error_text
 from commerce_ai.api.schemas import (
     ChatRequest,
@@ -19,10 +18,8 @@ from commerce_ai.api.schemas import (
     StreamOffersEvent,
     StreamSummaryEvent,
 )
-from commerce_ai.api.turn_logging import emit_chat_turn_completed_log
-from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.models import TurnStreamEvent
+from commerce_ai.domain.models import ChatTurnResult, TurnStreamEvent
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +60,7 @@ async def stream_chat_turn_sse(
     spend_cap_reason: str | None,
     settings: AppSettings,
     workflow: ShoppingAssistantWorkflow,
-    record_spend_fn: Any,
+    finalize_turn_fn: Callable[[ChatTurnResult], Awaitable[None]],
 ) -> AsyncIterator[bytes]:
     """Run turn in a detached background task so client disconnect never aborts DB/spend/logs."""
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -91,7 +88,7 @@ async def stream_chat_turn_sse(
                 spend_cap_reason=spend_cap_reason,
                 event_sink=_enqueue_workflow_event,
             )
-            await record_spend_fn(turn_result)
+            await finalize_turn_fn(turn_result)
 
             # Fallback synthesis only for mocked workflow subclasses that omit event_sink hooks.
             if not emitted_events:
@@ -133,15 +130,6 @@ async def stream_chat_turn_sse(
                     )
                 )
 
-            emit_chat_turn_completed_log(
-                endpoint="chat_stream",
-                cache_layer=turn_result.telemetry.cache_layer,
-                prompt_version=PROMPT_VERSION,
-                scoring_version=SCORING_VERSION,
-                catalog_version=settings.catalog_version,
-                latency_ms=turn_result.telemetry.latency_ms,
-                request_id=request_id,
-            )
             done_payload = ChatResponse(
                 status=turn_result.status,
                 reply=turn_result.reply,

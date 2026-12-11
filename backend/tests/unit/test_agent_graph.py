@@ -34,6 +34,7 @@ from commerce_ai.domain.models import (
     CatalogSourceMode,
     CountryCode,
     CurrencyCode,
+    FeedbackRecord,
     IntentScope,
     ProductOffer,
     RankedOffer,
@@ -1107,6 +1108,9 @@ async def test_default_template_mode_scope_templates_and_deadline_skip() -> None
             self.traces.append(trace)
 
         async def record_direct_search(self, trace: SearchTraceRecord) -> None:
+            return None
+
+        async def record_feedback(self, record: FeedbackRecord) -> None:
             return None
 
         async def aclose(self) -> None:

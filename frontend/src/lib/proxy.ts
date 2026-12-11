@@ -26,6 +26,7 @@ const ALLOWED_V1_ROUTES: Record<string, AllowedRouteSpec> = {
   chat: { method: "POST", upstreamPath: "/api/v1/chat" },
   "chat/stream": { method: "POST", upstreamPath: "/api/v1/chat/stream", allowSse: true },
   search: { method: "POST", upstreamPath: "/api/v1/search" },
+  feedback: { method: "POST", upstreamPath: "/api/v1/feedback" },
   "session-reset": { method: "POST", upstreamPath: "" },
 };
 
@@ -122,6 +123,7 @@ function applySessionCookieUpdate(
   upstreamStatus: number,
   upstreamOk: boolean,
   upstreamSessionToken: string | null,
+  allowSessionCookieWrite = true,
 ): void {
   if (upstreamStatus === 401) {
     if (cookieState.corrupted || cookieState.map[activeMarket] !== undefined) {
@@ -129,7 +131,7 @@ function applySessionCookieUpdate(
       delete nextMap[activeMarket];
       writeSessionCookie(nextResponse, request, nextMap);
     }
-  } else if (upstreamOk && upstreamSessionToken) {
+  } else if (allowSessionCookieWrite && upstreamOk && upstreamSessionToken) {
     if (cookieState.map[activeMarket] !== upstreamSessionToken || cookieState.corrupted) {
       const nextMap = { ...cookieState.map, [activeMarket]: upstreamSessionToken };
       writeSessionCookie(nextResponse, request, nextMap);
@@ -419,7 +421,11 @@ async function forwardToBackend(
   upstreamPath: string,
   timeoutMs: number,
   requestId: string,
-  options: { manageSessionCookie?: boolean; allowSse?: boolean } = {},
+  options: {
+    manageSessionCookie?: boolean;
+    allowSessionCookieWrite?: boolean;
+    allowSse?: boolean;
+  } = {},
 ): Promise<NextResponse> {
   const backendBase = resolveBackendApiUrl();
   let targetUrl: string;
@@ -572,6 +578,7 @@ async function forwardToBackend(
           upstreamResponse.status,
           upstreamResponse.ok,
           upstreamSessionToken,
+          options.allowSessionCookieWrite !== false,
         );
       }
       return nextResponse;
@@ -631,6 +638,7 @@ async function forwardToBackend(
         upstreamResponse.status,
         upstreamResponse.ok,
         upstreamSessionToken,
+        options.allowSessionCookieWrite !== false,
       );
     }
 
@@ -707,7 +715,9 @@ export async function proxyV1Request(
   }
 
   return forwardToBackend(request, routeSpec.upstreamPath, resolveV1TimeoutMs(), requestId, {
-    manageSessionCookie: routeKey === "chat" || routeKey === "chat/stream",
+    manageSessionCookie:
+      routeKey === "chat" || routeKey === "chat/stream" || routeKey === "feedback",
+    allowSessionCookieWrite: routeKey !== "feedback",
     allowSse: routeSpec.allowSse === true,
   });
 }

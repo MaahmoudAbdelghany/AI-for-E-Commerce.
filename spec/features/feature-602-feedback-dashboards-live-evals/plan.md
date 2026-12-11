@@ -5,7 +5,7 @@
 - **Phase branch**: `phase/6-performance-streaming-ops`
 - **Phase overview (authoritative)**: [`phase-overview.md`](../../phases/phase-6-performance-streaming-ops/phase-overview.md) — shared decisions `P1`–`P14` and the Cross-Feature Contract
 - **Size**: Medium (5 execution groups: backend feedback core, feedback endpoint + standardized log events, frontend 👍/👎 + proxy route, CloudWatch template + runbook, live eval workflow + harness)
-- **Status**: Spec ready
+- **Status**: Committed
 - **Depends on**: Feature 6.1 (`request_id` in the SSE `done` event, `POST /api/v1/chat/stream`, `PROMPT_VERSION` / `SCORING_VERSION` / `catalog_version`, per-turn `cache_layer` field)
 
 ---
@@ -187,11 +187,11 @@ Dashboard widgets (§3.10): requests/s; P50/P95 latency split by cache layer (hi
 | `backend/src/commerce_ai/adapters/observability/noop.py` | Modify | No-op `record_feedback` |
 | `backend/src/commerce_ai/adapters/observability/langfuse.py` | Modify | `record_feedback` → one `score-create` event (deterministic id, `traceId=request_id`, name `user_feedback`, value 1/0) via `_post_batch` |
 | `backend/src/commerce_ai/api/feedback.py` | Create | Session-hash helper, binding write (first-writer-wins, 24 h) / read / rating update over `CacheStore` |
-| `backend/src/commerce_ai/api/turn_log.py` | Create (or Modify if 6.1 created the per-turn emitter — Assumption A1) | `chat_turn_completed`, `spend_recorded`, `feedback_recorded` emitters with JSON-safe types |
+| `backend/src/commerce_ai/api/turn_logging.py` | Modify (extended from Feature 6.1) | `chat_turn_completed`, `spend_recorded`, `feedback_recorded` emitters with JSON-safe types |
 | `backend/src/commerce_ai/api/schemas.py` | Modify | `FeedbackRequest`, `FeedbackResponse` |
 | `backend/src/commerce_ai/api/dependencies.py` | Modify | `get_feedback_store` (cache store or dedicated in-memory fallback) |
 | `backend/src/commerce_ai/api/routes.py` | Modify | `POST /api/v1/feedback`; binding write + turn event in `/chat`; `spend_recorded` in `/chat` and `/search` |
-| Module hosting `POST /api/v1/chat/stream` (created by Feature 6.1; `api/routes.py` or a sibling) | Modify | Binding write + turn event + `spend_recorded` after the `done` event's turn |
+| `backend/src/commerce_ai/api/sse.py` (+ `api/routes.py`) | Modify | Binding write + `chat_turn_completed` + `spend_recorded` before SSE `done` via shared `_finalize_chat_turn` |
 | `backend/src/commerce_ai/api/middleware.py` | Modify | Add `/api/v1/feedback` to per-IP RPM protected paths |
 | `backend/src/commerce_ai/main.py` | Modify | Wire the dedicated in-memory feedback store fallback on `app.state` |
 | `backend/tests/unit/test_feedback_and_turn_log.py` | Create | Settings, hash, binding helper, schemas, log-event field/type tests |
@@ -213,6 +213,7 @@ Dashboard widgets (§3.10): requests/s; P50/P95 latency split by cache layer (hi
 | `frontend/src/lib/i18n.ts` | Modify | AR/EN labels, group label, error text |
 | `frontend/src/components/workspace/FeedbackButtons.tsx` | Create | Accessible 👍/👎 pair |
 | `frontend/src/components/workspace/ChatThread.tsx` | Modify | Render `FeedbackButtons` on assistant messages |
+| `frontend/src/context/ShopSessionContext.tsx` | Modify | `setMessageFeedback()` market-scoped message rating persistence |
 | `frontend/src/components/workspace/ShoppingWorkspace.tsx` | Modify | Submit handler, pending/error state, persistence |
 | `frontend/tests/unit/feedback-buttons.test.tsx` | Create | Component tests |
 | `frontend/tests/unit/api.test.ts`, `frontend/tests/unit/storage-and-format.test.ts` | Modify | `sendFeedback` + storage tests |

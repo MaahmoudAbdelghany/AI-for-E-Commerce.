@@ -49,6 +49,7 @@ from commerce_ai.domain.models import (
     CatalogSearchResult,
     CountryCode,
     CurrencyCode,
+    FeedbackRecord,
     IntentScope,
     QuotaCheckResult,
     SearchIntent,
@@ -170,12 +171,16 @@ class _RecordingTracer:
     def __init__(self) -> None:
         self.turn_traces: list[TurnTraceRecord] = []
         self.search_traces: list[SearchTraceRecord] = []
+        self.feedback_records: list[FeedbackRecord] = []
 
     async def record_chat_turn(self, trace: TurnTraceRecord) -> None:
         self.turn_traces.append(trace)
 
     async def record_direct_search(self, trace: SearchTraceRecord) -> None:
         self.search_traces.append(trace)
+
+    async def record_feedback(self, record: FeedbackRecord) -> None:
+        self.feedback_records.append(record)
 
     async def aclose(self) -> None:
         return None

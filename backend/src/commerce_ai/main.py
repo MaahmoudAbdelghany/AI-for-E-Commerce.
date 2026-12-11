@@ -49,6 +49,7 @@ _APP_VERSION = "0.1.0"
 _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "chat", "description": "Multi-turn Arabic/English shopping assistant workflow."},
     {"name": "search", "description": "Direct zero-LLM deterministic Top-3 catalog search."},
+    {"name": "feedback", "description": "Session-bound thumbs feedback for assistant turns."},
     {"name": "markets", "description": "Supported regional markets, currencies, and stores."},
     {"name": "system", "description": "Operational health and readiness probes."},
 ]
@@ -399,6 +400,7 @@ def create_app(
 
     application.state.settings = resolved_settings
     application.state.cache_store = resolved_cache_store
+    application.state.feedback_store = InMemoryTTLCache(max_entries=10_000)
     application.state.cache_backend = cache_backend
     application.state.cache_degraded = False
     application.state.catalog_provider = resolved_catalog_provider

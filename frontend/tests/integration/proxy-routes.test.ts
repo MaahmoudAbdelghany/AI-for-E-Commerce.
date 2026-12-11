@@ -1046,4 +1046,91 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(JSON.parse(after401Cookie)).toEqual({ SA: "v1.sa-keep.sig2" });
   });
+
+  it("proxies /api/v1/feedback safely without minting cookies on 200 and clears active market on 401 (T2.8)", async () => {
+    process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
+
+    const getRes = await v1Get(
+      new NextRequest("http://localhost:3000/api/v1/feedback", { method: "GET" }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+    expect(getRes.status).toBe(405);
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ request_id: "req-fb-sa-1", rating: "up", status: "recorded" }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-fb-sa-1",
+              "X-Session-Token": "v1.unexpected-minted-token.sig",
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error_code: "invalid_session_token",
+            message: "Expired session.",
+            retriable: false,
+            request_id: "req-fb-401",
+            details: null,
+          }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-fb-401",
+            },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cookieMap = encodeURIComponent(
+      JSON.stringify({ EG: "v1.eg-keep.sig1", SA: "v1.sa-token.sig2" }),
+    );
+    const okRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${cookieMap}`,
+          "X-Session-Token": "v1.spoofed-browser-token",
+        },
+        body: JSON.stringify({ request_id: "req-fb-sa-1", rating: "up", country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("x-session-token")).toBeNull();
+    expect(okRes.headers.get("set-cookie")).toBeNull();
+    const upstreamHeaders1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
+    expect(upstreamHeaders1.get("x-session-token")).toBe("v1.sa-token.sig2");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/feedback");
+
+    const rejectedRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${cookieMap}`,
+        },
+        body: JSON.stringify({ request_id: "req-fb-401", rating: "down", country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+    expect(rejectedRes.status).toBe(401);
+    const updatedCookie = decodeURIComponent(
+      (rejectedRes.headers.get("set-cookie") ?? "")
+        .split(";")[0]!
+        .slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(updatedCookie)).toEqual({ EG: "v1.eg-keep.sig1" });
+  });
 });

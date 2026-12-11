@@ -433,6 +433,8 @@ describe("format, i18n, and storage (unit & edge)", () => {
               createdAtIso: "2026-06-01T12:21:00Z",
               status: "ok",
               action: "search",
+              requestId: "req-storage-1",
+              feedback: "up",
               telemetry: {
                 llm_calls: 1,
                 catalog_called: false,
@@ -444,6 +446,13 @@ describe("format, i18n, and storage (unit & edge)", () => {
                 degraded_reason: null,
                 latency_ms: 4.5,
               },
+            },
+            {
+              id: "msg-invalid-fb",
+              role: "assistant",
+              content: "Reply with invalid persisted feedback",
+              createdAtIso: "2026-06-01T12:22:00Z",
+              feedback: "invalid-value",
             },
           ],
           activeComparison: {
@@ -509,6 +518,8 @@ describe("format, i18n, and storage (unit & edge)", () => {
 
     const restored = loadMarketSessions();
     expect(restored.EG.messages[0]?.telemetry?.cache_layer).toBe("l2");
+    expect(restored.EG.messages[0]?.feedback).toBe("up");
+    expect(restored.EG.messages[1]?.feedback).toBeUndefined();
     expect(restored.EG.activeComparison?.rankedOffers[0]?.offer.fetched_at).toBe(validTs);
     expect(restored.EG.activeComparison?.rankedOffers[1]?.offer.fetched_at).toBeUndefined();
   });

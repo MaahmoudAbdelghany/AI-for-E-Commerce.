@@ -1230,6 +1230,20 @@ class ShoppingAssistantWorkflow:
                     _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=self._settings),
                 )
 
+        tokens_in = sum(usage.input_tokens for usage in llm_call_usages)
+        tokens_out = sum(usage.output_tokens for usage in llm_call_usages)
+        llm_fallback_used = any(usage.used_fallback_model for usage in llm_call_usages)
+        distinct_providers = list(
+            dict.fromkeys(usage.provider for usage in llm_call_usages if usage.provider)
+        )
+        llm_provider = (
+            distinct_providers[0]
+            if len(distinct_providers) == 1
+            else "+".join(distinct_providers)
+            if distinct_providers
+            else "none"
+        )
+
         return ChatTurnResult(
             session_id=effective_session_id,
             status=status,
@@ -1240,4 +1254,10 @@ class ShoppingAssistantWorkflow:
             ranking_result=ranking_result,
             telemetry=telemetry,
             cost=turn_cost,
+            scope=final_state.get("intent_scope"),
+            tier_used=final_state.get("tier_used"),
+            llm_fallback_used=llm_fallback_used,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            llm_provider=llm_provider,
         )

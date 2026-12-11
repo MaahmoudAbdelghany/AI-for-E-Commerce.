@@ -14,6 +14,9 @@ from commerce_ai.agent.prompts import PROMPT_VERSION
 from commerce_ai.api.dependencies import (
     get_catalog_provider,
     get_daily_quota_store,
+    get_feedback_store,
+    get_optional_circuit_breakers,
+    get_optional_feedback_store,
     get_request_id,
     get_session_signer,
     get_settings,
@@ -22,11 +25,18 @@ from commerce_ai.api.dependencies import (
     get_workflow,
 )
 from commerce_ai.api.errors import scrub_error_text
+from commerce_ai.api.feedback import (
+    hash_session_id,
+    record_session_feedback,
+    safe_bind_request_to_session,
+)
 from commerce_ai.api.middleware import extract_client_ip
 from commerce_ai.api.schemas import (
     ChatRequest,
     ChatResponse,
     ErrorResponse,
+    FeedbackRequest,
+    FeedbackResponse,
     HealthResponse,
     MarketInfoSchema,
     MarketsResponse,
@@ -36,13 +46,27 @@ from commerce_ai.api.schemas import (
 )
 from commerce_ai.api.session_tokens import SessionTokenSigner
 from commerce_ai.api.sse import stream_chat_turn_sse
-from commerce_ai.api.turn_logging import emit_chat_turn_completed_log
+from commerce_ai.api.turn_logging import (
+    emit_chat_turn_completed_log,
+    emit_feedback_recorded_log,
+    emit_spend_recorded_log,
+)
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.models import CountryCode, SearchIntent, SearchTraceRecord, StoreId
+from commerce_ai.domain.errors import CacheStoreError
+from commerce_ai.domain.models import (
+    ChatTurnResult,
+    CostBreakdown,
+    CountryCode,
+    FeedbackRecord,
+    SearchIntent,
+    SearchTraceRecord,
+    StoreId,
+)
 from commerce_ai.domain.ports import (
     CacheOnlyCatalogProvider,
+    CacheStore,
     CatalogProvider,
     DailyQuotaStore,
     SpendLedger,
@@ -50,6 +74,7 @@ from commerce_ai.domain.ports import (
 )
 from commerce_ai.domain.pricing import calculate_search_cost, calculate_turn_cost
 from commerce_ai.domain.ranking import rank_top_offers
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -86,6 +111,18 @@ _SEARCH_RESPONSES: dict[int | str, dict[str, Any]] = {
     422: {"model": ErrorResponse, "description": "Invalid search parameters"},
     429: {"model": ErrorResponse, "description": "Per-client rate limit or daily quota exceeded"},
     503: {"model": ErrorResponse, "description": "Upstream catalog provider unavailable"},
+    500: {"model": ErrorResponse, "description": "Unexpected internal error"},
+}
+
+_FEEDBACK_RESPONSES: dict[int | str, dict[str, Any]] = {
+    401: {"model": ErrorResponse, "description": "Missing, invalid, or expired X-Session-Token"},
+    404: {
+        "model": ErrorResponse,
+        "description": "Feedback target request_id not found for session",
+    },
+    422: {"model": ErrorResponse, "description": "Invalid feedback request payload"},
+    429: {"model": ErrorResponse, "description": "Per-client rate limit exceeded"},
+    503: {"model": ErrorResponse, "description": "Feedback binding store unavailable"},
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
 
@@ -248,23 +285,91 @@ async def _authorize_chat_turn(
 
 
 async def _record_turn_spend(
-    turn_result: Any,
+    turn_result: ChatTurnResult,
     *,
     settings: AppSettings,
     spend_ledger: SpendLedger,
-) -> None:
+    request_id: str,
+    source: Literal["chat", "chat_stream"],
+) -> CostBreakdown:
     if turn_result.cost is not None:
-        turn_cost_usd = turn_result.cost.total_cost_usd
+        turn_cost = turn_result.cost
     else:
-        turn_cost_usd = calculate_turn_cost(
+        turn_cost = calculate_turn_cost(
             (),
             catalog_called=turn_result.telemetry.catalog_called,
             catalog_source_mode=turn_result.telemetry.catalog_source_mode,
             catalog_cache_hit=turn_result.telemetry.catalog_cache_hit,
             serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
-        ).total_cost_usd
-    if turn_cost_usd > Decimal("0"):
-        await spend_ledger.record_spend(turn_cost_usd)
+        )
+    if turn_cost.total_cost_usd > Decimal("0"):
+        await spend_ledger.record_spend(turn_cost.total_cost_usd)
+        emit_spend_recorded_log(
+            request_id=request_id,
+            cost_usd=turn_cost.total_cost_usd,
+            source=source,
+        )
+    return turn_cost
+
+
+async def _finalize_chat_turn(
+    turn_result: ChatTurnResult,
+    *,
+    endpoint: Literal["chat", "chat_stream"],
+    session_id: str,
+    request_id: str,
+    default_country: CountryCode,
+    settings: AppSettings,
+    spend_ledger: SpendLedger,
+    feedback_store: CacheStore | None,
+    circuit_breakers: CircuitBreakerRegistry | None,
+) -> None:
+    turn_cost = await _record_turn_spend(
+        turn_result,
+        settings=settings,
+        spend_ledger=spend_ledger,
+        request_id=request_id,
+        source=endpoint,
+    )
+    await safe_bind_request_to_session(
+        store=feedback_store,
+        request_id=request_id,
+        session_id=session_id,
+        settings=settings,
+    )
+    breaker_states = circuit_breakers.snapshot() if circuit_breakers is not None else {}
+    resolved_tier = turn_result.tier_used or (
+        "tier0" if turn_result.telemetry.llm_calls == 0 else "tier1"
+    )
+    resolved_country = (
+        turn_result.active_intent.country.value
+        if turn_result.active_intent is not None
+        else default_country.value
+    )
+    emit_chat_turn_completed_log(
+        endpoint=endpoint,
+        cache_layer=turn_result.telemetry.cache_layer,
+        prompt_version=PROMPT_VERSION,
+        scoring_version=SCORING_VERSION,
+        catalog_version=settings.catalog_version,
+        latency_ms=turn_result.telemetry.latency_ms,
+        request_id=request_id,
+        session_hash=hash_session_id(session_id),
+        tier=resolved_tier,
+        llm_fallback_used=turn_result.llm_fallback_used,
+        status=turn_result.status.value,
+        degraded_reason=turn_result.telemetry.degraded_reason,
+        scope=turn_result.scope.value if turn_result.scope is not None else None,
+        cost_usd=turn_cost.total_cost_usd,
+        llm_cost_usd=turn_cost.llm_total_cost_usd,
+        catalog_cost_usd=turn_cost.catalog_search_cost_usd,
+        llm_calls=turn_result.telemetry.llm_calls,
+        tokens_in=turn_result.tokens_in,
+        tokens_out=turn_result.tokens_out,
+        llm_provider=turn_result.llm_provider,
+        breaker_states=breaker_states,
+        country=resolved_country,
+    )
 
 
 @router.post(
@@ -310,25 +415,21 @@ async def chat_turn(
         spend_cap_reason=gate.spend_cap_reason,
     )
 
-    await _record_turn_spend(
+    await _finalize_chat_turn(
         turn_result,
+        endpoint="chat",
+        session_id=gate.session_id,
+        request_id=request_id,
+        default_country=payload.country,
         settings=settings,
         spend_ledger=spend_ledger,
+        feedback_store=get_optional_feedback_store(request),
+        circuit_breakers=get_optional_circuit_breakers(request),
     )
 
     response.headers["X-Session-Token"] = gate.signed_token
     if gate.spend_cap_mode:
         response.headers["X-Degraded-Mode"] = "spend_cap"
-
-    emit_chat_turn_completed_log(
-        endpoint="chat",
-        cache_layer=turn_result.telemetry.cache_layer,
-        prompt_version=PROMPT_VERSION,
-        scoring_version=SCORING_VERSION,
-        catalog_version=settings.catalog_version,
-        latency_ms=turn_result.telemetry.latency_ms,
-        request_id=request_id,
-    )
 
     return ChatResponse(
         status=turn_result.status,
@@ -383,11 +484,20 @@ async def chat_turn_stream(
     if gate.spend_cap_mode:
         headers["X-Degraded-Mode"] = "spend_cap"
 
-    async def _record_once(turn_result: Any) -> None:
-        await _record_turn_spend(
+    feedback_store = get_optional_feedback_store(request)
+    circuit_breakers = get_optional_circuit_breakers(request)
+
+    async def _finalize_once(turn_result: ChatTurnResult) -> None:
+        await _finalize_chat_turn(
             turn_result,
+            endpoint="chat_stream",
+            session_id=gate.session_id,
+            request_id=request_id,
+            default_country=payload.country,
             settings=settings,
             spend_ledger=spend_ledger,
+            feedback_store=feedback_store,
+            circuit_breakers=circuit_breakers,
         )
 
     stream_iter = stream_chat_turn_sse(
@@ -398,7 +508,7 @@ async def chat_turn_stream(
         spend_cap_reason=gate.spend_cap_reason,
         settings=settings,
         workflow=workflow,
-        record_spend_fn=_record_once,
+        finalize_turn_fn=_finalize_once,
     )
     return StreamingResponse(
         stream_iter,
@@ -494,6 +604,11 @@ async def direct_search(
     )
     if search_cost.total_cost_usd > Decimal("0"):
         await spend_ledger.record_spend(search_cost.total_cost_usd)
+        emit_spend_recorded_log(
+            request_id=request_id,
+            cost_usd=search_cost.total_cost_usd,
+            source="search",
+        )
 
     search_trace = SearchTraceRecord(
         request_id=request_id,
@@ -522,6 +637,107 @@ async def direct_search(
         cache_hit=catalog_result.cache_hit,
         latency_ms=latency_ms,
         request_id=request_id,
+    )
+
+
+@router.post(
+    "/api/v1/feedback",
+    response_model=FeedbackResponse,
+    tags=["feedback"],
+    summary="Record thumbs-up or thumbs-down feedback for a session-owned turn",
+    responses=_FEEDBACK_RESPONSES,
+)
+async def submit_feedback(
+    request: Request,
+    payload: FeedbackRequest,
+    settings: Annotated[AppSettings, Depends(get_settings)],
+    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
+    feedback_store: Annotated[CacheStore, Depends(get_feedback_store)],
+    telemetry_tracer: Annotated[TelemetryTracer, Depends(get_telemetry_tracer)],
+    request_id: Annotated[str, Depends(get_request_id)],
+) -> FeedbackResponse | JSONResponse:
+    """Authenticate signed X-Session-Token, verify request ownership, and record feedback."""
+    error_language = _resolve_error_language(payload.language)
+    raw_token = request.headers.get("x-session-token")
+    verified_sid = session_signer.verify(raw_token) if raw_token is not None else None
+    if verified_sid is None:
+        msg = (
+            "جلسة غير صالحة أو منتهية. يرجى بدء محادثة جديدة."
+            if error_language == "ar"
+            else "Invalid or expired session token. Please start a new session."
+        )
+        return _error_json_response(
+            status_code=401,
+            error_code="invalid_session_token",
+            message=msg,
+            retriable=False,
+            request_id=request_id,
+        )
+
+    try:
+        recorded = await record_session_feedback(
+            store=feedback_store,
+            request_id=payload.request_id,
+            session_id=verified_sid,
+            rating=payload.rating,
+            ttl_seconds=settings.feedback_binding_ttl_seconds,
+            key_prefix=settings.feedback_key_prefix,
+        )
+    except CacheStoreError as exc:
+        logger.warning(
+            "Feedback binding store unavailable: %s",
+            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
+        unavailable_msg = (
+            "خدمة تسجيل التقييم غير متاحة مؤقتاً. يرجى المحاولة لاحقاً."
+            if error_language == "ar"
+            else "Feedback service is temporarily unavailable. Please try again shortly."
+        )
+        return _error_json_response(
+            status_code=503,
+            error_code="feedback_unavailable",
+            message=unavailable_msg,
+            retriable=True,
+            request_id=request_id,
+        )
+
+    if not recorded:
+        not_found_msg = (
+            "تعذّر العثور على الرد المطلوب لتقييمه."
+            if error_language == "ar"
+            else "Feedback target request was not found for this session."
+        )
+        return _error_json_response(
+            status_code=404,
+            error_code="feedback_target_not_found",
+            message=not_found_msg,
+            retriable=False,
+            request_id=request_id,
+        )
+
+    session_hash = hash_session_id(verified_sid)
+    record = FeedbackRecord(
+        request_id=payload.request_id,
+        session_hash=session_hash,
+        rating=payload.rating,
+    )
+    try:
+        await telemetry_tracer.record_feedback(record)
+    except Exception as exc:
+        logger.warning(
+            "Telemetry tracer failed cleanly during feedback submission: %s",
+            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
+
+    emit_feedback_recorded_log(
+        request_id=payload.request_id,
+        session_hash=session_hash,
+        rating=payload.rating.value,
+    )
+    return FeedbackResponse(
+        request_id=payload.request_id,
+        rating=payload.rating,
+        status="recorded",
     )
 
 

@@ -178,6 +178,12 @@ export interface TranslationDictionary {
     offersCountBadge: string;
     turnActions: Record<TurnAction, string>;
     turnStatuses: Record<TurnStatus, string>;
+    feedback: {
+      groupLabel: string;
+      thumbsUpLabel: string;
+      thumbsDownLabel: string;
+      errorText: string;
+    };
     composer: {
       chatLabel: string;
       chatPlaceholder: string;
@@ -335,6 +341,12 @@ const AR_DICTIONARY: TranslationDictionary = {
       off_topic: "خارج نطاق التسوق",
       refused: "مرفوض أمنياً",
       degraded: "خدمة متأثرة",
+    },
+    feedback: {
+      groupLabel: "تقييم الإجابة",
+      thumbsUpLabel: "إجابة مفيدة",
+      thumbsDownLabel: "إجابة غير مفيدة",
+      errorText: "تعذر حفظ تقييمك الآن. يرجى المحاولة مرة أخرى.",
     },
     composer: {
       chatLabel: "رسالة البحث أو المقارنة",
@@ -502,6 +514,12 @@ const EN_DICTIONARY: TranslationDictionary = {
       off_topic: "Off-topic",
       refused: "Refused",
       degraded: "Degraded",
+    },
+    feedback: {
+      groupLabel: "Rate this response",
+      thumbsUpLabel: "Helpful response",
+      thumbsDownLabel: "Unhelpful response",
+      errorText: "Could not save your rating right now. Please try again.",
     },
     composer: {
       chatLabel: "Shopping message",

@@ -1,0 +1,652 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CommerceAI Feature 6.2 CloudWatch Observability Stack (SNS Alerts, Logs Metric Filters,
+  7 Operational & Rollback Alarms, and 10-Widget Operations Dashboard). Contains zero IAM roles
+  or secret material.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: commerce-ai
+    AllowedPattern: ^[a-z0-9-]+$
+    Description: Lowercase project identifier prefix matching compute stacks.
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - staging
+      - prod
+    Description: Target deployment environment.
+  BackendLogGroupName:
+    Type: String
+    Default: /ecs/commerce-ai-prod-backend
+    Description: CloudWatch Log Group receiving backend structured JSON logs.
+  MetricNamespace:
+    Type: String
+    Default: CommerceAI/Production
+    AllowedPattern: ^[A-Za-z0-9._/-]+$
+    Description: Custom CloudWatch Metric namespace for application turn/spend/feedback metrics.
+  DailySpendCapUsd:
+    Type: Number
+    Default: 5.0
+    MinValue: 0.1
+    Description: Daily spend cap (USD) used to evaluate the >80% daily spend warning alarm.
+  MinTurnsForRatioAlarms:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Minimum turn/lookup sample volume per window before ratio alarms can trigger.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional operator alert email address (leave blank to attach subscriptions manually).
+
+Conditions:
+  HasAlarmEmail: !Not
+    - !Equals
+      - !Ref AlarmEmail
+      - ""
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-${Environment}-ops-alerts"
+      DisplayName: !Sub "${ProjectName} (${Environment}) Operations Alerts"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Logs Metric Filters (aligned 1:1 with backend/api/turn_logging.py)
+  # ---------------------------------------------------------------------------
+  ChatTurnCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: ChatTurnCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  ChatTurnLatencyFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.latency_ms >= 0 }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: ChatTurnLatencyMs
+          MetricValue: "$.latency_ms"
+          Unit: Milliseconds
+
+  DegradedTurnCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && ($.status = "degraded" || $.degraded IS TRUE) }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: DegradedTurnCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  CacheHitCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && ($.cache_layer = "l1" || $.cache_layer = "l2") }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: CacheHitCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  CacheLookupCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && ($.cache_layer = "l1" || $.cache_layer = "l2" || $.cache_layer = "miss") }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: CacheLookupCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  Tier0CountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.tier = "tier0" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: Tier0TurnCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  Tier1CountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.tier = "tier1" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: Tier1TurnCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  Tier2CountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.tier = "tier2" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: Tier2TurnCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  LlmFallbackUsedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.llm_fallback_used IS TRUE }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: LlmFallbackUsedCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  CircuitBreakerOpenFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && $.breaker_open IS TRUE }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: CircuitBreakerOpenCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  OffTopicOrRefusedCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "chat_turn_completed" && ($.status = "off_topic" || $.status = "refused") }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: OffTopicOrRefusedCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  SpendUsdFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "spend_recorded" && $.cost_usd >= 0 }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: SpendUsd
+          MetricValue: "$.cost_usd"
+          DefaultValue: 0
+          Unit: None
+
+  FeedbackUpCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "feedback_recorded" && $.rating = "up" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: FeedbackUpCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  FeedbackDownCountFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "feedback_recorded" && $.rating = "down" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: FeedbackDownCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  # ---------------------------------------------------------------------------
+  # 5 Operational Alarms + 2 Dedicated Rollback-Trigger Alarms
+  # ---------------------------------------------------------------------------
+  LatencyP95HighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-latency-p95-high"
+      AlarmDescription: "P95 chat turn latency exceeded 3000 ms across 2 consecutive 5-minute windows."
+      Namespace: !Ref MetricNamespace
+      MetricName: ChatTurnLatencyMs
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 3000
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  DegradedRateHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-degraded-rate-high"
+      AlarmDescription: "Degraded response rate exceeded 5% over 15 minutes (volume-guarded)."
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0.05
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      Metrics:
+        - Id: turns
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 900
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: ChatTurnCount
+        - Id: degraded
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 900
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: DegradedTurnCount
+        - Id: degraded_rate
+          Expression: !Sub "IF(turns >= ${MinTurnsForRatioAlarms}, FILL(degraded, 0) / turns, 0)"
+          Label: "Degraded Turn Ratio"
+          ReturnData: true
+
+  CacheHitRatioLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-cache-hit-ratio-low"
+      AlarmDescription: "L1+L2 catalog cache hit ratio dropped below 40% over 1 hour (volume-guarded)."
+      ComparisonOperator: LessThanThreshold
+      Threshold: 0.40
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      Metrics:
+        - Id: lookups
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 3600
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: CacheLookupCount
+        - Id: hits
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 3600
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: CacheHitCount
+        - Id: hit_ratio
+          Expression: !Sub "IF(lookups >= ${MinTurnsForRatioAlarms}, FILL(hits, 0) / lookups, 1)"
+          Label: "Catalog Cache Hit Ratio"
+          ReturnData: true
+
+  DailySpendHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-daily-spend-high"
+      AlarmDescription: "Estimated 24h LLM+catalog spend exceeded 80% of DailySpendCapUsd."
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0.8
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      Metrics:
+        - Id: spend
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 86400
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: SpendUsd
+        - Id: spend_ratio
+          Expression: !Sub "FILL(spend, 0) / ${DailySpendCapUsd}"
+          Label: "Daily Spend Ratio vs Cap"
+          ReturnData: true
+
+  CircuitBreakerOpenAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-circuit-breaker-open"
+      AlarmDescription: "One or more downstream LLM or catalog circuit breakers transitioned to OPEN."
+      Namespace: !Ref MetricNamespace
+      MetricName: CircuitBreakerOpenCount
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  RollbackTriggerLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-rollback-trigger-latency"
+      AlarmDescription: "ROLLBACK TRIGGER: P95 chat turn latency exceeded 4000 ms within 5 minutes."
+      Namespace: !Ref MetricNamespace
+      MetricName: ChatTurnLatencyMs
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 4000
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  RollbackTriggerDegradedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-rollback-trigger-degraded"
+      AlarmDescription: "ROLLBACK TRIGGER: Degraded response rate exceeded 10% within 5 minutes."
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0.10
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+      Metrics:
+        - Id: turns
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 300
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: ChatTurnCount
+        - Id: degraded
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 300
+            Metric:
+              Namespace: !Ref MetricNamespace
+              MetricName: DegradedTurnCount
+        - Id: degraded_rate
+          Expression: !Sub "IF(turns >= ${MinTurnsForRatioAlarms}, FILL(degraded, 0) / turns, 0)"
+          Label: "Rollback Degraded Turn Ratio"
+          ReturnData: true
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Operations Dashboard (10 Widgets per system-design.md §3.10)
+  # ---------------------------------------------------------------------------
+  OperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-${Environment}-operations"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "1. Chat Turns / Minute",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  ["${MetricNamespace}", "ChatTurnCount", {"label": "Turns/min"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "2. Turn Latency P50 & P95 (ms)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "ChatTurnLatencyMs", {"stat": "p50", "label": "Latency P50"}],
+                  ["${MetricNamespace}", "ChatTurnLatencyMs", {"stat": "p95", "label": "Latency P95"}]
+                ],
+                "annotations": {
+                  "horizontal": [
+                    {"label": "SLO P95 Warning (3000 ms)", "value": 3000},
+                    {"label": "Rollback P95 Critical (4000 ms)", "value": 4000}
+                  ]
+                }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "3. Catalog Cache Hit Rate % (L1+L2 vs Miss)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "CacheHitCount", {"id": "hits", "stat": "Sum", "visible": false}],
+                  ["${MetricNamespace}", "CacheLookupCount", {"id": "lookups", "stat": "Sum", "visible": false}],
+                  [{"expression": "IF(lookups > 0, 100 * FILL(hits, 0) / lookups, 0)", "id": "hit_pct", "label": "Cache Hit %"}]
+                ],
+                "annotations": {
+                  "horizontal": [
+                    {"label": "Alarm Threshold (40%)", "value": 40}
+                  ]
+                }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "4. Intent Tier Mix (Tier 0 / Tier 1 / Tier 2)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": true,
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "Tier0TurnCount", {"label": "Tier 0 (Fast Path)"}],
+                  ["${MetricNamespace}", "Tier1TurnCount", {"label": "Tier 1 (Primary LLM)"}],
+                  ["${MetricNamespace}", "Tier2TurnCount", {"label": "Tier 2 (Heavy/Fallback)"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8,
+              "y": 6,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "5. LLM Primary vs Fallback Rate %",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "ChatTurnCount", {"id": "turns", "stat": "Sum", "visible": false}],
+                  ["${MetricNamespace}", "LlmFallbackUsedCount", {"id": "fb", "stat": "Sum", "visible": false}],
+                  [{"expression": "IF(turns > 0, 100 * FILL(fb, 0) / turns, 0)", "id": "fb_pct", "label": "Fallback Used %"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16,
+              "y": 6,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "6. Daily Spend % of Cap & Cumulative USD",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "period": 3600,
+                "metrics": [
+                  ["${MetricNamespace}", "SpendUsd", {"id": "spend", "stat": "Sum", "label": "Spend USD (hourly)"}],
+                  [{"expression": "100 * FILL(spend, 0) / ${DailySpendCapUsd}", "id": "spend_pct", "label": "% of Daily Cap"}]
+                ],
+                "annotations": {
+                  "horizontal": [
+                    {"label": "Daily Spend Warning (80%)", "value": 80}
+                  ]
+                }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 12,
+              "width": 6,
+              "height": 6,
+              "properties": {
+                "title": "7. Degraded Response Rate %",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "ChatTurnCount", {"id": "turns", "stat": "Sum", "visible": false}],
+                  ["${MetricNamespace}", "DegradedTurnCount", {"id": "deg", "stat": "Sum", "visible": false}],
+                  [{"expression": "IF(turns > 0, 100 * FILL(deg, 0) / turns, 0)", "id": "deg_pct", "label": "Degraded %"}]
+                ],
+                "annotations": {
+                  "horizontal": [
+                    {"label": "Alarm Threshold (5%)", "value": 5},
+                    {"label": "Rollback Trigger (10%)", "value": 10}
+                  ]
+                }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 6,
+              "y": 12,
+              "width": 6,
+              "height": 6,
+              "properties": {
+                "title": "8. Off-Topic & Refusal Counts",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "OffTopicOrRefusedCount", {"label": "Off-topic / Refused"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 12,
+              "width": 6,
+              "height": 6,
+              "properties": {
+                "title": "9. Circuit Breaker Open Events",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 60,
+                "metrics": [
+                  ["${MetricNamespace}", "CircuitBreakerOpenCount", {"label": "Breaker OPEN Events"}]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 18,
+              "y": 12,
+              "width": 6,
+              "height": 6,
+              "properties": {
+                "title": "10. Thumbs Up vs Thumbs Down Feedback",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 3600,
+                "metrics": [
+                  ["${MetricNamespace}", "FeedbackUpCount", {"id": "up", "label": "Thumbs Up"}],
+                  ["${MetricNamespace}", "FeedbackDownCount", {"id": "down", "label": "Thumbs Down"}],
+                  [{"expression": "IF((FILL(up,0) + FILL(down,0)) > 0, 100 * FILL(up,0) / (FILL(up,0) + FILL(down,0)), 0)", "id": "pos_pct", "label": "Positive Feedback %"}]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  AlertTopicArn:
+    Description: SNS topic ARN receiving CloudWatch operational & rollback alarms.
+    Value: !Ref AlertTopic
+  OperationsDashboardName:
+    Description: CloudWatch dashboard name for CommerceAI operations.
+    Value: !Ref OperationsDashboard
+  MetricNamespaceOutput:
+    Description: CloudWatch custom metric namespace configured by MetricFilters.
+    Value: !Ref MetricNamespace

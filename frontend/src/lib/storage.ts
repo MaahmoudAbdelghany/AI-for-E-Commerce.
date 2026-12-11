@@ -260,6 +260,9 @@ function sanitizeMessages(raw: unknown): ChatMessageItem[] {
     if (isFiniteNumber(item.offerCount)) {
       sanitized.offerCount = item.offerCount;
     }
+    if (item.feedback === "up" || item.feedback === "down") {
+      sanitized.feedback = item.feedback;
+    }
     result.push(sanitized);
   }
   return result;

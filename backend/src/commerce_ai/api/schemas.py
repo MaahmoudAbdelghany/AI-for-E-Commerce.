@@ -1,5 +1,6 @@
 """Strict Pydantic v2 REST request, response, and error contracts."""
 
+import re
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -10,6 +11,7 @@ from commerce_ai.domain.models import (
     CatalogSourceMode,
     CountryCode,
     CurrencyCode,
+    FeedbackRating,
     RankedOffer,
     RankingResult,
     SearchIntent,
@@ -19,6 +21,8 @@ from commerce_ai.domain.models import (
     TurnStatus,
     TurnTelemetry,
 )
+
+_FEEDBACK_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z", re.ASCII)
 
 
 def _has_control_or_bidi_chars(value: str) -> bool:
@@ -205,3 +209,35 @@ class StreamSummaryEvent(BaseModel):
     status: TurnStatus
     used_template_summary: bool = False
     degraded_reason: str | None = None
+
+
+class FeedbackRequest(BaseModel):
+    """Strict thumbs feedback payload bound to request_id (zero free text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:-]{1,128}$",
+    )
+    rating: FeedbackRating
+    country: CountryCode = CountryCode.EG
+    language: Literal["ar", "en"] | None = None
+
+    @field_validator("request_id")
+    @classmethod
+    def _validate_request_id(cls, value: str) -> str:
+        if _FEEDBACK_REQUEST_ID_RE.fullmatch(value) is None:
+            raise ValueError("request_id must match ^[A-Za-z0-9._:-]{1,128}$")
+        return value
+
+
+class FeedbackResponse(BaseModel):
+    """Confirmation envelope returned after recording session-bound thumbs feedback."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    rating: FeedbackRating
+    status: Literal["recorded"] = "recorded"

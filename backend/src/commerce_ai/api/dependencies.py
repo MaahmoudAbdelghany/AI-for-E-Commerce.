@@ -9,11 +9,13 @@ from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.session_tokens import SessionTokenSigner
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.ports import (
+    CacheStore,
     CatalogProvider,
     DailyQuotaStore,
     SpendLedger,
     TelemetryTracer,
 )
+from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 
 def get_settings(request: Request) -> AppSettings:
@@ -70,6 +72,36 @@ def get_spend_ledger(request: Request) -> SpendLedger:
     if spend_ledger is None:
         raise RuntimeError("SpendLedger is not initialized on app.state")
     return cast(SpendLedger, spend_ledger)
+
+
+def get_feedback_store(request: Request) -> CacheStore:
+    """Return shared CacheStore or app-owned in-memory feedback binding store fallback."""
+    cache_store = getattr(request.app.state, "cache_store", None)
+    if cache_store is not None:
+        return cast(CacheStore, cache_store)
+    feedback_store = getattr(request.app.state, "feedback_store", None)
+    if feedback_store is not None:
+        return cast(CacheStore, feedback_store)
+    raise RuntimeError("Feedback store is not initialized on app.state")
+
+
+def get_optional_feedback_store(request: Request) -> CacheStore | None:
+    """Return active feedback binding store when initialized on app.state, else None."""
+    cache_store = getattr(request.app.state, "cache_store", None)
+    if cache_store is not None:
+        return cast(CacheStore, cache_store)
+    feedback_store = getattr(request.app.state, "feedback_store", None)
+    if feedback_store is not None:
+        return cast(CacheStore, feedback_store)
+    return None
+
+
+def get_optional_circuit_breakers(request: Request) -> CircuitBreakerRegistry | None:
+    """Return CircuitBreakerRegistry on app.state when initialized, else None."""
+    breakers = getattr(request.app.state, "circuit_breakers", None)
+    if isinstance(breakers, CircuitBreakerRegistry):
+        return breakers
+    return None
 
 
 def get_request_id(request: Request) -> str:

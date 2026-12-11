@@ -51,7 +51,7 @@
 **Goal**: Reduce peak latency and unit cost via multi-layer caching, freshness controls, and progressive SSE streaming; add observability dashboards, alerts, thumbs feedback, and a weekly live eval gate; and prepare sale-day scaling and offline load testing.
 
 - [x] **Feature 6.1**: L2 post-guardrail response cache, L3 provider prompt caching, version-in-key invalidation (`PROMPT_VERSION`, `SCORING_VERSION`, `catalog_version`), `SALE_MODE` TTL (`30 min` → `10 min`) + visible "last updated" on cards, and `POST /api/v1/chat/stream` SSE progressive rendering (`intent` → `offers` → `summary` → `done`/`error`) (`G6`, `G7`, `G8`)
-- [ ] **Feature 6.2**: Thumbs 👍/👎 feedback (`POST /api/v1/feedback` logged to `Langfuse` trace score + `structlog`, no new DB table/migrations), `CloudWatch` dashboard & five alert templates + rollback trigger runbook, and scheduled + manual weekly live eval `GitHub Actions` workflow (skips gracefully when secrets are absent, capped case count per run, `>= 90%` gate) (`G9`, `G10` — *Sensitive Area*)
+- [x] **Feature 6.2**: Thumbs 👍/👎 feedback (`POST /api/v1/feedback` logged to `Langfuse` trace score + `structlog`, no new DB table/migrations), `CloudWatch` dashboard & five alert templates + rollback trigger runbook, and scheduled + manual weekly live eval `GitHub Actions` workflow (skips gracefully when secrets are absent, capped case count per run, `>= 90%` gate) (`G9`, `G10` — *Sensitive Area*)
 - [ ] **Feature 6.3**: `Redis` distributed single-flight locking, configurable autoscaling templates (`99.9%` GA target min `2–10` / Multi-AZ; `99.5%` closed-beta default min `1`), pre-sale L1 cache warming script, and local mock-provider `120 req/s` load test script (`k6` or `Locust`) (`G11`)
 
 ---

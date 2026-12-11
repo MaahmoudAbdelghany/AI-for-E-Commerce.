@@ -5,6 +5,8 @@ import {
   type ChatStreamEvent,
   type CountryCode,
   type ErrorResponse,
+  type FeedbackRequest,
+  type FeedbackResponse,
   type HealthResponse,
   type MarketsResponse,
   type SearchRequest,
@@ -499,6 +501,18 @@ export async function resetMarketSession(
   return requestJson<{ ok: boolean; country: CountryCode }>(`${base}/api/v1/session-reset`, {
     method: "POST",
     body: JSON.stringify({ country }),
+    signal,
+  });
+}
+
+export async function sendFeedback(
+  payload: FeedbackRequest,
+  signal?: AbortSignal,
+): Promise<FeedbackResponse> {
+  const base = resolveApiBaseUrl();
+  return requestJson<FeedbackResponse>(`${base}/api/v1/feedback`, {
+    method: "POST",
+    body: JSON.stringify(payload),
     signal,
   });
 }

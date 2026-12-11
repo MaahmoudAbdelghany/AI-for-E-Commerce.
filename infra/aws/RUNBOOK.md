@@ -254,3 +254,78 @@ Per `INV-02`, zero domain, ranking, or agent modules import proprietary AWS SDKs
 
 - **Orchestrators**: Deploy to `kubeadm`, `Rancher`, `OpenShift`, or single-host Docker Compose/Podman using the same environment variables (`DATABASE_URL`, `REDIS_URL`, `BACKEND_API_URL`, `TRUSTED_PROXY_CIDRS`, `TRUST_PROXY_HEADERS`).
 - **Private Data & Local LLMs**: Point `DATABASE_URL` and `REDIS_URL` to internal enterprise clusters and configure `LLM_PRIMARY_MODEL` against an internal OpenAI-compatible inference server (`vLLM` or `Ollama`) without changing application code.
+
+---
+
+## 9. Observability Stack Deployment (CloudWatch Dashboards, Alarms & SNS)
+
+Deploy the zero-IAM observability stack (`infra/aws/observability/cloudformation-observability.yaml`) in the same AWS region as your backend logs (`eu-central-1` for App Runner or `me-central-1` for ECS Fargate):
+
+1. **Validate the template offline/pre-deploy**:
+   ```bash
+   aws cloudformation validate-template \
+     --template-body file://infra/aws/observability/cloudformation-observability.yaml
+   ```
+2. **Deploy against the backend CloudWatch Log Group**:
+   ```bash
+   aws cloudformation deploy \
+     --region me-central-1 \
+     --stack-name commerce-ai-prod-observability \
+     --template-file infra/aws/observability/cloudformation-observability.yaml \
+     --parameter-overrides \
+       ProjectName=commerce-ai \
+       Environment=prod \
+       BackendLogGroupName=/ecs/commerce-ai-prod-backend \
+       MetricNamespace=CommerceAI/Production \
+       DailySpendCapUsd=5.0 \
+       MinTurnsForRatioAlarms=20 \
+       AlarmEmail=ops@example.com
+   ```
+   Confirm the SNS email subscription link on `AlertTopic` delivered to `AlarmEmail` (or leave `AlarmEmail=""` and subscribe Slack/PagerDuty HTTPS endpoints post-deploy).
+3. **10 Dashboard Widgets (`OperationsDashboard`)**: Requests/min, P50/P95 Latency, Cache Hit Rate %, Intent Tier Mix (`tier0`/`tier1`/`tier2`), LLM Primary vs Fallback Rate %, Daily Spend % of Cap, Degraded Response Rate %, Off-topic & Refusal Counts, Circuit Breaker Open Events, and Thumbs Up vs Down Feedback.
+4. **7 Configured Alarms (`TreatMissingData: notBreaching`)**:
+   - `LatencyP95HighAlarm`: P95 turn latency > 3000 ms for 2 consecutive 5-minute windows (`Period: 300`, `EvaluationPeriods: 2`).
+   - `DegradedRateHighAlarm`: Degraded turn rate > 5% over 15 minutes (`Period: 900`, volume-guarded by `MinTurnsForRatioAlarms`).
+   - `CacheHitRatioLowAlarm`: L1+L2 catalog cache hit ratio < 40% over 1 hour (`Period: 3600`, volume-guarded by `MinTurnsForRatioAlarms`).
+   - `DailySpendHighAlarm`: Daily USD spend > 80% of `DailySpendCapUsd` over 24 hours (`Period: 86400`).
+   - `CircuitBreakerOpenAlarm`: Any circuit breaker transitions to `OPEN` (`>= 1` within `Period: 60`).
+   - `RollbackTriggerLatencyAlarm`: Rollback trigger when P95 latency > 4000 ms within 5 minutes.
+   - `RollbackTriggerDegradedAlarm`: Rollback trigger when degraded rate > 10% within 5 minutes.
+
+---
+
+## 10. Gradual Rollout & Post-Deploy Rollback Criteria
+
+- **Gradual Rollout**:
+  - Ship backend/frontend container digests tagged by immutable commit SHA first to `staging`, confirm health (`/api/health`), SSE streaming, and dashboard green baselines, then promote the identical image digest to `prod` and monitor the first **30 minutes** closely on `OperationsDashboard`.
+- **Automatic Operator Rollback Trigger (within 30 minutes of deploy)**:
+  - Roll back **immediately** if either rollback alarm fires (`RollbackTriggerLatencyAlarm`: **P95 > 4s** OR `RollbackTriggerDegradedAlarm`: **degraded rate > 10%**) within 30 minutes of deployment:
+    - **App Runner (`eu-central-1`)**: re-deploy the previous immutable commit SHA tag via `aws apprunner update-service` or `aws cloudformation deploy`.
+    - **ECS Fargate (`me-central-1`)**: run `aws ecs update-service ... --task-definition commerce-ai-prod-backend:<PREVIOUS_REVISION> --force-new-deployment`.
+
+---
+
+## 11. Weekly Live Eval Gate (`.github/workflows/live-evals.yml`)
+
+- Runs automatically every **Monday (`06:00 UTC`)** or manually via GitHub Actions **`workflow_dispatch`** (optional inputs `max_cases <= 20` and `max_cost_usd`).
+- Exercises up to 20 curated golden scenarios in two sequential live LLM passes (**Gemini primary-only**, then **Groq primary-only**) against real **Serper** search results (`CATALOG_MODE=serper`, `LLM_MODE=live`) under a hard cumulative spend cap.
+- Required GitHub Actions repository secrets: `GEMINI_API_KEY`, `GROQ_API_KEY`, `SERPER_API_KEY` (if all required secrets are absent, the workflow exits green with a `::notice::` annotation without hitting external APIs).
+- Every weekly run uploads JSON + Markdown eval artifacts stamped with `PROMPT_VERSION`, `SCORING_VERSION`, `catalog_version`, per-provider pass rates (`>= 90%`), `hallucination_rate == 0`, `anti_accessory_compliance_rate == 100%`, `safety_compliance_rate == 100%`, and `max_llm_calls_per_turn <= 2` (`$GITHUB_STEP_SUMMARY`).
+
+---
+
+## 12. Weekly Thumbs-Down Review Loop (Langfuse + CloudWatch Logs Insights)
+
+Every Monday alongside live evals, review negative shopper feedback from the prior 7 days and promote validated edge cases into `backend/tests/evals/golden_dataset.json`:
+
+1. **Query Langfuse**: filter traces where `score.name = "user_feedback"` and `value = 0` (`rating = "down"`) to inspect prompt version, scoring version, intent classification, retrieved offers, and model latency/fallback state (never store raw unhashed session tokens).
+2. **Correlate via CloudWatch Logs Insights** on `BackendLogGroupName`:
+   ```sql
+   fields @timestamp, request_id, session_hash, rating
+   | filter event = "feedback_recorded" and rating = "down"
+   | sort @timestamp desc
+   | limit 100
+   ```
+   Then join `request_id` against `event = "chat_turn_completed"` to inspect `tier`, `llm_provider`, `cache_layer`, `degraded_reason`, and `scope`.
+3. **Curate New Golden Cases**: anonymize the shopping pattern, add a deterministic test scenario to `backend/tests/evals/golden_dataset.json`, and verify CI golden evals stay green before merging.
+
