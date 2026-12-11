@@ -8,6 +8,8 @@ description: Default Spec-Driven Development workflow for any project, working o
 Rules: read `.agents/skills/sdd-conventions/SKILL.md` (CONV) and the project's `spec/sdd-profile.md` (PROFILE) first. This skill orchestrates the other skills; it doesn't replace their rules.
 
 > **Golden rule:** after every step, 🛑 STOP and wait for an explicit approval word (CONV §5). Questions or change requests are not approval: apply them (spec first), re-present, wait. Never chain two steps in one turn.
+>
+> **Fresh-conversation handoff (context window hygiene):** When the user replies with an approval word at `STOP 1`–`STOP 4` to advance to the next step, complete any quick local commit required by that stop (e.g., `STOP 1` → `docs(spec): add Phase N specs`), then **start a new Antigravity conversation** for the next step using the built-in `conversations` skill (`CreateConversation` with `projectId: "$ANTIGRAVITY_PROJECT_ID"`, a clear `title` like `Phase <N> — Step <K> (<Name>)`, and a self-contained initial `prompt` listing the workspace, branch, recent commits, exact files on disk to read, target step, and next STOP gate). Reply in the current thread with `[<title>](conversation://<new-id>)` and stop. (If `ConversationService` is unavailable, give the user a ready-to-paste handoff prompt instead.)
 
 ```mermaid
 flowchart TD
