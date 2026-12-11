@@ -2,13 +2,15 @@
 
 import logging
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+from commerce_ai.agent.prompts import PROMPT_VERSION
 from commerce_ai.api.dependencies import (
     get_catalog_provider,
     get_daily_quota_store,
@@ -33,7 +35,10 @@ from commerce_ai.api.schemas import (
     SearchResponse,
 )
 from commerce_ai.api.session_tokens import SessionTokenSigner
+from commerce_ai.api.sse import stream_chat_turn_sse
+from commerce_ai.api.turn_logging import emit_chat_turn_completed_log
 from commerce_ai.config.markets import MARKET_REGISTRY
+from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import CountryCode, SearchIntent, SearchTraceRecord, StoreId
 from commerce_ai.domain.ports import (
@@ -159,25 +164,24 @@ def _daily_quota_exceeded_response(
     )
 
 
-@router.post(
-    "/api/v1/chat",
-    response_model=ChatResponse,
-    tags=["chat"],
-    summary="Execute one bounded conversational shopping turn",
-    responses=_CHAT_RESPONSES,
-)
-async def chat_turn(
+@dataclass(frozen=True, slots=True)
+class _AuthorizedChatGate:
+    session_id: str
+    signed_token: str
+    spend_cap_mode: bool
+    spend_cap_reason: str | None
+
+
+async def _authorize_chat_turn(
+    *,
     request: Request,
-    response: Response,
     payload: ChatRequest,
-    settings: Annotated[AppSettings, Depends(get_settings)],
-    workflow: Annotated[ShoppingAssistantWorkflow, Depends(get_workflow)],
-    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
-    daily_quota_store: Annotated[DailyQuotaStore, Depends(get_daily_quota_store)],
-    spend_ledger: Annotated[SpendLedger, Depends(get_spend_ledger)],
-    request_id: Annotated[str, Depends(get_request_id)],
-) -> ChatResponse | JSONResponse:
-    """Authenticate signed X-Session-Token, enforce quotas/spend cap, and run turn workflow."""
+    settings: AppSettings,
+    session_signer: SessionTokenSigner,
+    daily_quota_store: DailyQuotaStore,
+    spend_ledger: SpendLedger,
+    request_id: str,
+) -> _AuthorizedChatGate | JSONResponse:
     error_language = _resolve_error_language(payload.language, payload.message)
     raw_token = request.headers.get("x-session-token")
     if raw_token is not None:
@@ -235,18 +239,20 @@ async def chat_turn(
             spend_cap_mode = True
             spend_cap_reason = spend_check.reason or "spend_cap_exceeded"
 
-    turn_result = await workflow.run_turn(
-        message=payload.message,
+    return _AuthorizedChatGate(
         session_id=session_id,
-        default_country=payload.country,
-        store_override=payload.store,
-        max_budget_override=payload.max_budget,
-        language_hint=payload.language,
-        request_id=request_id,
+        signed_token=signed_token,
         spend_cap_mode=spend_cap_mode,
         spend_cap_reason=spend_cap_reason,
     )
 
+
+async def _record_turn_spend(
+    turn_result: Any,
+    *,
+    settings: AppSettings,
+    spend_ledger: SpendLedger,
+) -> None:
     if turn_result.cost is not None:
         turn_cost_usd = turn_result.cost.total_cost_usd
     else:
@@ -260,9 +266,69 @@ async def chat_turn(
     if turn_cost_usd > Decimal("0"):
         await spend_ledger.record_spend(turn_cost_usd)
 
-    response.headers["X-Session-Token"] = signed_token
-    if spend_cap_mode:
+
+@router.post(
+    "/api/v1/chat",
+    response_model=ChatResponse,
+    tags=["chat"],
+    summary="Execute one bounded conversational shopping turn",
+    responses=_CHAT_RESPONSES,
+)
+async def chat_turn(
+    request: Request,
+    response: Response,
+    payload: ChatRequest,
+    settings: Annotated[AppSettings, Depends(get_settings)],
+    workflow: Annotated[ShoppingAssistantWorkflow, Depends(get_workflow)],
+    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
+    daily_quota_store: Annotated[DailyQuotaStore, Depends(get_daily_quota_store)],
+    spend_ledger: Annotated[SpendLedger, Depends(get_spend_ledger)],
+    request_id: Annotated[str, Depends(get_request_id)],
+) -> ChatResponse | JSONResponse:
+    """Authenticate signed X-Session-Token, enforce quotas/spend cap, and run turn workflow."""
+    gate = await _authorize_chat_turn(
+        request=request,
+        payload=payload,
+        settings=settings,
+        session_signer=session_signer,
+        daily_quota_store=daily_quota_store,
+        spend_ledger=spend_ledger,
+        request_id=request_id,
+    )
+    if isinstance(gate, JSONResponse):
+        return gate
+
+    turn_result = await workflow.run_turn(
+        message=payload.message,
+        session_id=gate.session_id,
+        default_country=payload.country,
+        store_override=payload.store,
+        max_budget_override=payload.max_budget,
+        language_hint=payload.language,
+        request_id=request_id,
+        spend_cap_mode=gate.spend_cap_mode,
+        spend_cap_reason=gate.spend_cap_reason,
+    )
+
+    await _record_turn_spend(
+        turn_result,
+        settings=settings,
+        spend_ledger=spend_ledger,
+    )
+
+    response.headers["X-Session-Token"] = gate.signed_token
+    if gate.spend_cap_mode:
         response.headers["X-Degraded-Mode"] = "spend_cap"
+
+    emit_chat_turn_completed_log(
+        endpoint="chat",
+        cache_layer=turn_result.telemetry.cache_layer,
+        prompt_version=PROMPT_VERSION,
+        scoring_version=SCORING_VERSION,
+        catalog_version=settings.catalog_version,
+        latency_ms=turn_result.telemetry.latency_ms,
+        request_id=request_id,
+    )
 
     return ChatResponse(
         status=turn_result.status,
@@ -273,6 +339,71 @@ async def chat_turn(
         ranking_result=turn_result.ranking_result,
         telemetry=turn_result.telemetry,
         request_id=request_id,
+    )
+
+
+@router.post(
+    "/api/v1/chat/stream",
+    tags=["chat"],
+    summary="Execute one bounded conversational shopping turn over Server-Sent Events",
+    responses={
+        **_CHAT_RESPONSES,
+        200: {"content": {"text/event-stream": {}}, "description": "UTF-8 SSE stream"},
+    },
+)
+async def chat_turn_stream(
+    request: Request,
+    payload: ChatRequest,
+    settings: Annotated[AppSettings, Depends(get_settings)],
+    workflow: Annotated[ShoppingAssistantWorkflow, Depends(get_workflow)],
+    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
+    daily_quota_store: Annotated[DailyQuotaStore, Depends(get_daily_quota_store)],
+    spend_ledger: Annotated[SpendLedger, Depends(get_spend_ledger)],
+    request_id: Annotated[str, Depends(get_request_id)],
+) -> Response:
+    """Apply the identical chat gate, then stream intent -> offers -> summary -> done SSE."""
+    gate = await _authorize_chat_turn(
+        request=request,
+        payload=payload,
+        settings=settings,
+        session_signer=session_signer,
+        daily_quota_store=daily_quota_store,
+        spend_ledger=spend_ledger,
+        request_id=request_id,
+    )
+    if isinstance(gate, JSONResponse):
+        return gate
+
+    headers: dict[str, str] = {
+        "X-Session-Token": gate.signed_token,
+        "X-Request-ID": request_id,
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+    }
+    if gate.spend_cap_mode:
+        headers["X-Degraded-Mode"] = "spend_cap"
+
+    async def _record_once(turn_result: Any) -> None:
+        await _record_turn_spend(
+            turn_result,
+            settings=settings,
+            spend_ledger=spend_ledger,
+        )
+
+    stream_iter = stream_chat_turn_sse(
+        payload=payload,
+        session_id=gate.session_id,
+        request_id=request_id,
+        spend_cap_mode=gate.spend_cap_mode,
+        spend_cap_reason=gate.spend_cap_reason,
+        settings=settings,
+        workflow=workflow,
+        record_spend_fn=_record_once,
+    )
+    return StreamingResponse(
+        stream_iter,
+        media_type="text/event-stream; charset=utf-8",
+        headers=headers,
     )
 
 

@@ -148,6 +148,7 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
             "input": 420,
             "output": 55,
             "total": 475,
+            "cached_input_tokens": 0,
             "unit": "TOKENS",
         }
         assert chat_events[3]["body"]["metadata"]["catalog_called"] is True
@@ -270,6 +271,7 @@ def test_public_rest_schemas_unchanged_contract() -> None:
         "catalog_called",
         "catalog_cache_hit",
         "catalog_source_mode",
+        "cache_layer",
         "used_rule_intent_fallback",
         "used_template_summary",
         "degraded_reason",

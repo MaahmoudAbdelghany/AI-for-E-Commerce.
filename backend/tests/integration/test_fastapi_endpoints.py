@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from decimal import Decimal
@@ -809,3 +810,73 @@ async def test_lifespan_db_fallback_and_500_error_masking(
         wf_body = ChatResponse.model_validate(wf_res.json())
         assert wf_body.reply == "injected workflow reply"
         assert custom_wf.calls == 1
+
+
+async def test_chat_endpoint_emits_structured_turn_log_and_uses_l2_response_cache(
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """T2.9 — /api/v1/chat emits one chat_turn_completed log and hits L2 via create_app."""
+    settings = _make_settings(
+        f"sqlite+aiosqlite:///{tmp_path / 'chat_l2.db'}",
+        explain_mode="template",
+    )
+    app = create_app(settings)
+    caplog.set_level(logging.INFO)
+    secret_marker = "sk-FakeSecretToken99999"
+    user_query = f"Anker earbuds in Egypt {secret_marker}"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        caplog.clear()
+        res1 = await client.post(
+            "/api/v1/chat",
+            json={"message": "Anker earbuds in Egypt", "country": "EG"},
+            headers={"X-Request-ID": "req-rest-log-1"},
+        )
+        assert res1.status_code == 200
+        body1 = ChatResponse.model_validate(res1.json())
+        assert body1.telemetry.cache_layer == "miss"
+
+        res2 = await client.post(
+            "/api/v1/chat",
+            json={"message": "Anker earbuds in Egypt", "country": "EG"},
+            headers={"X-Request-ID": "req-rest-log-2"},
+        )
+        assert res2.status_code == 200
+        body2 = ChatResponse.model_validate(res2.json())
+        assert body2.telemetry.cache_layer == "l2"
+        assert body2.top_offers == body1.top_offers
+
+        # Verify raw query text doesn't appear in chat_turn_completed event.
+        _ = user_query
+
+    turn_logs: list[dict[str, Any]] = []
+    for record in caplog.records:
+        if isinstance(record.msg, dict) and record.msg.get("event") == "chat_turn_completed":
+            turn_logs.append(record.msg)
+        elif "chat_turn_completed" in record.getMessage():
+            try:
+                parsed = json.loads(record.getMessage())
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("event") == "chat_turn_completed":
+                turn_logs.append(parsed)
+
+    assert len(turn_logs) == 2
+    assert turn_logs[0]["endpoint"] == "chat"
+    assert turn_logs[0]["cache_layer"] == "miss"
+    assert turn_logs[0]["prompt_version"] == "1"
+    assert turn_logs[0]["scoring_version"] == "1"
+    assert turn_logs[0]["catalog_version"] == "1"
+    assert turn_logs[0]["request_id"] == "req-rest-log-1"
+    assert isinstance(turn_logs[0]["latency_ms"], float)
+    assert turn_logs[1]["endpoint"] == "chat"
+    assert turn_logs[1]["cache_layer"] == "l2"
+    assert turn_logs[1]["request_id"] == "req-rest-log-2"
+    for entry in turn_logs:
+        raw = json.dumps(entry)
+        assert "Anker earbuds" not in raw
+        assert "session_id" not in entry

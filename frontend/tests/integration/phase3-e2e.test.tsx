@@ -374,9 +374,11 @@ function renderFullApp() {
 
 describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips)", () => {
   const originalBackendUrl = process.env.BACKEND_API_URL;
+  const originalChatStreaming = process.env.NEXT_PUBLIC_CHAT_STREAMING;
 
   beforeEach(() => {
     process.env.BACKEND_API_URL = UPSTREAM_BASE;
+    process.env.NEXT_PUBLIC_CHAT_STREAMING = "false";
   });
 
   afterEach(() => {
@@ -384,6 +386,11 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
       delete process.env.BACKEND_API_URL;
     } else {
       process.env.BACKEND_API_URL = originalBackendUrl;
+    }
+    if (originalChatStreaming === undefined) {
+      delete process.env.NEXT_PUBLIC_CHAT_STREAMING;
+    } else {
+      process.env.NEXT_PUBLIC_CHAT_STREAMING = originalChatStreaming;
     }
     vi.unstubAllGlobals();
     vi.clearAllMocks();

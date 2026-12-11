@@ -3,13 +3,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useShopSession } from "@/context/ShopSessionContext";
-import { ApiClientError, extractDegradedMode, searchOffers, sendChatTurn } from "@/lib/api";
+import {
+  ApiClientError,
+  extractDegradedMode,
+  searchOffers,
+  streamChatTurn,
+} from "@/lib/api";
 import {
   MAX_SEARCH_QUERY_LENGTH,
   type ActiveComparisonState,
   type ChatMessageItem,
   type ChatResponse,
   type CountryCode,
+  type RankedOffer,
+  type RankingResult,
   type WorkspaceMode,
 } from "@/lib/contracts";
 import { validateBudgetInput } from "@/lib/format";
@@ -55,6 +62,15 @@ interface WorkspaceErrorState {
   message?: string | null;
   retriable: boolean;
   retryDescriptor: RetryDescriptor;
+}
+
+interface StreamingTurnPreview {
+  country: CountryCode;
+  statusMessage: string;
+  queryLabel?: string;
+  offers?: RankedOffer[];
+  rankingResult?: RankingResult | null;
+  reply?: string;
 }
 
 function hasControlOrBidiChars(value: string): boolean {
@@ -110,6 +126,7 @@ export function ShoppingWorkspace() {
   const [includeAccessories, setIncludeAccessories] = useState<boolean>(false);
   const [composerError, setComposerError] = useState<ComposerErrorCode | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [streamingPreview, setStreamingPreview] = useState<StreamingTurnPreview | null>(null);
   const [activeError, setActiveError] = useState<WorkspaceErrorState | null>(null);
   const [turnBannerByCountry, setTurnBannerByCountry] = useState<
     Partial<
@@ -147,6 +164,7 @@ export function ShoppingWorkspace() {
       inFlightControllerRef.current = null;
     }
     setIsSubmitting(false);
+    setStreamingPreview(null);
     setActiveError(null);
     setComposerError(null);
 
@@ -423,17 +441,62 @@ export function ShoppingWorkspace() {
       inFlightControllerRef.current = controller;
       inFlightRef.current = true;
       setIsSubmitting(true);
+      setStreamingPreview(null);
       setComposerError(null);
       setActiveError(null);
 
       try {
-        const response = await sendChatTurn(
+        const response = await streamChatTurn(
           {
             message: trimmed,
             country: targetCountry,
             store,
             ...(budgetCheck.normalized !== null ? { max_budget: budgetCheck.normalized } : {}),
             language,
+          },
+          {
+            onEvent: (streamEvent) => {
+              if (requestEpoch !== requestEpochRef.current || targetCountry !== countryRef.current) {
+                return;
+              }
+              if (streamEvent.event === "intent") {
+                setStreamingPreview({
+                  country: targetCountry,
+                  statusMessage: t.workspace.streamingProgressIntent,
+                  ...(streamEvent.data.intent?.query
+                    ? { queryLabel: streamEvent.data.intent.query }
+                    : {}),
+                });
+              } else if (streamEvent.event === "offers") {
+                const hasOfferPayload =
+                  streamEvent.data.top_offers.length > 0 ||
+                  streamEvent.data.ranking_result !== null;
+                setStreamingPreview((prev) => ({
+                  country: targetCountry,
+                  statusMessage: t.workspace.streamingProgressOffers,
+                  ...(prev?.queryLabel ? { queryLabel: prev.queryLabel } : {}),
+                  ...(hasOfferPayload
+                    ? {
+                        offers: streamEvent.data.top_offers,
+                        rankingResult: streamEvent.data.ranking_result,
+                      }
+                    : prev?.offers !== undefined
+                      ? { offers: prev.offers, rankingResult: prev.rankingResult }
+                      : {}),
+                  ...(prev?.reply !== undefined ? { reply: prev.reply } : {}),
+                }));
+              } else if (streamEvent.event === "summary") {
+                setStreamingPreview((prev) => ({
+                  country: targetCountry,
+                  statusMessage: prev?.statusMessage ?? t.workspace.streamingProgressOffers,
+                  ...(prev?.queryLabel ? { queryLabel: prev.queryLabel } : {}),
+                  ...(prev?.offers !== undefined
+                    ? { offers: prev.offers, rankingResult: prev.rankingResult }
+                    : {}),
+                  reply: streamEvent.data.reply,
+                }));
+              }
+            },
           },
           controller.signal,
         );
@@ -442,6 +505,7 @@ export function ShoppingWorkspace() {
           return;
         }
 
+        setStreamingPreview(null);
         if (options.clearComposer || response.status === "refused") {
           setChatInput("");
         }
@@ -451,6 +515,7 @@ export function ShoppingWorkspace() {
         if (requestEpoch !== requestEpochRef.current || targetCountry !== countryRef.current) {
           return;
         }
+        setStreamingPreview(null);
         if (
           err instanceof ApiClientError &&
           (err.status === 401 || err.errorCode === "invalid_session_token")
@@ -473,6 +538,7 @@ export function ShoppingWorkspace() {
           inFlightRef.current = false;
           inFlightControllerRef.current = null;
           setIsSubmitting(false);
+          setStreamingPreview(null);
         }
       }
     },
@@ -482,6 +548,8 @@ export function ShoppingWorkspace() {
       mapApiError,
       mapChatResponseToTurn,
       store,
+      t.workspace.streamingProgressIntent,
+      t.workspace.streamingProgressOffers,
       validateBudgetBeforeSubmit,
     ],
   );
@@ -612,17 +680,26 @@ export function ShoppingWorkspace() {
   );
 
   const activeComparison = activeMarketSession.activeComparison;
-  const activeOffers = activeComparison?.rankedOffers ?? [];
+  const isStreamingForCountry = streamingPreview?.country === country;
+  const previewOffers = isStreamingForCountry ? streamingPreview.offers : undefined;
+  const activeOffers = previewOffers ?? activeComparison?.rankedOffers ?? [];
+  const comparisonQueryLabel =
+    isStreamingForCountry && streamingPreview.queryLabel
+      ? streamingPreview.queryLabel
+      : activeComparison?.queryLabel;
+  const hasActiveComparisonPanel = activeComparison !== null || previewOffers !== undefined;
   const canCompareSaved = activeMarketSession.hasActiveSession && activeOffers.length >= 2;
   const activeTurnBanner = turnBannerByCountry[country];
 
   const showPartialBanner =
+    !isStreamingForCountry &&
     activeComparison !== null &&
     activeOffers.length > 0 &&
     activeOffers.length < 3 &&
     activeComparison.rankingResult?.degraded_fewer_than_k === true;
 
-  const showNoResultsBanner = activeComparison !== null && activeOffers.length === 0;
+  const showNoResultsBanner =
+    !isStreamingForCountry && activeComparison !== null && activeOffers.length === 0;
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
@@ -692,6 +769,10 @@ export function ShoppingWorkspace() {
               messages={activeMarketSession.messages}
               isLoading={isSubmitting}
               t={t}
+              streamingStatusMessage={
+                isStreamingForCountry ? streamingPreview.statusMessage : null
+              }
+              streamingReply={isStreamingForCountry ? (streamingPreview.reply ?? null) : null}
             />
           </>
         )}
@@ -760,8 +841,8 @@ export function ShoppingWorkspace() {
           rankedOffers={activeOffers}
           language={language}
           t={t}
-          queryLabel={activeComparison?.queryLabel}
-          hasActiveComparison={activeComparison !== null}
+          queryLabel={comparisonQueryLabel}
+          hasActiveComparison={hasActiveComparisonPanel}
         />
       </section>
     </div>

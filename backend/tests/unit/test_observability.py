@@ -22,6 +22,7 @@ from commerce_ai.adapters.observability import (
     LangfuseTracer,
     NoOpTracer,
     bind_request_id,
+    calculate_llm_call_cost,
     calculate_search_cost,
     calculate_turn_cost,
     clear_request_context,
@@ -378,6 +379,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
         assert gen0["traceId"] == "req-obs-001"
         assert gen0["name"] == "intent_extraction"
         assert gen0["usage"]["input"] == 450
+        assert gen0["usage"]["cached_input_tokens"] == 0
         assert gen0["usage"]["output"] == 60
         assert gen0["costDetails"]["total"] > 0
 
@@ -579,3 +581,110 @@ async def test_langfuse_outage_timeout_and_401_secret_scrubbing(
     assert pub_key not in caplog.text
     assert sec_key not in caplog.text
     assert "Langfuse" in caplog.text
+
+
+async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
+    """T1.9 — Discounted cached_input_tokens pricing and Langfuse generation usage field."""
+    # Gemini 2.5 Flash: 1000 input (800 cached @ $0.0375/1M + 200 uncached @ $0.15/1M) + 0 output
+    gem_usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="gemini",
+        model="gemini/gemini-2.5-flash",
+        input_tokens=1000,
+        cached_input_tokens=800,
+        output_tokens=100,
+    )
+    in_cost, out_cost, total_cost, is_fallback = calculate_llm_call_cost(gem_usage)
+    # 200*0.15 + 800*0.0375 = 30 + 30 = 60 -> 0.000060; output = 100*0.60/1M = 0.000060
+    assert in_cost == Decimal("0.00006")
+    assert out_cost == Decimal("0.00006")
+    assert total_cost == Decimal("0.00012")
+    assert is_fallback is False
+
+    # OpenAI gpt-4o-mini: 1000 input (600 cached @ $0.075/1M + 400 @ $0.15/1M) = 0.000105
+    oai_usage = LLMCallUsage(
+        task_name="offer_explanation",
+        provider="openai",
+        model="gpt-4o-mini",
+        input_tokens=1000,
+        cached_input_tokens=600,
+        output_tokens=0,
+    )
+    oai_in, _, _, oai_fb = calculate_llm_call_cost(oai_usage)
+    assert oai_in == Decimal("0.000105")
+    assert oai_fb is False
+
+    # Groq (cached_input_usd_per_1m=None) falls back conservatively to full input_usd_per_1m.
+    groq_usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        input_tokens=1000,
+        cached_input_tokens=900,
+        output_tokens=0,
+    )
+    groq_in, _, _, groq_fb = calculate_llm_call_cost(groq_usage)
+    assert groq_in == Decimal("0.00059")
+    assert groq_fb is False
+
+    # Clamping: cached_input_tokens > input_tokens cannot go negative or exceed standard rate.
+    clamped_usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="gemini",
+        model="gemini/gemini-2.5-flash",
+        input_tokens=200,
+        cached_input_tokens=999,
+        output_tokens=0,
+    )
+    clamped_in, _, _, _ = calculate_llm_call_cost(clamped_usage)
+    assert clamped_in == Decimal("0.0000075")
+    assert clamped_in >= Decimal("0")
+
+    # Unknown model with cached tokens uses conservative fallback rate and flags pricing_fallback.
+    unknown_usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="custom",
+        model="unknown-v1",
+        input_tokens=1000,
+        cached_input_tokens=500,
+        output_tokens=0,
+    )
+    unk_in, _, _, unk_fb = calculate_llm_call_cost(unknown_usage)
+    assert unk_in == Decimal("0.0006")
+    assert unk_fb is True
+
+    # Langfuse records nonzero cached_input_tokens cleanly on generation-create.
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"status": "ok"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-pub-1"),
+            secret_key=SecretStr("sk-lf-sec-2"),
+            host="https://cloud.langfuse.com",
+            http_client=hc,
+        )
+        await tracer.record_chat_turn(
+            _sample_turn_trace(
+                llm_calls=(gem_usage,),
+                cache_layer="miss",
+                prompt_version="1",
+                scoring_version="1",
+                catalog_version="2026-06",
+            )
+        )
+    assert len(captured) == 1
+    trace_meta = next(
+        e["body"]["metadata"] for e in captured[0]["batch"] if e["type"] == "trace-create"
+    )
+    assert trace_meta["cache_layer"] == "miss"
+    assert trace_meta["prompt_version"] == "1"
+    assert trace_meta["scoring_version"] == "1"
+    assert trace_meta["catalog_version"] == "2026-06"
+    gen = next(e["body"] for e in captured[0]["batch"] if e["type"] == "generation-create")
+    assert gen["usage"]["cached_input_tokens"] == 800
+    assert gen["usage"]["input"] == 1000
+    assert gen["costDetails"]["input"] == pytest.approx(0.00006)

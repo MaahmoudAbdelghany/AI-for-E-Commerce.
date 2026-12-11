@@ -20,7 +20,10 @@ from pydantic import SecretStr
 from commerce_ai.adapters.cache import redis_store as redis_store_module
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
-from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
+from commerce_ai.adapters.catalog.cached_provider import (
+    CachedCatalogProvider,
+    build_l1_catalog_cache_key,
+)
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.llm.gemini import GeminiLLMClient
@@ -316,7 +319,7 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
             assert f"{prefix}-noon-anker-case-trap" not in offer_ids_1
             assert f"{prefix}-amazon-anker-scalper-trap" not in offer_ids_1
             assert upstream.calls == 1
-            ttl = await fake_redis.ttl(b1.active_intent.catalog_cache_key())
+            ttl = await fake_redis.ttl(build_l1_catalog_cache_key(b1.active_intent))
             assert 0 < ttl <= 900
 
             # Turn 2: budget refinement -> cache_hit=True, Call #2 skipped (llm_calls == 1).

@@ -364,16 +364,16 @@ def _build_intent_llm_request(
         for turn in recent_turns[-6:]
     ]
     user_payload = {
-        "message": message,
         "default_country": default_country.value,
-        "prior_intent": prior_intent.model_dump(mode="json") if prior_intent else None,
-        "recent_turns": compact_history,
-        "has_saved_offers": has_saved_offers,
         "overrides": {
             "store_override": store_override.value if store_override else None,
             "max_budget_override": str(max_budget_override) if max_budget_override else None,
             "language_hint": language_hint,
         },
+        "has_saved_offers": has_saved_offers,
+        "prior_intent": prior_intent.model_dump(mode="json") if prior_intent else None,
+        "recent_turns": compact_history,
+        "message": message,
     }
     return LLMRequest(
         messages=(
@@ -526,6 +526,7 @@ async def extract_turn_intent(
         provider=response.provider,
         model=response.model,
         input_tokens=response.input_tokens,
+        cached_input_tokens=min(response.input_tokens, response.cached_input_tokens),
         output_tokens=response.output_tokens,
         latency_ms=response.latency_ms,
         used_fallback_model=response.used_fallback_model,

@@ -1,6 +1,7 @@
 """Offline integration tests for CachedCatalogProvider, cache stores, and factories."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import fakeredis.aioredis
@@ -12,7 +13,10 @@ from commerce_ai.adapters.cache import redis_store as redis_store_module
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
-from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
+from commerce_ai.adapters.catalog.cached_provider import (
+    CachedCatalogProvider,
+    build_l1_catalog_cache_key,
+)
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.config.settings import AppSettings
@@ -52,7 +56,7 @@ async def test_cached_seed_catalog_miss_then_hit() -> None:
     assert first.source_mode == CatalogSourceMode.SEED
     assert len(first.offers) >= 6
 
-    cached_json = await cache.get(intent.catalog_cache_key())
+    cached_json = await cache.get(cached.cache_key(intent))
     assert cached_json is not None
 
     second = await cached.search_offers(
@@ -118,7 +122,7 @@ async def test_cached_live_serper_with_fakeredis() -> None:
         assert len(first.offers) == 2
 
         # Verify fakeredis holds the serialized entry with TTL.
-        ttl = await fake_redis.ttl(intent.catalog_cache_key())
+        ttl = await fake_redis.ttl(provider.cache_key(intent))
         assert 0 < ttl <= 900
 
         second = await provider.search_offers(
@@ -198,7 +202,7 @@ async def test_cached_catalog_error_resilience_and_no_error_caching() -> None:
 
     with pytest.raises(CatalogProviderError):
         await cached_flaky.search_offers(intent)
-    assert await clean_cache.get(intent.catalog_cache_key()) is None
+    assert await clean_cache.get(cached_flaky.cache_key(intent)) is None
 
     recovered = await cached_flaky.search_offers(intent)
     assert flaky.calls == 2
@@ -207,8 +211,8 @@ async def test_cached_catalog_error_resilience_and_no_error_caching() -> None:
 
     # (b1) Corrupt JSON in cache degrades gracefully to underlying provider.
     corrupt_cache = InMemoryTTLCache()
-    await corrupt_cache.set(intent.catalog_cache_key(), "{not-valid-json", ttl_seconds=60)
     cached_corrupt = CachedCatalogProvider(provider=seed_provider, cache=corrupt_cache)
+    await corrupt_cache.set(cached_corrupt.cache_key(intent), "{not-valid-json", ttl_seconds=60)
     res_from_corrupt = await cached_corrupt.search_offers(intent)
     assert res_from_corrupt.cache_hit is False
     assert len(res_from_corrupt.offers) >= 6
@@ -336,7 +340,7 @@ async def test_cached_catalog_single_flight_error_cleanup() -> None:
 
     assert flaky.calls == 1
     assert all(isinstance(item, CatalogProviderError) for item in results)
-    assert await cache.get(intent.catalog_cache_key()) is None
+    assert await cache.get(cached.cache_key(intent)) is None
     assert cached._in_flight == {}
 
     recovered = await cached.search_offers(intent)
@@ -380,7 +384,7 @@ async def test_cached_catalog_all_waiter_cancellation_and_distinct_key_concurren
     await asyncio.sleep(0)
     assert flaky.calls == 1
     assert cached._in_flight == {}
-    assert await cache.get(intent_cancel.catalog_cache_key()) is None
+    assert await cache.get(cached.cache_key(intent_cancel)) is None
 
     recovered = await cached.search_offers(intent_cancel)
     assert flaky.calls == 2
@@ -416,3 +420,86 @@ async def test_cached_catalog_all_waiter_cancellation_and_distinct_key_concurren
     key_a_release.set()
     res_sa = await task_sa
     assert len(res_sa.offers) >= 1
+
+
+async def test_cached_catalog_version_isolation_and_read_freshness_guard() -> None:
+    """T1.5/T1.6/T1.7 — catalog_version namespaces L1; read freshness guard honors effective TTL."""
+    shared_cache = InMemoryTTLCache()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    # Provider returning offers with fetched_at=None gets stamped by CachedCatalogProvider.
+    seed = SeedCatalogProvider()
+
+    class _NoTimestampSpy:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            self.calls += 1
+            raw = await seed.search_offers(search_intent)
+            return raw.model_copy(
+                update={"offers": [o.model_copy(update={"fetched_at": None}) for o in raw.offers]}
+            )
+
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    now_holder = [t0]
+    spy = _NoTimestampSpy()
+
+    v1 = CachedCatalogProvider(
+        provider=spy,
+        cache=shared_cache,
+        ttl_seconds=1800,
+        catalog_version="v1",
+        utc_clock=lambda: now_holder[0],
+    )
+    assert build_l1_catalog_cache_key(intent, catalog_version="v1") == v1.cache_key(intent)
+
+    first = await v1.search_offers(intent)
+    assert first.cache_hit is False
+    assert all(o.fetched_at == t0 for o in first.offers)
+    assert spy.calls == 1
+
+    # Fresh at +500s under ttl=1800 -> hit.
+    now_holder[0] = t0 + timedelta(seconds=500)
+    hit = await v1.search_offers(intent)
+    assert hit.cache_hit is True
+    assert spy.calls == 1
+
+    # Bumping catalog_version on the same Redis/InMemory cache forces an isolated miss.
+    v2 = CachedCatalogProvider(
+        provider=spy,
+        cache=shared_cache,
+        ttl_seconds=1800,
+        catalog_version="v2",
+        utc_clock=lambda: now_holder[0],
+    )
+    miss_v2 = await v2.search_offers(intent)
+    assert miss_v2.cache_hit is False
+    assert spy.calls == 2
+
+    # Simulated SALE_MODE restart with shorter TTL=600 at +1500s rejects older entry cleanly.
+    now_holder[0] = t0 + timedelta(seconds=1500)
+    sale_v1 = CachedCatalogProvider(
+        provider=spy,
+        cache=shared_cache,
+        ttl_seconds=600,
+        catalog_version="v1",
+        utc_clock=lambda: now_holder[0],
+    )
+    assert await sale_v1.get_cached_offers(intent) is None
+    refetched = await sale_v1.search_offers(intent)
+    assert refetched.cache_hit is False
+    assert spy.calls == 3
+
+    # Factory forwards effective_cache_ttl_seconds and catalog_version.
+    settings = AppSettings(
+        _env_file=None,
+        catalog_mode="seed",
+        sale_mode=True,
+        sale_mode_cache_ttl_seconds=450,
+        catalog_version="2026-06",
+    )
+    wired = create_catalog_provider(settings, cache=shared_cache)
+    assert isinstance(wired, CachedCatalogProvider)
+    assert wired._ttl_seconds == 450
+    assert wired._catalog_version == "2026-06"

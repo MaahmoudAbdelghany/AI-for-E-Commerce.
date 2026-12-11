@@ -9,13 +9,21 @@ export interface ChatThreadProps {
   messages: ChatMessageItem[];
   isLoading: boolean;
   t: TranslationDictionary;
+  streamingStatusMessage?: string | null;
+  streamingReply?: string | null;
 }
 
 /**
  * Bilingual RTL/LTR (`dir="auto"`) chat timeline with turn metadata badges,
  * accessible loading skeleton, and jsdom-safe auto-scroll.
  */
-export function ChatThread({ messages, isLoading, t }: ChatThreadProps) {
+export function ChatThread({
+  messages,
+  isLoading,
+  t,
+  streamingStatusMessage = null,
+  streamingReply = null,
+}: ChatThreadProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -104,11 +112,22 @@ export function ChatThread({ messages, isLoading, t }: ChatThreadProps) {
           aria-live="polite"
           className="me-6 space-y-2 rounded-2xl border border-teal-200 bg-teal-50/40 p-3 text-xs text-teal-900"
         >
-          <p className="font-semibold">{t.workspace.loadingResponse}</p>
-          <div className="space-y-1.5" aria-hidden="true">
-            <div className="h-2.5 w-3/4 animate-pulse rounded bg-teal-200/70" />
-            <div className="h-2.5 w-1/2 animate-pulse rounded bg-teal-200/60" />
-          </div>
+          <p className="font-semibold">
+            {streamingStatusMessage ?? t.workspace.loadingResponse}
+          </p>
+          {streamingReply ? (
+            <p
+              dir="auto"
+              className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-900"
+            >
+              {streamingReply}
+            </p>
+          ) : (
+            <div className="space-y-1.5" aria-hidden="true">
+              <div className="h-2.5 w-3/4 animate-pulse rounded bg-teal-200/70" />
+              <div className="h-2.5 w-1/2 animate-pulse rounded bg-teal-200/60" />
+            </div>
+          )}
         </div>
       )}
 

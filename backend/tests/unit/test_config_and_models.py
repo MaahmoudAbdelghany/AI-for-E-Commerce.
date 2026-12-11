@@ -4,6 +4,7 @@ import ast
 import importlib
 import re
 import tomllib
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -259,8 +260,18 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.cors_allowed_origins == ["http://localhost:3000"]
     assert defaults.rate_limit_rpm == 60
     assert defaults.trusted_proxy_cidrs == ["127.0.0.1/32", "::1/128"]
+    assert defaults.sale_mode is False
+    assert defaults.sale_mode_cache_ttl_seconds == 600
+    assert defaults.catalog_version == "1"
+    assert defaults.response_cache_enabled is True
+    assert defaults.effective_cache_ttl_seconds == 1800
     summary = defaults.safe_summary()
     assert summary["trusted_proxy_cidrs"] == ["127.0.0.1/32", "::1/128"]
+    assert summary["sale_mode"] is False
+    assert summary["sale_mode_cache_ttl_seconds"] == 600
+    assert summary["effective_cache_ttl_seconds"] == 1800
+    assert summary["catalog_version"] == "1"
+    assert summary["response_cache_enabled"] is True
     assert summary["explain_mode"] == "template"
     assert summary["request_deadline_seconds"] == 3.0
     assert summary["llm_timeout_seconds"] == 1.2
@@ -294,6 +305,10 @@ def test_app_settings_defaults_and_env_loading(
     assert loaded.log_level == "INFO"
     assert loaded.catalog_mode == "auto"
     assert loaded.cache_ttl_seconds == 1800
+    assert loaded.sale_mode is False
+    assert loaded.sale_mode_cache_ttl_seconds == 600
+    assert loaded.catalog_version == "1"
+    assert loaded.response_cache_enabled is True
     assert loaded.serper_timeout_seconds == 1.0
     assert loaded.serper_max_retries == 1
     assert loaded.explain_mode == "template"
@@ -643,12 +658,13 @@ def test_ranking_and_catalog_result_models() -> None:
 
 
 def test_hexagonal_boundary_no_vendor_imports() -> None:
-    """T1.15 — config/, domain/, and agent/ import zero vendor or adapter packages."""
+    """T1.15/T1.18 — config/, domain/, and agent/ import zero vendor or adapter packages."""
     forbidden = {
         "httpx",
         "redis",
         "serper",
         "langfuse",
+        "structlog",
         "boto3",
         "sqlalchemy",
         "fastapi",
@@ -658,6 +674,8 @@ def test_hexagonal_boundary_no_vendor_imports() -> None:
         "google",
     }
     assert (BACKEND_DIR / "src" / "commerce_ai" / "domain" / "resilience.py").is_file()
+    assert (BACKEND_DIR / "src" / "commerce_ai" / "agent" / "response_cache.py").is_file()
+    assert (BACKEND_DIR / "src" / "commerce_ai" / "agent" / "graph.py").is_file()
     target_dirs = [
         BACKEND_DIR / "src" / "commerce_ai" / "config",
         BACKEND_DIR / "src" / "commerce_ai" / "domain",
@@ -1265,3 +1283,81 @@ def test_env_example_and_pii_exclusion() -> None:
     }
     assert set(ProductOffer.model_fields.keys()).isdisjoint(pii_and_payment_fields)
     assert set(SearchIntent.model_fields.keys()).isdisjoint(pii_and_payment_fields)
+
+
+def test_app_settings_freshness_versioning_and_product_offer_fetched_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1.2/T1.7 — Freshness settings validation and ProductOffer.fetched_at UTC rules."""
+    monkeypatch.setenv("SALE_MODE", "true  # black friday")
+    monkeypatch.setenv("SALE_MODE_CACHE_TTL_SECONDS", "600  # 10m")
+    monkeypatch.setenv("CATALOG_VERSION", "2026-04-01  # seasonal")
+    monkeypatch.setenv("RESPONSE_CACHE_ENABLED", "false  # disable l2")
+    sale_settings = AppSettings(_env_file=None)
+    assert sale_settings.sale_mode is True
+    assert sale_settings.sale_mode_cache_ttl_seconds == 600
+    assert sale_settings.effective_cache_ttl_seconds == 600
+    assert sale_settings.catalog_version == "2026-04-01"
+    assert sale_settings.response_cache_enabled is False
+
+    # Base cache_ttl_seconds lower than sale_mode_cache_ttl_seconds caps effective TTL via min().
+    capped = AppSettings(_env_file=None, cache_ttl_seconds=300, sale_mode=True)
+    assert capped.effective_cache_ttl_seconds == 300
+
+    for bad_version in ("", "bad/version", "bad version", "x" * 33):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, catalog_version=bad_version)
+
+    # ProductOffer.fetched_at defaults to None, converts aware offsets to UTC, rejects naive/epoch.
+    base_kwargs: dict[str, object] = {
+        "offer_id": "offer-utc-1",
+        "title": "Anker Soundcore R50i",
+        "price": Decimal("999.00"),
+        "currency": CurrencyCode.EGP,
+        "store": StoreId.NOON,
+        "country": CountryCode.EG,
+        "url": "https://www.noon.com/egypt-en/anker/p/",
+    }
+    offer_none = ProductOffer(**base_kwargs)  # type: ignore[arg-type]
+    assert offer_none.fetched_at is None
+
+    cairo_tz = UTC if False else datetime.fromisoformat("2026-06-01T14:30:00+02:00").tzinfo
+    aware_non_utc = datetime(2026, 6, 1, 14, 30, tzinfo=cairo_tz)
+    offer_aware = ProductOffer(**base_kwargs, fetched_at=aware_non_utc)  # type: ignore[arg-type]
+    assert offer_aware.fetched_at == datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
+    assert offer_aware.fetched_at is not None and offer_aware.fetched_at.tzinfo == UTC
+
+    offer_iso = ProductOffer(**base_kwargs, fetched_at="2026-06-01T12:30:00Z")  # type: ignore[arg-type]
+    assert offer_iso.fetched_at == datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
+    restored = ProductOffer.model_validate_json(offer_iso.model_dump_json())
+    assert restored.fetched_at == datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
+
+    for bad_ts in (
+        datetime(2026, 6, 1, 12, 30),  # naive datetime
+        "2026-06-01T12:30:00",  # naive ISO string
+        "2026-06-01",  # date-only string
+        1780317000,  # integer epoch
+        "not-a-timestamp",
+    ):
+        with pytest.raises(ValidationError):
+            ProductOffer(**base_kwargs, fetched_at=bad_ts)  # type: ignore[arg-type]
+
+    # Legacy payloads lacking fetched_at, cache_layer, or trace versions remain valid.
+    legacy_offer_json = offer_none.model_dump_json(exclude={"fetched_at"})
+    assert ProductOffer.model_validate_json(legacy_offer_json).fetched_at is None
+    assert TurnTelemetry.model_validate({"llm_calls": 1}).cache_layer is None
+    assert (
+        TurnTraceRecord.model_validate(
+            {
+                "request_id": "req-legacy",
+                "session_id": "sess-legacy",
+                "user_input": "hello",
+                "action": TurnAction.CLARIFY,
+                "status": TurnStatus.CLARIFY,
+                "language": "en",
+                "country": CountryCode.EG,
+            }
+        ).prompt_version
+        is None
+    )
+    assert timedelta(seconds=1).total_seconds() == 1.0

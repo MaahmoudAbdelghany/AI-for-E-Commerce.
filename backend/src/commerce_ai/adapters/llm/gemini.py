@@ -216,6 +216,12 @@ class GeminiLLMClient:
             input_tokens = (
                 _extract_non_neg_int(usage, "promptTokenCount") if isinstance(usage, dict) else 0
             )
+            raw_cached_tokens = (
+                _extract_non_neg_int(usage, "cachedContentTokenCount")
+                if isinstance(usage, dict)
+                else 0
+            )
+            cached_input_tokens = min(raw_cached_tokens, input_tokens)
             output_tokens = (
                 _extract_non_neg_int(usage, "candidatesTokenCount")
                 if isinstance(usage, dict)
@@ -227,6 +233,7 @@ class GeminiLLMClient:
                 provider="gemini",
                 model=self._model_id,
                 input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
                 output_tokens=output_tokens,
                 latency_ms=round(latency_ms, 2),
                 used_fallback_model=False,

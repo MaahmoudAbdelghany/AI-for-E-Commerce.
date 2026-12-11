@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
@@ -22,6 +23,11 @@ class _KeyLockEntry:
     waiters: int = 0
 
 
+def build_l1_catalog_cache_key(intent: SearchIntent, *, catalog_version: str = "1") -> str:
+    """Build catalog-version-namespaced L1 cache key for a normalized SearchIntent."""
+    return f"l1:{catalog_version}:{intent.catalog_cache_key()}"
+
+
 def _consume_unretrieved_exception(task: asyncio.Task[CatalogSearchResult]) -> None:
     """Prevent unretrieved-exception warnings when all shielded waiters cancel early."""
     if not task.cancelled():
@@ -36,13 +42,54 @@ class CachedCatalogProvider:
         provider: CatalogProvider,
         cache: CacheStore,
         ttl_seconds: int = 1800,
+        *,
+        catalog_version: str = "1",
+        utc_clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._provider = provider
         self._cache = cache
         self._ttl_seconds = ttl_seconds
+        self._catalog_version = catalog_version
+        self._utc_clock = utc_clock or (lambda: datetime.now(UTC))
         self._lock = asyncio.Lock()
         self._key_locks: dict[str, _KeyLockEntry] = {}
         self._in_flight: dict[str, asyncio.Task[CatalogSearchResult]] = {}
+
+    def cache_key(self, intent: SearchIntent) -> str:
+        """Return active L1 cache key for intent under this provider's catalog_version."""
+        return build_l1_catalog_cache_key(intent, catalog_version=self._catalog_version)
+
+    def _now_utc(self) -> datetime:
+        now = self._utc_clock()
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise CatalogProviderError(
+                provider="catalog",
+                retriable=False,
+                reason="CachedCatalogProvider utc_clock must return a timezone-aware datetime",
+            )
+        return now.astimezone(UTC)
+
+    def _ensure_fetched_at(self, result: CatalogSearchResult) -> CatalogSearchResult:
+        if all(offer.fetched_at is not None for offer in result.offers):
+            return result.model_copy(update={"cache_hit": False})
+        now_utc = self._now_utc()
+        stamped_offers = [
+            offer
+            if offer.fetched_at is not None
+            else offer.model_copy(update={"fetched_at": now_utc})
+            for offer in result.offers
+        ]
+        return result.model_copy(update={"offers": stamped_offers, "cache_hit": False})
+
+    def _is_fresh(self, cached_result: CatalogSearchResult) -> bool:
+        timestamps = [
+            offer.fetched_at for offer in cached_result.offers if offer.fetched_at is not None
+        ]
+        if not timestamps:
+            return True
+        oldest = min(timestamps)
+        age_seconds = (self._now_utc() - oldest).total_seconds()
+        return age_seconds <= self._ttl_seconds
 
     @asynccontextmanager
     async def _use_key_lock(self, cache_key: str) -> AsyncIterator[None]:
@@ -78,6 +125,8 @@ class CachedCatalogProvider:
                 cached_raw,
                 context={"allow_verified_google_shopping_from_cache": True},
             )
+            if not self._is_fresh(cached_result):
+                return None
             return cached_result.model_copy(update={"cache_hit": True})
         except (ValidationError, ValueError) as exc:
             logger.warning(
@@ -94,7 +143,7 @@ class CachedCatalogProvider:
     ) -> CatalogSearchResult:
         try:
             result = await self._provider.search_offers(intent)
-            normalized_result = result.model_copy(update={"cache_hit": False})
+            normalized_result = self._ensure_fetched_at(result)
 
             async with self._use_key_lock(cache_key):
                 try:
@@ -123,7 +172,7 @@ class CachedCatalogProvider:
 
     async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
         """Read cached offers for intent without calling the upstream CatalogProvider."""
-        cache_key = intent.catalog_cache_key()
+        cache_key = self.cache_key(intent)
         async with self._use_key_lock(cache_key):
             cached_result = await self._read_cached_result(cache_key)
             if cached_result is None:
@@ -132,7 +181,7 @@ class CachedCatalogProvider:
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
         """Serve cached CatalogSearchResult on hit or coalesce concurrent cold misses."""
-        cache_key = intent.catalog_cache_key()
+        cache_key = self.cache_key(intent)
 
         async with self._use_key_lock(cache_key):
             cached_result = await self._read_cached_result(cache_key)

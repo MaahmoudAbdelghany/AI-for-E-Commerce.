@@ -240,6 +240,9 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
 
         if application.state._owns_workflow:
+            active_response_cache = (
+                application.state.cache_store if settings.response_cache_enabled else None
+            )
             application.state.workflow = ShoppingAssistantWorkflow(
                 settings=settings,
                 catalog_provider=application.state.catalog_provider,
@@ -247,6 +250,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 llm_client=application.state.llm_client,
                 scoring_config=settings.scoring,
                 telemetry_tracer=application.state.telemetry_tracer,
+                response_cache=active_response_cache,
             )
 
         yield
@@ -365,6 +369,9 @@ def create_app(
         spend_ledger if spend_ledger is not None else InMemorySpendLedger()
     )
 
+    resolved_response_cache = (
+        resolved_cache_store if resolved_settings.response_cache_enabled else None
+    )
     resolved_workflow = (
         workflow
         if workflow is not None
@@ -375,6 +382,7 @@ def create_app(
             llm_client=resolved_llm_client,
             scoring_config=resolved_settings.scoring,
             telemetry_tracer=resolved_tracer,
+            response_cache=resolved_response_cache,
         )
     )
 

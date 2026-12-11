@@ -38,6 +38,7 @@ API_KEY_PREFIX_RE = re.compile(
     r"\b(?:AIza[0-9A-Za-z_-]{10,}|pk-lf-[0-9A-Za-z_-]{3,}|sk-lf-[0-9A-Za-z_-]{3,}"
     r"|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,})\b"
 )
+_CATALOG_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 
 
 def _parse_string_list_setting(value: Any, *, field_name: str) -> Any:
@@ -205,6 +206,10 @@ class AppSettings(BaseSettings):
     redis_url: str | None = None
     catalog_mode: Literal["auto", "seed", "serper"] = "auto"
     cache_ttl_seconds: int = Field(default=1800, gt=0)
+    sale_mode: bool = False
+    sale_mode_cache_ttl_seconds: int = Field(default=600, gt=0)
+    catalog_version: str = "1"
+    response_cache_enabled: bool = True
     serper_timeout_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     serper_max_retries: int = Field(default=1, ge=0, le=1)
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
@@ -352,6 +357,14 @@ class AppSettings(BaseSettings):
             raise ValueError("langfuse_host must not contain query parameters or fragments")
         return cleaned.rstrip("/")
 
+    @field_validator("catalog_version")
+    @classmethod
+    def _validate_catalog_version(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _CATALOG_VERSION_RE.fullmatch(cleaned):
+            raise ValueError("catalog_version must match ^[A-Za-z0-9._-]{1,32}$")
+        return cleaned
+
     @field_validator(
         "app_env",
         "log_level",
@@ -359,6 +372,10 @@ class AppSettings(BaseSettings):
         "llm_mode",
         "explain_mode",
         "cache_ttl_seconds",
+        "sale_mode",
+        "sale_mode_cache_ttl_seconds",
+        "catalog_version",
+        "response_cache_enabled",
         "serper_timeout_seconds",
         "serper_max_retries",
         "llm_timeout_seconds",
@@ -413,6 +430,13 @@ class AppSettings(BaseSettings):
             else:
                 yield name, value
 
+    @property
+    def effective_cache_ttl_seconds(self) -> int:
+        """Return active catalog/response TTL, shortened when sale_mode is enabled."""
+        if self.sale_mode:
+            return min(self.sale_mode_cache_ttl_seconds, self.cache_ttl_seconds)
+        return self.cache_ttl_seconds
+
     def safe_summary(self) -> dict[str, Any]:
         """Return a credential-redacted configuration dictionary safe for diagnostics/logs."""
         return {
@@ -434,6 +458,11 @@ class AppSettings(BaseSettings):
             "request_deadline_seconds": self.request_deadline_seconds,
             "guardrail_max_chars": self.guardrail_max_chars,
             "cache_ttl_seconds": self.cache_ttl_seconds,
+            "sale_mode": self.sale_mode,
+            "sale_mode_cache_ttl_seconds": self.sale_mode_cache_ttl_seconds,
+            "effective_cache_ttl_seconds": self.effective_cache_ttl_seconds,
+            "catalog_version": self.catalog_version,
+            "response_cache_enabled": self.response_cache_enabled,
             "serper_timeout_seconds": self.serper_timeout_seconds,
             "serper_max_retries": self.serper_max_retries,
             "circuit_breaker_consecutive_failures": self.circuit_breaker_consecutive_failures,

@@ -34,6 +34,7 @@ from commerce_ai.domain.models import (
     StoreId,
     TurnAction,
     TurnStatus,
+    TurnStreamEvent,
     TurnTelemetry,
     TurnTraceRecord,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "StoreId",
     "TurnAction",
     "TurnStatus",
+    "TurnStreamEvent",
     "TurnTelemetry",
     "TurnTraceRecord",
     "bind_deadline_budget",

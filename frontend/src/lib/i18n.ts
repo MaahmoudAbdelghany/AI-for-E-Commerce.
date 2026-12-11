@@ -173,6 +173,8 @@ export interface TranslationDictionary {
     userRoleLabel: string;
     assistantRoleLabel: string;
     loadingResponse: string;
+    streamingProgressIntent: string;
+    streamingProgressOffers: string;
     offersCountBadge: string;
     turnActions: Record<TurnAction, string>;
     turnStatuses: Record<TurnStatus, string>;
@@ -213,6 +215,7 @@ export interface TranslationDictionary {
       unavailableLinkCta: string;
       imageFallbackAlt: string;
       outOfStockBadge: string;
+      lastUpdatedPrefix: string;
     };
     telemetry: {
       title: string;
@@ -316,6 +319,8 @@ const AR_DICTIONARY: TranslationDictionary = {
     userRoleLabel: "أنت",
     assistantRoleLabel: "المساعد",
     loadingResponse: "جارٍ البحث ومقارنة العروض الموثقة...",
+    streamingProgressIntent: "جارٍ تحليل طلبك والبحث في المتاجر...",
+    streamingProgressOffers: "تم تجهيز العروض، جارٍ كتابة الملخص...",
     offersCountBadge: "عروض موثقة",
     turnActions: {
       search: "بحث",
@@ -369,6 +374,7 @@ const AR_DICTIONARY: TranslationDictionary = {
       unavailableLinkCta: "رابط غير متاح بأمان",
       imageFallbackAlt: "صورة غير متوفرة للمنتج",
       outOfStockBadge: "غير متوفر حالياً",
+      lastUpdatedPrefix: "آخر تحديث:",
     },
     telemetry: {
       title: "بيانات المصدر والتكلفة",
@@ -480,6 +486,8 @@ const EN_DICTIONARY: TranslationDictionary = {
     userRoleLabel: "You",
     assistantRoleLabel: "Advisor",
     loadingResponse: "Searching and ranking verified marketplace offers...",
+    streamingProgressIntent: "Understanding your request and checking stores...",
+    streamingProgressOffers: "Offers loaded, preparing summary...",
     offersCountBadge: "verified offers",
     turnActions: {
       search: "Search",
@@ -533,6 +541,7 @@ const EN_DICTIONARY: TranslationDictionary = {
       unavailableLinkCta: "Safe link unavailable",
       imageFallbackAlt: "Product image unavailable",
       outOfStockBadge: "Out of stock",
+      lastUpdatedPrefix: "Last updated:",
     },
     telemetry: {
       title: "Provenance & Cost Telemetry",

@@ -131,6 +131,10 @@ class LangfuseTracer:
                     "guardrail_reason_code": trace.guardrail_reason_code,
                     "latency_ms": trace.latency_ms,
                     "llm_calls": len(trace.llm_calls),
+                    "cache_layer": trace.cache_layer,
+                    "prompt_version": trace.prompt_version,
+                    "scoring_version": trace.scoring_version,
+                    "catalog_version": trace.catalog_version,
                     "cost_usd": _decimal_float(cost.total_cost_usd),
                     "llm_cost_usd": _decimal_float(cost.llm_total_cost_usd),
                     "catalog_search_cost_usd": _decimal_float(cost.catalog_search_cost_usd),
@@ -171,6 +175,7 @@ class LangfuseTracer:
                             "input": call.input_tokens,
                             "output": call.output_tokens,
                             "total": call.input_tokens + call.output_tokens,
+                            "cached_input_tokens": call.cached_input_tokens,
                             "unit": "TOKENS",
                         },
                         "costDetails": {

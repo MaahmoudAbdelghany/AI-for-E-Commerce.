@@ -31,6 +31,7 @@ from commerce_ai.api.dependencies import (
 )
 from commerce_ai.api.errors import register_exception_handlers
 from commerce_ai.api.middleware import (
+    DEFAULT_RATE_LIMITED_PATHS,
     RequestIDMiddleware,
     SlidingWindowRateLimiter,
     configure_middleware,
@@ -45,7 +46,11 @@ from commerce_ai.api.schemas import (
     MarketsResponse,
     MarketStoreSchema,
     SearchRequest,
+    StreamIntentEvent,
+    StreamOffersEvent,
+    StreamSummaryEvent,
 )
+from commerce_ai.api.sse import build_sanitized_stream_error_event, format_sse_event
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import (
     CatalogProviderError,
@@ -745,3 +750,47 @@ async def test_dependencies_and_api_hexagonal_boundary() -> None:
                 assert not (mod == forbidden or mod.startswith(f"{forbidden}.")), (
                     f"Forbidden import {mod!r} found in {file_path.name}"
                 )
+
+
+def test_sse_framing_schemas_and_rate_limit_path_coverage() -> None:
+    """T1.13 — SSE UTF-8 framing, typed stream event schemas, and stream rate-limit path."""
+    assert "/api/v1/chat" in DEFAULT_RATE_LIMITED_PATHS
+    assert "/api/v1/chat/stream" in DEFAULT_RATE_LIMITED_PATHS
+    assert "/api/v1/search" in DEFAULT_RATE_LIMITED_PATHS
+
+    intent_evt = StreamIntentEvent(
+        action="search",  # type: ignore[arg-type]
+        language="ar",
+        tier_used="tier0",
+    )
+    offers_evt = StreamOffersEvent(
+        top_offers=[],
+        catalog_called=True,
+        catalog_cache_hit=False,
+        cache_layer="miss",
+    )
+    summary_evt = StreamSummaryEvent(
+        reply="السطر الأول\nالسطر الثاني من سماعة أنكر",
+        action="search",  # type: ignore[arg-type]
+        status="ok",  # type: ignore[arg-type]
+        used_template_summary=True,
+    )
+    err_evt = build_sanitized_stream_error_event(request_id="req-sse-1")
+    assert err_evt.error_code == "internal_error"
+    assert err_evt.retriable is True
+    assert err_evt.request_id == "req-sse-1"
+
+    frame = format_sse_event("summary", summary_evt).decode("utf-8")
+    assert frame.startswith("event: summary\ndata: ")
+    assert frame.endswith("\n\n")
+    assert "سماعة أنكر" in frame
+    assert "\\u" not in frame
+    lines = frame.strip("\n").split("\n")
+    assert len(lines) == 2
+    assert lines[0] == "event: summary"
+    assert lines[1].startswith("data: ")
+
+    assert intent_evt.action == "search"
+    assert offers_evt.cache_layer == "miss"
+    with pytest.raises(ValidationError):
+        StreamIntentEvent.model_validate({"action": "search", "language": "ar", "extra": 1})

@@ -11,7 +11,7 @@ import {
   fetchHealth,
   fetchMarkets,
   searchOffers,
-  sendChatTurn,
+  streamChatTurn,
 } from "@/lib/api";
 import type {
   ChatResponse,
@@ -30,14 +30,14 @@ vi.mock("@/lib/api", async (importOriginal) => {
     ...actual,
     fetchMarkets: vi.fn(),
     fetchHealth: vi.fn(),
-    sendChatTurn: vi.fn(),
+    streamChatTurn: vi.fn(),
     searchOffers: vi.fn(),
   };
 });
 
 const mockedFetchMarkets = vi.mocked(fetchMarkets);
 const mockedFetchHealth = vi.mocked(fetchHealth);
-const mockedSendChatTurn = vi.mocked(sendChatTurn);
+const mockedStreamChatTurn = vi.mocked(streamChatTurn);
 const mockedSearchOffers = vi.mocked(searchOffers);
 
 const MOCK_MARKETS: MarketsResponse = {
@@ -217,7 +217,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
   beforeEach(() => {
     mockedFetchMarkets.mockResolvedValue(MOCK_MARKETS);
     mockedFetchHealth.mockResolvedValue(MOCK_HEALTH);
-    mockedSendChatTurn.mockReset();
+    mockedStreamChatTurn.mockReset();
     mockedSearchOffers.mockReset();
   });
 
@@ -229,7 +229,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
 
-    mockedSendChatTurn
+    mockedStreamChatTurn
       .mockResolvedValueOnce(makeChatResponse())
       .mockResolvedValueOnce(
         makeChatResponse({
@@ -244,7 +244,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     await user.click(screen.getByRole("button", { name: firstPrompt.labelAr }));
 
     await waitFor(() => {
-      expect(mockedSendChatTurn).toHaveBeenNthCalledWith(
+      expect(mockedStreamChatTurn).toHaveBeenNthCalledWith(
         1,
         expect.objectContaining({
           message: firstPrompt.queryAr,
@@ -252,6 +252,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
           store: "both",
           language: "ar",
         }),
+        expect.objectContaining({ onEvent: expect.any(Function) }),
         expect.any(AbortSignal),
       );
     });
@@ -275,17 +276,18 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const composer = screen.getByLabelText(arDict.workspace.composer.chatLabel);
     expect(composer).toHaveAttribute("dir", "auto");
     await user.type(composer, "أرخص سعر متاح{Shift>}{Enter}{/Shift}تحت 3000");
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(1);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
     expect(composer).toHaveValue("أرخص سعر متاح\nتحت 3000");
     await user.type(composer, "{Enter}");
 
     await waitFor(() => {
-      expect(mockedSendChatTurn).toHaveBeenNthCalledWith(
+      expect(mockedStreamChatTurn).toHaveBeenNthCalledWith(
         2,
         expect.objectContaining({
           message: "أرخص سعر متاح\nتحت 3000",
           country: "EG",
         }),
+        expect.objectContaining({ onEvent: expect.any(Function) }),
         expect.any(AbortSignal),
       );
     });
@@ -305,7 +307,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
 
-    mockedSendChatTurn.mockResolvedValueOnce(
+    mockedStreamChatTurn.mockResolvedValueOnce(
       makeChatResponse({
         reply: "نتائج المحادثة المحفوظة",
       }),
@@ -336,7 +338,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const composer = screen.getByLabelText(arDict.workspace.composer.chatLabel);
     await user.type(composer, "سماعة أنكر{Enter}");
     await waitFor(() => expect(screen.getByText("نتائج المحادثة المحفوظة")).toBeInTheDocument());
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(1);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
 
     await user.click(screen.getByRole("tab", { name: arDict.workspace.searchModeLabel }));
 
@@ -367,7 +369,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
         expect.any(AbortSignal),
       );
     });
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(1);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
 
     expect(screen.getByText("Philips Essential Airfryer XL")).toBeInTheDocument();
     expect(screen.getByText("Ninja Air Fryer AF100")).toBeInTheDocument();
@@ -411,7 +413,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       }),
     );
 
-    mockedSendChatTurn
+    mockedStreamChatTurn
       .mockResolvedValueOnce(
         makeChatResponse({
           top_offers: singleOffer,
@@ -498,12 +500,13 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     );
 
     await waitFor(() => {
-      expect(mockedSendChatTurn).toHaveBeenNthCalledWith(
+      expect(mockedStreamChatTurn).toHaveBeenNthCalledWith(
         3,
         expect.objectContaining({
           message: arDict.workspace.composer.compareSavedDefaultQuery,
           country: "EG",
         }),
+        expect.objectContaining({ onEvent: expect.any(Function) }),
         expect.any(AbortSignal),
       );
     });
@@ -518,7 +521,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const arDict = getDictionary("ar");
     const enDict = getDictionary("en");
 
-    mockedSendChatTurn.mockResolvedValueOnce(
+    mockedStreamChatTurn.mockResolvedValueOnce(
       makeChatResponse({
         reply: "نتائج مصر الجاهزة",
         top_offers: makeTop3Offers("EG"),
@@ -633,7 +636,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     await user.click(searchButton);
     expect(screen.getByText(arDict.workspace.composer.validationBudgetBlocked)).toBeInTheDocument();
 
-    expect(mockedSendChatTurn).not.toHaveBeenCalled();
+    expect(mockedStreamChatTurn).not.toHaveBeenCalled();
     expect(mockedSearchOffers).not.toHaveBeenCalled();
   });
 
@@ -643,7 +646,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     let capturedChatSignal: AbortSignal | undefined;
     let rejectDeferred!: (err: unknown) => void;
-    mockedSendChatTurn.mockImplementationOnce((_payload, signal) => {
+    mockedStreamChatTurn.mockImplementationOnce((_payload, _handlers, signal) => {
       capturedChatSignal = signal;
       return new Promise<ChatResponse>((_resolve, reject) => {
         rejectDeferred = reject;
@@ -668,13 +671,13 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const sendButton = screen.getByRole("button", { name: arDict.workspace.composer.sendButton });
     await user.click(sendButton);
 
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(1);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
     expect(screen.getByText(arDict.workspace.loadingResponse)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: arDict.workspace.composer.sendingButton })).toBeDisabled();
 
     // Repeated Enter / disabled Send clicks must not trigger a second call
     await user.type(composer, "{Enter}");
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(1);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
     expect(capturedChatSignal?.aborted).toBe(false);
 
     // Switch country to AE while EG request is still in-flight -> aborts signal immediately
@@ -699,7 +702,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     await user.click(screen.getByRole("radio", { name: /الإمارات/ }));
     let capturedSecondSignal: AbortSignal | undefined;
     let resolveSecond!: (value: ChatResponse) => void;
-    mockedSendChatTurn.mockImplementationOnce((_payload, signal) => {
+    mockedStreamChatTurn.mockImplementationOnce((_payload, _handlers, signal) => {
       capturedSecondSignal = signal;
       return new Promise<ChatResponse>((resolve) => {
         resolveSecond = resolve;
@@ -708,7 +711,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
 
     await user.type(screen.getByLabelText(arDict.workspace.composer.chatLabel), "آيفون 15");
     await user.click(screen.getByRole("button", { name: arDict.workspace.composer.sendButton }));
-    expect(mockedSendChatTurn).toHaveBeenCalledTimes(2);
+    expect(mockedStreamChatTurn).toHaveBeenCalledTimes(2);
 
     await user.click(screen.getByRole("button", { name: arDict.shell.newChatAria }));
     expect(capturedSecondSignal?.aborted).toBe(true);
@@ -772,7 +775,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
 
-    mockedSendChatTurn
+    mockedStreamChatTurn
       .mockResolvedValueOnce(
         makeChatResponse({
           reply: "تمت إضافة العروض الأولية",
@@ -974,7 +977,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const user = userEvent.setup();
     const arDict = getDictionary("ar");
 
-    mockedSendChatTurn
+    mockedStreamChatTurn
       .mockRejectedValueOnce(
         new ApiClientError({
           status: 429,
@@ -1074,7 +1077,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     const arDict = getDictionary("ar");
     const mixedQuery = "أفضل سماعة Anker Soundcore تحت 3500 EGP";
 
-    mockedSendChatTurn.mockResolvedValueOnce(
+    mockedStreamChatTurn.mockResolvedValueOnce(
       makeChatResponse({
         reply: "تم العثور على Anker Soundcore R50i بسعر ممتاز.",
         top_offers: [
@@ -1090,8 +1093,9 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     await user.type(composer, `${mixedQuery}{Enter}`);
 
     await waitFor(() => {
-      expect(mockedSendChatTurn).toHaveBeenCalledWith(
+      expect(mockedStreamChatTurn).toHaveBeenCalledWith(
         expect.objectContaining({ message: mixedQuery }),
+        expect.objectContaining({ onEvent: expect.any(Function) }),
         expect.any(AbortSignal),
       );
     });
@@ -1129,7 +1133,7 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
       request_id: "req-spend-cap-hit",
     });
 
-    mockedSendChatTurn
+    mockedStreamChatTurn
       // 1. 401 session expired -> clears hasActiveSession -> Retry succeeds
       .mockRejectedValueOnce(
         new ApiClientError({
@@ -1185,5 +1189,129 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     expect(
       screen.queryByRole("button", { name: arDict.workspace.banners.retryButton }),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders progressive intent -> offers -> summary updates before done and ignores stale events after market switch (T2.11/T3.2)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+
+    let emitEvent!: NonNullable<Parameters<typeof streamChatTurn>[1]>["onEvent"];
+    let resolveDone!: (res: ChatResponse) => void;
+
+    mockedStreamChatTurn.mockImplementationOnce((_payload, handlers) => {
+      emitEvent = handlers?.onEvent;
+      return new Promise<ChatResponse>((resolve) => {
+        resolveDone = resolve;
+      });
+    });
+
+    renderWorkspaceWithShell();
+
+    const composer = screen.getByLabelText(arDict.workspace.composer.chatLabel);
+    await user.type(composer, "سماعة أنكر{Enter}");
+
+    await waitFor(() => {
+      expect(mockedStreamChatTurn).toHaveBeenCalledTimes(1);
+    });
+
+    // 1. intent event updates polite live status text before catalog finishes
+    emitEvent?.({
+      event: "intent",
+      data: {
+        action: "search",
+        status: null,
+        intent: {
+          query: "سماعة أنكر",
+          country: "EG",
+          store: "both",
+          max_budget: null,
+          min_rating: null,
+          exclude_keywords: [],
+          include_accessories: false,
+          language: "ar",
+        },
+        language: "ar",
+        tier_used: "tier0",
+      },
+    });
+    expect(await screen.findByText(arDict.workspace.streamingProgressIntent)).toBeInTheDocument();
+
+    // 2. offers event renders cards progressively before summary & done
+    const streamedOffers = makeTop3Offers("EG");
+    emitEvent?.({
+      event: "offers",
+      data: {
+        top_offers: streamedOffers,
+        ranking_result: {
+          ranked_offers: streamedOffers,
+          total_candidates: 3,
+          filtered_accessories_count: 0,
+          filtered_outliers_count: 0,
+          degraded_fewer_than_k: false,
+        },
+        catalog_called: true,
+        catalog_cache_hit: false,
+        catalog_source_mode: "seed",
+        cache_layer: "miss",
+      },
+    });
+    expect(await screen.findByText("Anker Soundcore Liberty 4 NC")).toBeInTheDocument();
+    expect(screen.getByText(arDict.workspace.streamingProgressOffers)).toBeInTheDocument();
+
+    // 3. summary event renders reply text before done commits final telemetry
+    emitEvent?.({
+      event: "summary",
+      data: {
+        reply: "ملخص تدريجي قبل النهاية.",
+        action: "search",
+        status: "ok",
+        used_template_summary: true,
+        degraded_reason: null,
+      },
+    });
+    expect(await screen.findByText("ملخص تدريجي قبل النهاية.")).toBeInTheDocument();
+
+    // 4. done event finalizes telemetry and X-Degraded-Mode banner cleanly
+    const finalRes = makeChatResponse({
+      reply: "ملخص نهائي مكتمل.",
+      top_offers: streamedOffers,
+    });
+    Object.defineProperty(finalRes, "degradedMode", { value: "spend_cap", enumerable: false });
+    resolveDone(finalRes);
+
+    await waitFor(() => {
+      expect(screen.getByText("ملخص نهائي مكتمل.")).toBeInTheDocument();
+    });
+    expect(screen.getByText(arDict.workspace.banners.spendCapTitle)).toBeInTheDocument();
+
+    // Verify stale stream events arriving after market switch are ignored cleanly (T3.2)
+    let staleEmit!: NonNullable<Parameters<typeof streamChatTurn>[1]>["onEvent"];
+    let resolveStale!: (res: ChatResponse) => void;
+    mockedStreamChatTurn.mockImplementationOnce((_payload, handlers) => {
+      staleEmit = handlers?.onEvent;
+      return new Promise<ChatResponse>((resolve) => {
+        resolveStale = resolve;
+      });
+    });
+
+    await user.type(composer, "عرض مصر فقط{Enter}");
+    await waitFor(() => expect(mockedStreamChatTurn).toHaveBeenCalledTimes(2));
+
+    await user.click(screen.getByRole("radio", { name: /السعودية/ }));
+    staleEmit?.({
+      event: "summary",
+      data: {
+        reply: "رسالة متأخرة من مصر",
+        action: "search",
+        status: "ok",
+        used_template_summary: true,
+        degraded_reason: null,
+      },
+    });
+    resolveStale(makeChatResponse({ reply: "رد متأخر من مصر" }));
+    await waitFor(() => {
+      expect(screen.queryByText("رسالة متأخرة من مصر")).not.toBeInTheDocument();
+      expect(screen.queryByText("رد متأخر من مصر")).not.toBeInTheDocument();
+    });
   });
 });

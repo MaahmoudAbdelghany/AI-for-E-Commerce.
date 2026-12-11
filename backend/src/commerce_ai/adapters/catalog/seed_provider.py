@@ -2,6 +2,8 @@
 
 import re
 import unicodedata
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -149,8 +151,14 @@ class _IndexedSeedItem:
 class SeedCatalogProvider:
     """Offline CatalogProvider backed by curated bilingual EG/SA/AE JSON fixtures."""
 
-    def __init__(self, seeds_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        seeds_dir: Path | None = None,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._seeds_dir = seeds_dir if seeds_dir is not None else _DEFAULT_SEEDS_DIR
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._datasets: dict[CountryCode, SeedCatalogFile] = {}
         self._indexed: dict[CountryCode, tuple[_IndexedSeedItem, ...]] = {}
         self._load_all_markets()
@@ -197,13 +205,22 @@ class SeedCatalogProvider:
         elif intent.store == StoreFilter.AMAZON:
             target_store = StoreId.AMAZON
 
+        fetched_at = self._clock()
+        if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
+            raise CatalogProviderError(
+                provider="seed",
+                retriable=False,
+                reason="SeedCatalogProvider clock must return a timezone-aware datetime",
+            )
+        fetched_utc = fetched_at.astimezone(UTC)
+
         matched_offers: list[ProductOffer] = []
         for entry in self._indexed[intent.country]:
             offer = entry.item.offer
             if target_store is not None and offer.store != target_store:
                 continue
             if entry.matches_query(query_tokens):
-                matched_offers.append(offer)
+                matched_offers.append(offer.model_copy(update={"fetched_at": fetched_utc}))
 
         return CatalogSearchResult(
             offers=matched_offers,

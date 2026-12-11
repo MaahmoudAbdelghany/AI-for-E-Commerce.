@@ -168,3 +168,40 @@ class ErrorResponse(BaseModel):
     retriable: bool = False
     request_id: str
     details: list[dict[str, Any]] | None = None
+
+
+class StreamIntentEvent(BaseModel):
+    """Typed payload for the SSE 'intent' event emitted before catalog calls."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: TurnAction
+    status: TurnStatus | None = None
+    intent: SearchIntent | None = None
+    language: Literal["ar", "en"]
+    tier_used: str | None = None
+
+
+class StreamOffersEvent(BaseModel):
+    """Typed payload for the SSE 'offers' event emitted once ranked offers resolve."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    top_offers: list[RankedOffer] = Field(default_factory=list)
+    ranking_result: RankingResult | None = None
+    catalog_called: bool = False
+    catalog_cache_hit: bool = False
+    catalog_source_mode: CatalogSourceMode | None = None
+    cache_layer: Literal["l2", "l1", "miss"] | None = None
+
+
+class StreamSummaryEvent(BaseModel):
+    """Typed payload for the SSE 'summary' event emitted once prose/template completes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reply: str
+    action: TurnAction
+    status: TurnStatus
+    used_template_summary: bool = False
+    degraded_reason: str | None = None

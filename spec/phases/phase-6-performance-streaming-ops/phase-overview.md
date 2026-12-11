@@ -30,7 +30,7 @@ Mission link: P95 ≤ 3.0 s miss / ≤ 300 ms hit, unit cost ≤ \$0.002, 0 % ha
 
 | Order | Roadmap ID | Folder | Size | Status | Depends on |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | **Feature 6.1** | [`spec/features/feature-601-response-cache-freshness-streaming/`](../../features/feature-601-response-cache-freshness-streaming/) | Medium (5 groups) | 🆕 New | Phases 1–5 (`main`) |
+| 1 | **Feature 6.1** | [`spec/features/feature-601-response-cache-freshness-streaming/`](../../features/feature-601-response-cache-freshness-streaming/) | Medium (5 groups) | ✅ Committed | Phases 1–5 (`main`) |
 | 2 | **Feature 6.2** | [`spec/features/feature-602-feedback-dashboards-live-evals/`](../../features/feature-602-feedback-dashboards-live-evals/) | Medium (4–5 groups) | 🆕 New | **Feature 6.1** (`request_id` in SSE `done` event, version constants, `cache_layer` log field) |
 | 3 | **Feature 6.3** | [`spec/features/feature-603-distributed-singleflight-scaling-loadtest/`](../../features/feature-603-distributed-singleflight-scaling-loadtest/) | Medium (4 groups) | 🆕 New | **Feature 6.1** (`fetched_at`, effective TTL), **Feature 6.2** (runbook structure) |
 
@@ -135,3 +135,4 @@ Stop and ask the human if: a feature stays red after 2 fix attempts, or a fix ne
 
 | Feature | Subagent result | Validation | Local commit | Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| **Feature 6.1** | ✅ Implemented by fresh subagent (`f7a4a8aa`) across Groups 1–5 (version constants/fingerprints, `SALE_MODE` + `fetched_at` freshness, L1/L2 caching, L3 static prefix + cached tokens, `POST /api/v1/chat/stream` via shared `astream` core, unbuffered proxy SSE, progressive UI + relative timestamp) | ✅ Orchestrator re-verified: `122 passed` targeted (`15.87s`), `272 passed, 2 deselected` full backend (`72.92s`), `tests/evals` `1 passed, 1 deselected` (`2.78s`), `uv lock --check` (`71` packages), `ruff check .`, `ruff format --check .` (`104` files), `mypy src` (`64` files), `8 passed / 50 passed` frontend (`16.12s`), `eslint`, `tsc --noEmit`, `next build`; subagent `T7.1` ASGI smoke green; `T6.1`–`T6.3` manual checks preserved `[ ]` | `feat(cache-streaming): implement Feature 6.1 L2 response cache, prompt caching, freshness and SSE streaming` | Sensitive Areas (`frontend/src/lib/proxy.ts`, `agent/prompts.py`, `agent/intent.py`); small spec sync in `plan.md` §5.5 & §6 |

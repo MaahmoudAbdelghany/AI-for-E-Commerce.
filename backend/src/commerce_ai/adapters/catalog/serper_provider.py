@@ -5,6 +5,8 @@ import hashlib
 import logging
 import math
 import re
+from collections.abc import Callable
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlsplit
@@ -187,6 +189,7 @@ class SerperShoppingProvider:
         circuit_breaker: CircuitBreaker | None = None,
         client: httpx.AsyncClient | None = None,
         http_client: httpx.AsyncClient | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not api_key.get_secret_value().strip():
             raise CatalogProviderError(
@@ -211,6 +214,7 @@ class SerperShoppingProvider:
         self._max_retries = min(1, max_retries)
         self._circuit_breaker = circuit_breaker
         self._client = http_client if http_client is not None else client
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     def _redact_reason(self, message: str) -> str:
         secret = self._api_key.get_secret_value()
@@ -254,6 +258,7 @@ class SerperShoppingProvider:
         store_filter: StoreFilter,
         market: MarketConfig,
         seen_offer_ids: set[str],
+        fetched_at: datetime | None = None,
     ) -> ProductOffer | None:
         if not isinstance(raw_item, dict):
             return None
@@ -321,6 +326,7 @@ class SerperShoppingProvider:
                     "review_count": _parse_review_count(raw_item),
                     "image_url": _parse_https_image_url(raw_item),
                     "in_stock": True,
+                    "fetched_at": fetched_at,
                 },
                 context={"merchant_attribution": merchant_attribution},
             )
@@ -380,6 +386,15 @@ class SerperShoppingProvider:
             logger.warning("%s", reason)
             raise CatalogProviderError(provider="serper", retriable=False, reason=reason)
 
+        raw_fetched_at = self._clock()
+        if raw_fetched_at.tzinfo is None or raw_fetched_at.utcoffset() is None:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="SerperShoppingProvider clock must return a timezone-aware datetime",
+            )
+        fetched_at = raw_fetched_at.astimezone(UTC)
+
         seen_offer_ids: set[str] = set()
         offers: list[ProductOffer] = []
         for raw_item in body["shopping"]:
@@ -389,6 +404,7 @@ class SerperShoppingProvider:
                 store_filter=intent.store,
                 market=market,
                 seen_offer_ids=seen_offer_ids,
+                fetched_at=fetched_at,
             )
             if offer is not None:
                 offers.append(offer)

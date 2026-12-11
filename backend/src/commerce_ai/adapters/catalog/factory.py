@@ -62,6 +62,7 @@ def create_catalog_provider(
         return CachedCatalogProvider(
             provider=provider,
             cache=cache,
-            ttl_seconds=settings.cache_ttl_seconds,
+            ttl_seconds=settings.effective_cache_ttl_seconds,
+            catalog_version=settings.catalog_version,
         )
     return provider

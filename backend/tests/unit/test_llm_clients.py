@@ -652,3 +652,108 @@ async def test_llm_zero_retries_circuit_breaker_and_deadline_failover() -> None:
     assert isinstance(routed.fallback, OpenAICompatibleLLMClient)
     assert routed.primary._circuit_breaker is registry.get("gemini")
     assert routed.fallback._circuit_breaker is registry.get("groq")
+
+
+async def test_cached_input_tokens_parsed_clamped_and_preserved_on_fallback() -> None:
+    """T1.11 — Gemini/OpenAI parse and clamp cached_input_tokens; router fallback preserves it."""
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        tag = body["contents"][0]["parts"][0]["text"]
+        if "missing" in tag:
+            usage = {"promptTokenCount": 500, "candidatesTokenCount": 40}
+        elif "over" in tag:
+            usage = {
+                "promptTokenCount": 200,
+                "cachedContentTokenCount": 999,
+                "candidatesTokenCount": 20,
+            }
+        else:
+            usage = {
+                "promptTokenCount": 500,
+                "cachedContentTokenCount": 320,
+                "candidatesTokenCount": 45,
+            }
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": usage,
+            },
+        )
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        tag = body["messages"][-1]["content"]
+        if "missing" in tag:
+            usage = {"prompt_tokens": 300, "completion_tokens": 30}
+        elif "over" in tag:
+            usage = {
+                "prompt_tokens": 150,
+                "prompt_tokens_details": {"cached_tokens": 400},
+                "completion_tokens": 20,
+            }
+        else:
+            usage = {
+                "prompt_tokens": 300,
+                "prompt_tokens_details": {"cached_tokens": 180},
+                "completion_tokens": 25,
+            }
+        return httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": usage,
+            },
+        )
+
+    def _req(marker: str) -> LLMRequest:
+        return LLMRequest(
+            messages=(
+                LLMMessage(role="system", content="sys"),
+                LLMMessage(role="user", content=marker),
+            ),
+            max_tokens=100,
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(gem_handler)) as gem_hc,
+        httpx.AsyncClient(transport=httpx.MockTransport(openai_handler)) as oai_hc,
+    ):
+        gem = GeminiLLMClient(api_key=SecretStr("gem-k"), http_client=gem_hc)
+        oai = OpenAICompatibleLLMClient(
+            api_key=SecretStr("oai-k"),
+            model="gpt-4o-mini",
+            provider="openai",
+            base_url="https://api.openai.com/v1",
+            http_client=oai_hc,
+        )
+
+        assert (await gem.complete(_req("hit"))).cached_input_tokens == 320
+        assert (await gem.complete(_req("missing"))).cached_input_tokens == 0
+        assert (await gem.complete(_req("over"))).cached_input_tokens == 200
+
+        assert (await oai.complete(_req("hit"))).cached_input_tokens == 180
+        assert (await oai.complete(_req("missing"))).cached_input_tokens == 0
+        assert (await oai.complete(_req("over"))).cached_input_tokens == 150
+
+    class _FailingPrimary:
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            raise LLMProviderError(provider="gemini", retriable=True, reason="503")
+
+    class _CachedFallback:
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            return LLMResponse(
+                content="fallback ok",
+                provider="openai",
+                model="gpt-4o-mini",
+                input_tokens=400,
+                cached_input_tokens=250,
+                output_tokens=30,
+            )
+
+    router = ModelRouterLLMClient(primary=_FailingPrimary(), fallback=_CachedFallback())
+    routed = await router.complete(_req("fallback"))
+    assert routed.used_fallback_model is True
+    assert routed.cached_input_tokens == 250

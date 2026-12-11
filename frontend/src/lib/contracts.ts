@@ -14,6 +14,7 @@ export type CurrencyCode = "EGP" | "SAR" | "AED";
 export type StoreId = "noon" | "amazon";
 export type StoreFilter = "noon" | "amazon" | "both";
 export type CatalogSourceMode = "seed" | "live";
+export type CacheLayer = "l2" | "l1" | "miss";
 export type TurnAction = "search" | "compare" | "clarify" | "off_topic" | "refuse";
 export type TurnStatus = "ok" | "clarify" | "off_topic" | "refused" | "degraded";
 export type UiLanguage = "ar" | "en";
@@ -42,6 +43,7 @@ export interface ProductOffer {
   review_count: number;
   image_url: string | null;
   in_stock: boolean;
+  fetched_at?: string | null;
 }
 
 export interface SearchIntent {
@@ -77,6 +79,7 @@ export interface TurnTelemetry {
   catalog_called: boolean;
   catalog_cache_hit: boolean;
   catalog_source_mode: CatalogSourceMode | null;
+  cache_layer?: CacheLayer | null;
   used_rule_intent_fallback: boolean;
   used_template_summary: boolean;
   degraded_reason: string | null;
@@ -163,6 +166,38 @@ export interface ErrorResponse {
   request_id: string;
   details: Array<Record<string, unknown>> | null;
 }
+
+export interface StreamIntentEventData {
+  action: TurnAction;
+  status: TurnStatus | null;
+  intent: SearchIntent | null;
+  language: UiLanguage;
+  tier_used: string | null;
+}
+
+export interface StreamOffersEventData {
+  top_offers: RankedOffer[];
+  ranking_result: RankingResult | null;
+  catalog_called: boolean;
+  catalog_cache_hit: boolean;
+  catalog_source_mode: CatalogSourceMode | null;
+  cache_layer: CacheLayer | null;
+}
+
+export interface StreamSummaryEventData {
+  reply: string;
+  action: TurnAction;
+  status: TurnStatus;
+  used_template_summary: boolean;
+  degraded_reason: string | null;
+}
+
+export type ChatStreamEvent =
+  | { event: "intent"; data: StreamIntentEventData }
+  | { event: "offers"; data: StreamOffersEventData }
+  | { event: "summary"; data: StreamSummaryEventData }
+  | { event: "done"; data: ChatResponse }
+  | { event: "error"; data: ErrorResponse };
 
 export type WorkspaceMode = "chat" | "search";
 export type BudgetValidationError = "invalid_number" | "non_positive" | "exceeds_max";

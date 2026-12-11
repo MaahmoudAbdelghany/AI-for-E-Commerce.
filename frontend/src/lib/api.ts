@@ -2,14 +2,19 @@ import {
   MAX_BUDGET_LIMIT,
   type ChatRequest,
   type ChatResponse,
+  type ChatStreamEvent,
   type CountryCode,
   type ErrorResponse,
   type HealthResponse,
   type MarketsResponse,
   type SearchRequest,
   type SearchResponse,
+  type StreamIntentEventData,
+  type StreamOffersEventData,
+  type StreamSummaryEventData,
 } from "@/lib/contracts";
 import { validateBudgetInput } from "@/lib/format";
+import { consumeSseStream } from "@/lib/sse";
 
 export interface ApiClientErrorParams {
   status: number;
@@ -222,6 +227,75 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
   });
 }
 
+export function isChatStreamingEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_CHAT_STREAMING?.trim().toLowerCase() !== "false";
+}
+
+export interface StreamChatTurnHandlers {
+  onEvent?: (event: ChatStreamEvent) => void;
+}
+
+const NON_FALLBACK_STREAM_STATUSES = new Set([401, 413, 422, 429]);
+
+function attachDegradedMode(target: unknown, degradedMode: string | null): void {
+  if (degradedMode && typeof target === "object" && target !== null) {
+    Object.defineProperty(target, "degradedMode", {
+      value: degradedMode,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+}
+
+function buildHttpApiError(
+  status: number,
+  parsed: unknown,
+  headerRequestId: string,
+  retryAfterSeconds: number | null,
+  degradedMode: string | null,
+): ApiClientError {
+  if (isErrorResponsePayload(parsed)) {
+    return new ApiClientError({
+      status,
+      errorCode: parsed.error_code ?? "http_error",
+      message:
+        typeof parsed.message === "string" && parsed.message.length > 0
+          ? parsed.message
+          : `Request failed with status ${status}.`,
+      retriable:
+        typeof parsed.retriable === "boolean"
+          ? parsed.retriable
+          : status === 429 || status >= 500,
+      requestId:
+        typeof parsed.request_id === "string" && parsed.request_id.length > 0
+          ? parsed.request_id
+          : headerRequestId,
+      retryAfterSeconds,
+      degradedMode,
+      details: Array.isArray(parsed.details) ? parsed.details : null,
+    });
+  }
+
+  return new ApiClientError({
+    status,
+    errorCode: "http_error",
+    message: `Request failed with HTTP status ${status}.`,
+    retriable: status === 429 || status >= 500,
+    requestId: headerRequestId,
+    retryAfterSeconds,
+    degradedMode,
+    details: null,
+  });
+}
+
+function isSseContentType(rawContentType: string | null): boolean {
+  if (!rawContentType) {
+    return false;
+  }
+  const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "text/event-stream";
+}
+
 export async function sendChatTurn(
   payload: ChatRequest,
   signal?: AbortSignal,
@@ -236,6 +310,167 @@ export async function sendChatTurn(
     method: "POST",
     body: JSON.stringify(bodyPayload),
     signal,
+  });
+}
+
+export async function streamChatTurn(
+  payload: ChatRequest,
+  handlers?: StreamChatTurnHandlers,
+  signal?: AbortSignal,
+): Promise<ChatResponse> {
+  const sanitizedBudget = sanitizeOutgoingMaxBudget(payload.max_budget);
+  const bodyPayload: ChatRequest = {
+    ...payload,
+    ...(sanitizedBudget !== undefined ? { max_budget: sanitizedBudget } : {}),
+  };
+
+  if (!isChatStreamingEnabled()) {
+    return sendChatTurn(bodyPayload, signal);
+  }
+
+  const base = resolveApiBaseUrl();
+  let response: Response;
+  try {
+    response = await fetch(`${base}/api/v1/chat/stream`, {
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(bodyPayload),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    return sendChatTurn(bodyPayload, signal);
+  }
+
+  const headerRequestId = response.headers.get("x-request-id") ?? "";
+  const retryAfterSeconds = parseRetryAfter(response.headers.get("retry-after"));
+  const degradedMode = response.headers.get("x-degraded-mode")?.trim() || null;
+
+  if (!response.ok) {
+    if (NON_FALLBACK_STREAM_STATUSES.has(response.status)) {
+      const rawBody = await response.text();
+      let parsed: unknown = null;
+      if (rawBody.length > 0) {
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          parsed = null;
+        }
+      }
+      throw buildHttpApiError(
+        response.status,
+        parsed,
+        headerRequestId,
+        retryAfterSeconds,
+        degradedMode,
+      );
+    }
+    await response.body?.cancel?.().catch(() => {});
+    return sendChatTurn(bodyPayload, signal);
+  }
+
+  if (!isSseContentType(response.headers.get("content-type")) || response.body === null) {
+    await response.body?.cancel?.().catch(() => {});
+    return sendChatTurn(bodyPayload, signal);
+  }
+
+  let eventCount = 0;
+  let doneResponse: ChatResponse | null = null;
+  let serverError: ErrorResponse | null = null;
+
+  try {
+    await consumeSseStream(
+      response.body,
+      (frame) => {
+        let parsedData: unknown;
+        try {
+          parsedData = JSON.parse(frame.data);
+        } catch {
+          throw new Error("invalid_sse_json");
+        }
+        eventCount += 1;
+
+        if (frame.event === "intent") {
+          const evt: ChatStreamEvent = {
+            event: "intent",
+            data: parsedData as StreamIntentEventData,
+          };
+          handlers?.onEvent?.(evt);
+        } else if (frame.event === "offers") {
+          const evt: ChatStreamEvent = {
+            event: "offers",
+            data: parsedData as StreamOffersEventData,
+          };
+          handlers?.onEvent?.(evt);
+        } else if (frame.event === "summary") {
+          const evt: ChatStreamEvent = {
+            event: "summary",
+            data: parsedData as StreamSummaryEventData,
+          };
+          handlers?.onEvent?.(evt);
+        } else if (frame.event === "done") {
+          const finalized = parsedData as ChatResponse;
+          attachDegradedMode(finalized, degradedMode);
+          doneResponse = finalized;
+          handlers?.onEvent?.({ event: "done", data: finalized });
+        } else if (frame.event === "error") {
+          const errPayload = parsedData as ErrorResponse;
+          serverError = errPayload;
+          handlers?.onEvent?.({ event: "error", data: errPayload });
+        }
+      },
+      signal,
+    );
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    if (eventCount === 0) {
+      return sendChatTurn(bodyPayload, signal);
+    }
+    throw new ApiClientError({
+      status: 0,
+      errorCode: "stream_interrupted",
+      message: "Streaming response interrupted before completion. Please retry.",
+      retriable: true,
+      requestId: headerRequestId,
+      degradedMode,
+    });
+  }
+
+  if (serverError !== null) {
+    const errPayload: ErrorResponse = serverError;
+    throw new ApiClientError({
+      status: 500,
+      errorCode: errPayload.error_code || "internal_error",
+      message: errPayload.message || "Streaming error occurred.",
+      retriable: Boolean(errPayload.retriable),
+      requestId: errPayload.request_id || headerRequestId,
+      degradedMode,
+      details: errPayload.details ?? null,
+    });
+  }
+
+  if (doneResponse !== null) {
+    return doneResponse;
+  }
+
+  if (eventCount === 0) {
+    return sendChatTurn(bodyPayload, signal);
+  }
+
+  throw new ApiClientError({
+    status: 0,
+    errorCode: "stream_interrupted",
+    message: "Streaming response closed before completion. Please retry.",
+    retriable: true,
+    requestId: headerRequestId,
+    degradedMode,
   });
 }
 

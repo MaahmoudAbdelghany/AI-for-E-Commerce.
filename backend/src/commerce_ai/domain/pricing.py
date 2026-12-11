@@ -12,41 +12,49 @@ DEFAULT_SERPER_COST_PER_CALL_USD = Decimal("0.0005")
 
 @dataclass(frozen=True, slots=True)
 class ModelRate:
-    """USD per 1M input and output tokens for a routed LLM model."""
+    """USD per 1M input, optional cached input, and output tokens for a routed LLM model."""
 
     input_usd_per_1m: Decimal
     output_usd_per_1m: Decimal
+    cached_input_usd_per_1m: Decimal | None = None
 
 
 FALLBACK_MODEL_RATE = ModelRate(
     input_usd_per_1m=Decimal("0.60"),
     output_usd_per_1m=Decimal("2.50"),
+    cached_input_usd_per_1m=None,
 )
 
 DEFAULT_MODEL_RATES: dict[str, ModelRate] = {
     "gemini/gemini-2.5-flash": ModelRate(
         input_usd_per_1m=Decimal("0.15"),
         output_usd_per_1m=Decimal("0.60"),
+        cached_input_usd_per_1m=Decimal("0.0375"),
     ),
     "gemini/gemini-2.5-flash-lite": ModelRate(
         input_usd_per_1m=Decimal("0.10"),
         output_usd_per_1m=Decimal("0.40"),
+        cached_input_usd_per_1m=Decimal("0.025"),
     ),
     "groq/llama-3.3-70b-versatile": ModelRate(
         input_usd_per_1m=Decimal("0.59"),
         output_usd_per_1m=Decimal("0.79"),
+        cached_input_usd_per_1m=None,
     ),
     "openai/gpt-4o-mini": ModelRate(
         input_usd_per_1m=Decimal("0.15"),
         output_usd_per_1m=Decimal("0.60"),
+        cached_input_usd_per_1m=Decimal("0.075"),
     ),
     "fake": ModelRate(
         input_usd_per_1m=Decimal("0"),
         output_usd_per_1m=Decimal("0"),
+        cached_input_usd_per_1m=Decimal("0"),
     ),
     "fake/deterministic": ModelRate(
         input_usd_per_1m=Decimal("0"),
         output_usd_per_1m=Decimal("0"),
+        cached_input_usd_per_1m=Decimal("0"),
     ),
 }
 
@@ -99,9 +107,23 @@ def estimate_llm_call_cost(
         usage.model,
         pricing_table=pricing_table,
     )
-    input_cost = (Decimal(usage.input_tokens) * rate.input_usd_per_1m) / _ONE_MILLION
+    cached_tokens = min(max(0, usage.cached_input_tokens), usage.input_tokens)
+    uncached_tokens = usage.input_tokens - cached_tokens
+    cached_rate = (
+        rate.cached_input_usd_per_1m
+        if rate.cached_input_usd_per_1m is not None
+        else rate.input_usd_per_1m
+    )
+    undiscounted_input_cost = (Decimal(usage.input_tokens) * rate.input_usd_per_1m) / _ONE_MILLION
+    raw_input_cost = (
+        Decimal(uncached_tokens) * rate.input_usd_per_1m + Decimal(cached_tokens) * cached_rate
+    ) / _ONE_MILLION
+    input_cost = min(undiscounted_input_cost, max(Decimal("0"), raw_input_cost))
     output_cost = (Decimal(usage.output_tokens) * rate.output_usd_per_1m) / _ONE_MILLION
     return input_cost, output_cost, input_cost + output_cost, is_fallback
+
+
+calculate_llm_call_cost = estimate_llm_call_cost
 
 
 def calculate_turn_cost(

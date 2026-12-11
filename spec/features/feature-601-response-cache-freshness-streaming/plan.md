@@ -5,7 +5,7 @@
 - **Phase branch**: `phase/6-performance-streaming-ops`
 - **Phase overview (authoritative)**: [`phase-overview.md`](../../phases/phase-6-performance-streaming-ops/phase-overview.md) — shared decisions `P1`–`P14` and the Cross-Feature Contract
 - **Size**: Medium — 5 execution groups across config/domain freshness primitives, LLM adapters/pricing, the LangGraph workflow, the FastAPI layer, and the Next.js proxy + UI. No new dependency, no new table, no new invariant.
-- **Status**: Spec ready
+- **Status**: Committed
 
 ---
 
@@ -119,7 +119,7 @@ flowchart TD
    - Legacy JSON (cache, sessions) without the new fields must still parse.
 3. **L2 module** (`agent/response_cache.py`, new, pure — imports only `domain`, `config`, and `agent`): key builder, cacheability predicate, `cache_layer` resolver, a payload model (offers, ranking result, reply, status, source mode, `degraded_fewer_than_k`, written-at), and freshness check. On read the payload is re-validated through domain models (trusted-cache context as in L1). Invalid, stale, or corrupt → miss. `CacheStoreError` on get/set → logged and ignored (fail-open).
 4. **Workflow** (`agent/graph.py`): constructor gains `response_cache: CacheStore | None = None` and an injectable UTC clock. The graph gains an L2 lookup node on the `route → fetch_catalog` edge and an L2 write step after `explain`. The single turn core consumes `astream(stream_mode="updates")`. `run_turn(..., event_sink=None)` keeps its existing signature otherwise. Sink exceptions are swallowed and logged. LLM call counts are unchanged.
-5. **API** (`api/routes.py`, `api/schemas.py`, new `api/sse.py`, new `api/turn_logging.py`): a shared gate helper; `POST /api/v1/chat/stream` (OpenAPI documents `text/event-stream` + the same error responses as `/chat`); event payload schemas: `intent` `{request_id, action, active_intent, language}`, `offers` `{request_id, top_offers}`, `summary` `{request_id, reply, status}`, `done` = `ChatResponse`, `error` = `ErrorResponse`. SSE framing is `event: <name>` + one-line UTF-8 JSON `data:` + blank line, with `ensure_ascii=False`. `chat_turn_completed` is emitted by both endpoints.
+5. **API** (`api/routes.py`, `api/schemas.py`, new `api/sse.py`, new `api/turn_logging.py`): a shared gate helper; `POST /api/v1/chat/stream` (OpenAPI documents `text/event-stream` + the same error responses as `/chat`); typed event payload schemas: `StreamIntentEvent` (`action`, `status`, `intent`, `language`, `tier_used`), `StreamOffersEvent` (`top_offers`, `ranking_result`, `catalog_called`, `catalog_cache_hit`, `catalog_source_mode`, `cache_layer`), `StreamSummaryEvent` (`reply`, `action`, `status`, `used_template_summary`, `degraded_reason`), `done` = `ChatResponse`, `error` = `ErrorResponse`. SSE framing is `event: <name>` + one-line UTF-8 JSON `data:` + blank line, with `ensure_ascii=False`. `chat_turn_completed` is emitted by both endpoints.
 6. **Adapters**: Gemini/OpenAI-compatible cached-token parsing; router preserves the field on fallback; Langfuse generation usage + trace metadata; `domain/pricing.py` cached rates. Seed/Serper stamp `fetched_at`; `CachedCatalogProvider` gets `catalog_version`-namespaced keys (a public helper for the L1 key so tests and Feature 6.3 reuse it), the effective TTL from the factory, preserve/stamp `fetched_at`, and the read-time freshness guard.
 7. **Frontend**: `contracts.ts` (`fetched_at?: string | null`, `cache_layer?`, stream event types); new `lib/sse.ts` (incremental parser: chunk boundaries, CRLF, comments, multi-event chunks); `api.ts` `streamChatTurn(payload, handlers, signal)` → `Promise<ChatResponse>` with D15 fallback, attaching `degradedMode` like `requestJson`; `proxy.ts` (D14); `format.ts` `formatLastUpdated(fetchedAtIso, now, language)` using `Intl.RelativeTimeFormat` with Latin digits; `i18n.ts` labels; `OfferCard.tsx` renders the line (hidden when absent/invalid, `dir="auto"`); `storage.ts` preserves the validated `fetched_at` and `cache_layer`; `ShoppingWorkspace.tsx` uses streaming with provisional cards on `offers` and finalization on `done`, under the existing epoch/abort guards; `frontend/.env.example` documents `NEXT_PUBLIC_CHAT_STREAMING`.
 
@@ -131,11 +131,13 @@ flowchart TD
 | :--- | :--- | :--- |
 | `backend/src/commerce_ai/config/settings.py` | Modify | `sale_mode`, `sale_mode_cache_ttl_seconds`, `catalog_version`, `response_cache_enabled`, `effective_cache_ttl_seconds`, `safe_summary()` |
 | `backend/src/commerce_ai/config/scoring.py` | Modify | `SCORING_VERSION` constant |
+| `backend/src/commerce_ai/config/__init__.py` | Modify | Export `SCORING_VERSION` |
 | `backend/.env.example` | Modify | Document `SALE_MODE`, `SALE_MODE_CACHE_TTL_SECONDS`, `CATALOG_VERSION`, `RESPONSE_CACHE_ENABLED` (no secrets) |
 | `backend/src/commerce_ai/domain/models.py` | Modify | `ProductOffer.fetched_at`, `cached_input_tokens` on `LLMResponse`/`LLMCallUsage`, `TurnTelemetry.cache_layer`, `TurnTraceRecord` version fields, `TurnStreamEvent` |
 | `backend/src/commerce_ai/domain/__init__.py` | Modify | Export new domain types if the package re-exports models |
 | `backend/src/commerce_ai/domain/pricing.py` | Modify | Optional cached-input rate on `ModelRate`; discounted cost; conservative default |
-| `backend/src/commerce_ai/adapters/observability/pricing.py` | Modify | Re-export any new pricing names |
+| `backend/src/commerce_ai/adapters/observability/pricing.py` | Modify | Re-export `calculate_llm_call_cost` alias and updated pricing helpers |
+| `backend/src/commerce_ai/adapters/observability/__init__.py` | Modify | Export `calculate_llm_call_cost` |
 | `backend/src/commerce_ai/agent/prompts.py` | Modify | `PROMPT_VERSION`; static-prefix ordering preserved/enforced *(Sensitive Area)* |
 | `backend/src/commerce_ai/agent/intent.py` | Modify | Call #1 user payload: stable fields first, `message` last (system prompt text unchanged) *(Sensitive Area)* |
 | `backend/src/commerce_ai/agent/response_cache.py` | Create | Pure L2 key builder, cacheability policy, payload model, freshness check, `cache_layer` resolver |
@@ -162,12 +164,16 @@ flowchart TD
 | `backend/tests/unit/test_llm_clients.py` | Modify | Cached-token parsing, clamp, router preservation |
 | `backend/tests/unit/test_observability.py` | Modify | Cached-token pricing; Langfuse metadata/usage fields |
 | `backend/tests/unit/test_guardrails_and_intent.py` | Modify | Call #1 ordering (`message` last; system prompt unchanged) |
+| `backend/tests/unit/test_ranking.py` | Modify | Assert `rank_top_offers` ignores `fetched_at` while preserving offer timestamp (`T1.10`) |
 | `backend/tests/unit/test_agent_graph.py` | Modify | Event order per path; `run_turn` ≡ sink-mode result; sink failure isolation |
 | `backend/tests/unit/test_api_middleware_and_schemas.py` | Modify | SSE framing, event schemas, stream path rate-limited |
-| `backend/tests/integration/test_cached_catalog.py` | Modify | Namespaced L1 key, effective TTL, `fetched_at` preserved, freshness guard |
+| `backend/tests/integration/test_cached_catalog.py` | Modify | Namespaced L1 key (`build_l1_catalog_cache_key`), effective TTL, `fetched_at` preserved, freshness guard |
+| `backend/tests/integration/test_phase1_e2e.py` | Modify | Align L1 Redis TTL check with `build_l1_catalog_cache_key` |
+| `backend/tests/integration/test_phase2_e2e.py` | Modify | Align L1 Redis TTL check with `build_l1_catalog_cache_key` |
+| `backend/tests/integration/test_observability_pipeline.py` | Modify | Align exact-shape assertions with additive `cached_input_tokens` and `cache_layer` |
 | `backend/tests/integration/test_response_cache_workflow.py` | Create | L2 miss→hit across sessions, invalidation, non-cacheable turns, fail-open, corrupt entries |
 | `backend/tests/integration/test_chat_stream_endpoint.py` | Create | SSE endpoint, gate parity, quota/spend once, disconnect, error event, per-turn log |
-| `backend/tests/integration/test_fastapi_endpoints.py` | Modify | Align exact-shape assertions with additive `cache_layer` / `fetched_at`; `/chat` per-turn log |
+| `backend/tests/integration/test_fastapi_endpoints.py` | Modify | L2 hit + `/chat` structured `chat_turn_completed` log verification |
 | `frontend/src/lib/contracts.ts` | Modify | `fetched_at`, `cache_layer`, stream event types |
 | `frontend/src/lib/sse.ts` | Create | Incremental SSE parser |
 | `frontend/src/lib/api.ts` | Modify | `streamChatTurn` with fallback rules + kill switch |
@@ -176,6 +182,7 @@ flowchart TD
 | `frontend/src/lib/i18n.ts` | Modify | AR/EN "last updated" + streaming progress strings |
 | `frontend/src/lib/storage.ts` | Modify | Preserve validated `fetched_at` and `cache_layer` on restore |
 | `frontend/src/components/workspace/OfferCard.tsx` | Modify | Render "last updated" line |
+| `frontend/src/components/workspace/ChatThread.tsx` | Modify | Progressive `streamingStatusMessage` and `streamingReply` rendering in `aria-live` region |
 | `frontend/src/components/workspace/ShoppingWorkspace.tsx` | Modify | Streaming submit path, progressive rendering, finalize on `done` |
 | `frontend/.env.example` | Modify | Document `NEXT_PUBLIC_CHAT_STREAMING` |
 | `frontend/tests/unit/sse-parser.test.ts` | Create | Parser unit tests |
@@ -184,6 +191,7 @@ flowchart TD
 | `frontend/tests/unit/offer-card-and-banners.test.tsx` | Modify | "Last updated" AR/EN render and hidden case |
 | `frontend/tests/integration/proxy-routes.test.ts` | Modify | SSE pass-through, cookie behavior, allowlist/405/404 |
 | `frontend/tests/integration/shopping-workspace.test.tsx` | Modify | Progressive rendering and fallback in the workspace |
+| `frontend/tests/integration/phase3-e2e.test.tsx` | Modify | Pin `NEXT_PUBLIC_CHAT_STREAMING=false` to exercise REST kill-switch across Phase 3 E2E |
 
 **Explicitly unchanged**: `frontend/src/app/api/v1/[...path]/route.ts` (the catch-all already forwards `chat/stream`; `dynamic = "force-dynamic"`), `backend/src/commerce_ai/api/session_tokens.py`, `backend/migrations/**`, `infra/**`, `.github/workflows/**`.
 

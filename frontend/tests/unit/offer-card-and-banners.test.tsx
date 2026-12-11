@@ -241,6 +241,54 @@ describe("OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (un
     }
   });
 
+  it("OfferCard renders localized RTL-safe last updated line for valid fetched_at and omits missing/invalid (T1.16)", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-06-01T12:30:00Z"));
+      const enDict = getDictionary("en");
+      const arDict = getDictionary("ar");
+
+      const validOffer = buildOffer({
+        offer: {
+          offer_id: "eg-ts-1",
+          title: "Timestamped Anker",
+          price: "1999.00",
+          currency: "EGP",
+          store: "noon",
+          country: "EG",
+          url: "https://www.noon.com/egypt-en/anker/p/",
+          rating: 4.7,
+          review_count: 100,
+          image_url: null,
+          in_stock: true,
+          fetched_at: "2026-06-01T12:25:00Z",
+        },
+      });
+
+      const { rerender } = render(<OfferCard rankedOffer={validOffer} language="en" t={enDict} />);
+      const enUpdated = screen.getByText("Last updated: 5 minutes ago");
+      expect(enUpdated).toHaveAttribute("dir", "auto");
+
+      rerender(<OfferCard rankedOffer={validOffer} language="ar" t={arDict} />);
+      const arUpdated = screen.getByText("آخر تحديث: قبل 5 دقائق");
+      expect(arUpdated).toHaveAttribute("dir", "auto");
+
+      const noTsOffer = buildOffer({
+        offer: { ...validOffer.offer, fetched_at: null },
+      });
+      rerender(<OfferCard rankedOffer={noTsOffer} language="en" t={enDict} />);
+      expect(screen.queryByText(/Last updated:/i)).not.toBeInTheDocument();
+
+      const badTsOffer = buildOffer({
+        offer: { ...validOffer.offer, fetched_at: "invalid-date" },
+      });
+      rerender(<OfferCard rankedOffer={badTsOffer} language="ar" t={arDict} />);
+      expect(screen.queryByText(/آخر تحديث:/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ProductComparisonGrid preserves exact server rank order without client sorting or fake padding", () => {
     const enDict = getDictionary("en");
 

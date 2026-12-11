@@ -22,7 +22,9 @@ from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.ports import RateLimiter
 
 VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$", re.ASCII)
-DEFAULT_RATE_LIMITED_PATHS: frozenset[str] = frozenset({"/api/v1/chat", "/api/v1/search"})
+DEFAULT_RATE_LIMITED_PATHS: frozenset[str] = frozenset(
+    {"/api/v1/chat", "/api/v1/chat/stream", "/api/v1/search"}
+)
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address

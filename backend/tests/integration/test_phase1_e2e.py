@@ -10,7 +10,10 @@ from commerce_ai.adapters.cache import redis_store as redis_store_module
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
-from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
+from commerce_ai.adapters.catalog.cached_provider import (
+    CachedCatalogProvider,
+    build_l1_catalog_cache_key,
+)
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.config.markets import MARKET_REGISTRY
@@ -88,7 +91,7 @@ async def test_phase1_e2e_bilingual_traps_and_cache_across_markets(
         assert all(offer.currency == expected_currency for offer in miss_result.offers)
 
         if fake_redis is not None:
-            ttl = await fake_redis.ttl(intent.catalog_cache_key())
+            ttl = await fake_redis.ttl(build_l1_catalog_cache_key(intent))
             assert 0 < ttl <= 1800
 
         # Repeat normalized query: cache hit with zero repeat upstream provider calls.

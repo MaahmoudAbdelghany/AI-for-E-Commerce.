@@ -3,6 +3,7 @@
 import ast
 import inspect
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -260,3 +261,24 @@ async def test_seed_provider_arabic_indic_numerals_and_file_errors(tmp_path: Pat
         SearchIntent(query="مقلاة ٥", country=CountryCode.EG)
     )
     assert any("٥" in offer.title for offer in arabic_num_res.offers)
+
+
+async def test_seed_provider_stamps_utc_fetched_at() -> None:
+    """T1.3 — SeedCatalogProvider stamps non-None UTC fetched_at at search execution time."""
+    fixed_ts = datetime(2026, 6, 1, 9, 30, tzinfo=UTC)
+    clock_provider = SeedCatalogProvider(clock=lambda: fixed_ts)
+    res_clock = await clock_provider.search_offers(
+        SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+    )
+    assert res_clock.offers
+    assert all(offer.fetched_at == fixed_ts for offer in res_clock.offers)
+
+    default_provider = SeedCatalogProvider()
+    res_default = await default_provider.search_offers(
+        SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+    )
+    assert res_default.offers
+    assert all(
+        offer.fetched_at is not None and offer.fetched_at.tzinfo == UTC
+        for offer in res_default.offers
+    )
