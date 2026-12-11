@@ -2,9 +2,8 @@
 
 - **Phase branch**: `phase/<N>-<slug>`
 - **Roadmap section**: `spec/roadmap.md` → Phase N
-- **Execution mode**: Phase mode (7 steps, stop after each)
-- **Status**: Draft → Approved (STOP 1: architecture) → Implementing → Built (STOP 2) → Validated (STOP 3) → Merged (Step 7)
-- **Architecture explanation**: <link to the artifact from Step 1>
+- **Execution mode**: Phase mode (6 steps, 4 stops)
+- **Status**: Draft → Approved (STOP 1: spec review) → Implementing → Built (STOP 2) → Validated (STOP 3) → Merged (Step 6)
 - **Sensitive areas touched**: <PROFILE sensitive paths touched by this phase, or "none">
 
 ---
