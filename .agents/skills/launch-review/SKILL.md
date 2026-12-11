@@ -5,7 +5,7 @@ description: Pre-launch readiness review for any project before it goes live for
 
 # launch-review: Step-by-Step Pre-Launch Review & Go/No-Go Gate
 
-> **Place in the SDD lifecycle:** runs once, after **all** roadmap phases are merged (recommended by `sdd-phase` Step 7 after the last phase). It replaces per-phase deep reviews, so check PROFILE "Sensitive Areas" with extra care.
+> **Place in the SDD lifecycle:** runs once, after **all** roadmap phases are merged (`sdd-phase` Step 6) and **`sdd-project-wrapup`** (full project architecture & concepts guides) is complete. It replaces per-phase deep reviews, so check PROFILE "Sensitive Areas" with extra care.
 
 **Inputs (read from disk, never from chat memory):** `spec/mission.md` (targets), `spec/tech.md` (invariants), `spec/sdd-profile.md` (PROFILE: commands, language, sensitive areas, and the **"Launch Review"** section with markets, languages, applicable laws, scenario examples, and failure-drill targets), `spec/system-design.md` (NFRs, gap list), `spec/architecture.md`, `spec/roadmap.md`, deployment runbook (e.g. `infra/**/RUNBOOK.md`), CI workflows, and `CHANGELOG.md`. Skip any that are missing, but name them in the report. If PROFILE has no "Launch Review" section, derive the values from `mission.md`, propose the section to the human at the Step 0 stop, and save it after approval.
 

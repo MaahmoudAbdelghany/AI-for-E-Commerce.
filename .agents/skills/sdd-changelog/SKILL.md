@@ -1,6 +1,6 @@
 ---
 name: sdd-changelog
-description: Updates CHANGELOG.md in plain, stakeholder-friendly language for any project after a feature is approved (called by sdd-review in feature mode) or at phase completion (called by sdd-phase Step 7 / sdd-replan mode D). Use when the user says "update the changelog" or "write release notes". Reads the feature spec, any review, and the diff, never chat memory.
+description: Updates CHANGELOG.md in plain, stakeholder-friendly language for any project after a feature is approved (called by sdd-review in feature mode) or at phase completion (called by sdd-phase Step 6 / sdd-replan mode D). Use when the user says "update the changelog" or "write release notes". Reads the feature spec, any review, and the diff, never chat memory.
 ---
 
 # sdd-changelog — Talk to Stakeholders

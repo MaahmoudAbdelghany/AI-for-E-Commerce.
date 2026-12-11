@@ -29,8 +29,8 @@ Propose diff-style: phases (goal), `Feature X.Y` lines (title, paths), order, de
 After approval: update the constitution, add an ADR for significant technical decisions, and **propagate** to affected specs and code (small propagation → now; large → schedule via mode B). Validate, present the diff, and commit after approval.
 
 ## D — Phase Close
-> Phase mode: `sdd-phase` Steps 5–7 already cover validation, changelog, push, merge, and the retrospective. Use only items 3 and 6 here if asked. Items 1–2 apply to feature mode.
-1. All phase features are `- [x]` (feature mode: each with `review.md`). 2. Full validation suite (deep review only if the human asks). 3. **Retrospective**: what went well, spec gaps, process friction → candidates for mode E. 4. `sdd-changelog` phase summary. 5. 🛑 Approval → PR (preferred) or `git merge --no-ff phase/<N>-<slug>`, then push the main branch. 6. Propose the next phase branch, or `launch-review` if this was the last roadmap phase.
+> Phase mode: `sdd-phase` Steps 5–6 already cover validation, changelog, push, merge, and the retrospective. Use only items 3 and 6 here if asked. Items 1–2 apply to feature mode.
+1. All phase features are `- [x]` (feature mode: each with `review.md`). 2. Full validation suite (deep review only if the human asks). 3. **Retrospective**: what went well, spec gaps, process friction → candidates for mode E. 4. `sdd-changelog` phase summary. 5. 🛑 Approval → PR (preferred) or `git merge --no-ff phase/<N>-<slug>`, then push the main branch. 6. Propose the next phase branch, or `sdd-project-wrapup` followed by `launch-review` if this was the last roadmap phase.
 
 ## E — Process Improvement
 Describe the friction with evidence → propose edits to the profile, the conventions, templates, or skills, or a new skill. Decide **scope**: project-only (`spec/sdd-profile.md` or the project's `.agents/skills/`) vs global (`.agents/skills/`). Keep skills project-agnostic: project details belong in the profile. After approval → edit on `replan/sdd-process-<topic>` (global skill edits are outside the repo; report them explicitly).
