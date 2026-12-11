@@ -3,7 +3,7 @@
 - **Phase branch**: `phase/6-performance-streaming-ops`
 - **Roadmap section**: `spec/roadmap.md` → Phase 6
 - **Execution mode**: Phase mode (7 steps, stop after each; Sensitive Areas flagged for STOP 1, STOP 2, and `launch-review`)
-- **Status**: Built
+- **Status**: Validated
 - **Architecture explanation**: [phase-6-architecture.md](file:///C:/Users/sadim/.gemini/antigravity/brain/23ff8a91-2da7-490a-856b-140edd88a49f/phase-6-architecture.md)
 - **Sensitive areas touched** (`spec/sdd-profile.md`):
   - **CI/CD pipelines**: `.github/workflows/live-evals.yml` (new, Feature 6.2). `ci.yml` stays unchanged unless a check must be added for new test files (none expected).
@@ -105,14 +105,27 @@ flowchart TD
 ---
 
 ## 5. Phase-Level Integration Validation (run in Step 5)
-- [ ] PI.1 — End-to-end (new `backend/tests/integration/test_phase6_e2e.py`): stream a first shopping turn (L2 miss) → events in order `intent`, `offers`, `summary`, `done` with `request_id`; repeat the same turn in a new session → L2 hit with identical offers, `cache_layer="l2"`, `0` spend; send 👍 for that `request_id` → `200`; send feedback for a foreign `request_id` → `404`; with `sale_mode=True` the L1/L2 TTL is 600 s; offers carry `fetched_at`; concurrent identical intents across two provider instances sharing a fake lock → one upstream fetch.
-- [ ] PI.2 — Full suites: `uv run --directory backend pytest -v` and `npm --prefix frontend test`.
-- [ ] PI.3 — Lint / format / type / build: `uv lock --directory backend --check`, `uv run --directory backend ruff check .`, `uv run --directory backend ruff format --check .`, `uv run --directory backend mypy src`, `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend run build`.
-- [ ] PI.4 — Extra gates: `uv run --directory backend pytest tests/evals -v` (≥ 90 % pass, 0 % hallucination, `max_llm ≤ 2`).
+- [x] PI.1 — End-to-end (new `backend/tests/integration/test_phase6_e2e.py`): stream a first shopping turn (L2 miss) → events in order `intent`, `offers`, `summary`, `done` with `request_id`; repeat the same turn in a new session → L2 hit with identical offers, `cache_layer="l2"`, `0` spend; send 👍 for that `request_id` → `200`; send feedback for a foreign `request_id` → `404`; with `sale_mode=True` the L1/L2 TTL is 600 s; offers carry `fetched_at`; concurrent identical intents across two provider instances sharing a fake lock → one upstream fetch.
+- [x] PI.2 — Full suites: `uv run --directory backend pytest -v` and `npm --prefix frontend test`.
+- [x] PI.3 — Lint / format / type / build: `uv lock --directory backend --check`, `uv run --directory backend ruff check .`, `uv run --directory backend ruff format --check .`, `uv run --directory backend mypy src`, `npm --prefix frontend run lint`, `npm --prefix frontend run typecheck`, `npm --prefix frontend run build`.
+- [x] PI.4 — Extra gates: `uv run --directory backend pytest tests/evals -v` (≥ 90 % pass, 0 % hallucination, `max_llm ≤ 2`).
 - [ ] PI.5 — Manual (human): browser check of progressive rendering, fallback when the stream route is blocked, 👍/👎, and "last updated" in Arabic and English; Locust smoke run command from Feature 6.3.
 
 | Check | Command | Result | Date |
 | :--- | :--- | :--- | :--- |
+| **PI.1** (Backend E2E) | `uv run --directory backend --no-sync pytest tests/integration/test_phase6_e2e.py -v` | Exit `0`: `3 passed, 1 warning in 4.75s` (collected `3 items`) | 2026-12-11 |
+| **PI.2** (Backend suite) | `uv run --directory backend --no-sync pytest -v` | Exit `0`: `321 passed, 2 deselected, 1 warning in 56.60s` (`collected 323 items / 2 deselected / 321 selected`; `42` executed test files out of `44` `test_*.py` files under `backend/tests`) | 2026-12-11 |
+| **PI.2** (Frontend suite) | `npm.cmd --prefix frontend test` (`vitest run`) | Exit `0`: `9 passed (9)` test files, `55 passed (55)` tests, Vitest duration `25.54s` (wall `28.68s`) | 2026-12-11 |
+| **PI.3** (Backend lock) | `uv lock --directory backend --check` | Exit `0`: `Resolved 98 packages in 2ms` | 2026-12-11 |
+| **PI.3** (Backend lint) | `uv run --directory backend --no-sync ruff check .` | Exit `0`: `All checks passed!` | 2026-12-11 |
+| **PI.3** (Backend format) | `uv run --directory backend --no-sync ruff format --check .` | Exit `0`: `121 files already formatted` | 2026-12-11 |
+| **PI.3** (Backend types) | `uv run --directory backend --no-sync mypy src` | Exit `0`: `Success: no issues found in 71 source files` | 2026-12-11 |
+| **PI.3** (Frontend lint) | `npm.cmd --prefix frontend run lint` (`eslint src tests`) | Exit `0` (wall `6.76s`) | 2026-12-11 |
+| **PI.3** (Frontend types) | `npm.cmd --prefix frontend run typecheck` (`tsc --noEmit`) | Exit `0` (wall `4.26s`) | 2026-12-11 |
+| **PI.3** (Frontend build) | `npm.cmd --prefix frontend run build` (`next build` 15.5.29) | Exit `0`: compiled `3.8s` / `4/4` static pages (wall `54.97s`) | 2026-12-11 |
+| **PI.4** (Golden evals) | `uv run --directory backend --no-sync pytest tests/evals -v` | Exit `0`: `1 passed, 1 deselected, 1 warning in 2.42s` (`collected 2 items / 1 deselected / 1 selected`); `evaluate_scenarios(load_golden_dataset())`: `39/39` passed (`100.0%` >= `90%`), `hallucination_rate=0.0%`, `anti_accessory_compliance_rate=100.0%`, `safety_compliance_rate=100.0%`, `max_llm_calls_per_turn=2`, `max_estimated_unit_cost_usd=$0.0008090` (<= `$0.002`), `mean_estimated_unit_cost_usd=$0.0005423...`, `total_cost_usd=$0.0237675` | 2026-12-11 |
+| **PI.4** (Live opt-in skip) | `uv run --directory backend --no-sync pytest tests/evals/test_live_evals.py -m live -v` | Exit `0`: `1 skipped, 1 warning in 0.71s` (clean skip without `LIVE_EVAL_OPT_IN=1`) | 2026-12-11 |
+| **PI.5** (Manual human checks) | Browser streaming/fallback/👍👎/freshness + Locust smoke command (Feature 6.3) | Pending manual human check | 2026-12-11 |
 
 ---
 
