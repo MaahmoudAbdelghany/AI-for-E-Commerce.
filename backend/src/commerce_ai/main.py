@@ -15,6 +15,11 @@ from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.cache.redis_store import RedisCacheStore
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
+from commerce_ai.adapters.lock import (
+    InMemoryDistributedLock,
+    RedisDistributedLock,
+    create_distributed_lock,
+)
 from commerce_ai.adapters.observability.factory import create_telemetry_tracer
 from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.adapters.quota.factory import create_quota_store, create_spend_ledger
@@ -35,6 +40,7 @@ from commerce_ai.domain.ports import (
     CacheStore,
     CatalogProvider,
     DailyQuotaStore,
+    DistributedLock,
     LLMClient,
     RateLimiter,
     SessionRepository,
@@ -49,9 +55,21 @@ _APP_VERSION = "0.1.0"
 _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "chat", "description": "Multi-turn Arabic/English shopping assistant workflow."},
     {"name": "search", "description": "Direct zero-LLM deterministic Top-3 catalog search."},
+    {"name": "feedback", "description": "Session-bound thumbs feedback for assistant turns."},
     {"name": "markets", "description": "Supported regional markets, currencies, and stores."},
     {"name": "system", "description": "Operational health and readiness probes."},
 ]
+
+
+def _describe_distributed_lock(lock: DistributedLock | None) -> str:
+    """Return non-sensitive distributed-lock backend label."""
+    if lock is None:
+        return "disabled"
+    if isinstance(lock, RedisDistributedLock):
+        return "redis"
+    if isinstance(lock, InMemoryDistributedLock):
+        return "memory"
+    return "custom"
 
 
 def _describe_rate_limiter(limiter: RateLimiter) -> tuple[str, bool]:
@@ -134,11 +152,26 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             else:
                 application.state.cache_backend = "memory"
                 application.state.cache_degraded = bool(settings.redis_url)
+            shared_redis_for_lock = (
+                upgraded_cache._client if isinstance(upgraded_cache, RedisCacheStore) else None
+            )
+            if application.state._owns_distributed_lock:
+                previous_lock = application.state.distributed_lock
+                upgraded_lock = create_distributed_lock(
+                    settings,
+                    redis_client=shared_redis_for_lock,
+                )
+                application.state.distributed_lock = upgraded_lock
+                application.state.distributed_lock_backend = _describe_distributed_lock(
+                    upgraded_lock
+                )
+                await _safe_close_resource(previous_lock, settings=settings)
             application.state.catalog_provider = create_catalog_provider(
                 settings,
                 cache=upgraded_cache,
                 http_client=shared_http_client,
                 circuit_breakers=circuit_breakers,
+                distributed_lock=application.state.distributed_lock,
             )
             await _safe_close_resource(previous_catalog, settings=settings)
             await _safe_close_resource(previous_cache, settings=settings)
@@ -238,8 +271,17 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             key_prefix=settings.rate_limit_key_prefix,
             cooldown_seconds=settings.rate_limit_redis_cooldown_seconds,
         )
+        structlog.get_logger("commerce_ai.lock").info(
+            "distributed_lock_initialized",
+            backend=application.state.distributed_lock_backend,
+            ttl_ms=settings.distributed_lock_ttl_ms,
+            key_prefix=settings.distributed_lock_key_prefix,
+        )
 
         if application.state._owns_workflow:
+            active_response_cache = (
+                application.state.cache_store if settings.response_cache_enabled else None
+            )
             application.state.workflow = ShoppingAssistantWorkflow(
                 settings=settings,
                 catalog_provider=application.state.catalog_provider,
@@ -247,6 +289,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 llm_client=application.state.llm_client,
                 scoring_config=settings.scoring,
                 telemetry_tracer=application.state.telemetry_tracer,
+                response_cache=active_response_cache,
             )
 
         yield
@@ -259,6 +302,8 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             await _safe_close_resource(application.state.rate_limiter, settings=settings)
         if application.state._owns_catalog_provider:
             await _safe_close_resource(application.state.catalog_provider, settings=settings)
+        if application.state._owns_distributed_lock:
+            await _safe_close_resource(application.state.distributed_lock, settings=settings)
         if application.state._owns_cache_store:
             await _safe_close_resource(application.state.cache_store, settings=settings)
         if application.state._owns_llm_client:
@@ -284,6 +329,7 @@ def create_app(
     daily_quota_store: DailyQuotaStore | None = None,
     spend_ledger: SpendLedger | None = None,
     circuit_breakers: CircuitBreakerRegistry | None = None,
+    distributed_lock: DistributedLock | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
     resolved_settings = settings if settings is not None else AppSettings()
@@ -296,6 +342,7 @@ def create_app(
 
     owns_cache_store = catalog_provider is None
     owns_catalog_provider = catalog_provider is None
+    owns_distributed_lock = catalog_provider is None and distributed_lock is None
     owns_llm_client = llm_client is None and workflow is None
     owns_session_repository = session_repository is None
     owns_workflow = workflow is None
@@ -305,19 +352,28 @@ def create_app(
     owns_spend_ledger = spend_ledger is None
 
     resolved_cache_store: CacheStore | None
+    resolved_distributed_lock: DistributedLock | None
     resolved_catalog_provider: CatalogProvider
     if catalog_provider is not None:
         resolved_cache_store = None
+        resolved_distributed_lock = distributed_lock
         resolved_catalog_provider = catalog_provider
         cache_backend = "custom"
     else:
         resolved_cache_store = InMemoryTTLCache()
+        resolved_distributed_lock = (
+            distributed_lock
+            if distributed_lock is not None
+            else create_distributed_lock(resolved_settings)
+        )
         resolved_catalog_provider = create_catalog_provider(
             resolved_settings,
             cache=resolved_cache_store,
             circuit_breakers=resolved_circuit_breakers,
+            distributed_lock=resolved_distributed_lock,
         )
         cache_backend = "memory"
+    distributed_lock_backend = _describe_distributed_lock(resolved_distributed_lock)
 
     resolved_llm_client: LLMClient | None
     if llm_client is not None:
@@ -365,6 +421,9 @@ def create_app(
         spend_ledger if spend_ledger is not None else InMemorySpendLedger()
     )
 
+    resolved_response_cache = (
+        resolved_cache_store if resolved_settings.response_cache_enabled else None
+    )
     resolved_workflow = (
         workflow
         if workflow is not None
@@ -375,6 +434,7 @@ def create_app(
             llm_client=resolved_llm_client,
             scoring_config=resolved_settings.scoring,
             telemetry_tracer=resolved_tracer,
+            response_cache=resolved_response_cache,
         )
     )
 
@@ -391,8 +451,11 @@ def create_app(
 
     application.state.settings = resolved_settings
     application.state.cache_store = resolved_cache_store
+    application.state.feedback_store = InMemoryTTLCache(max_entries=10_000)
     application.state.cache_backend = cache_backend
     application.state.cache_degraded = False
+    application.state.distributed_lock = resolved_distributed_lock
+    application.state.distributed_lock_backend = distributed_lock_backend
     application.state.catalog_provider = resolved_catalog_provider
     application.state.llm_client = resolved_llm_client
     application.state.session_repository = resolved_session_repo
@@ -410,6 +473,7 @@ def create_app(
 
     application.state._owns_cache_store = owns_cache_store
     application.state._owns_catalog_provider = owns_catalog_provider
+    application.state._owns_distributed_lock = owns_distributed_lock
     application.state._owns_llm_client = owns_llm_client
     application.state._owns_session_repository = owns_session_repository
     application.state._owns_telemetry_tracer = owns_telemetry_tracer

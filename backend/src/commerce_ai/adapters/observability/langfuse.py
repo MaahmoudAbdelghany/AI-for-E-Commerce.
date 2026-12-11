@@ -19,6 +19,8 @@ from commerce_ai.adapters.observability.pricing import (
 from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
 from commerce_ai.domain.models import (
     CostBreakdown,
+    FeedbackRating,
+    FeedbackRecord,
     SearchTraceRecord,
     TurnStatus,
     TurnTraceRecord,
@@ -131,6 +133,10 @@ class LangfuseTracer:
                     "guardrail_reason_code": trace.guardrail_reason_code,
                     "latency_ms": trace.latency_ms,
                     "llm_calls": len(trace.llm_calls),
+                    "cache_layer": trace.cache_layer,
+                    "prompt_version": trace.prompt_version,
+                    "scoring_version": trace.scoring_version,
+                    "catalog_version": trace.catalog_version,
                     "cost_usd": _decimal_float(cost.total_cost_usd),
                     "llm_cost_usd": _decimal_float(cost.llm_total_cost_usd),
                     "catalog_search_cost_usd": _decimal_float(cost.catalog_search_cost_usd),
@@ -171,6 +177,7 @@ class LangfuseTracer:
                             "input": call.input_tokens,
                             "output": call.output_tokens,
                             "total": call.input_tokens + call.output_tokens,
+                            "cached_input_tokens": call.cached_input_tokens,
                             "unit": "TOKENS",
                         },
                         "costDetails": {
@@ -345,6 +352,35 @@ class LangfuseTracer:
         except Exception as exc:
             logger.warning(
                 "Unexpected Langfuse search trace error ignored cleanly: %s",
+                self._scrub_text(f"{type(exc).__name__}: {exc}"),
+            )
+
+    def _build_feedback_batch(self, record: FeedbackRecord) -> list[dict[str, Any]]:
+        now = datetime.now(UTC)
+        score_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"commerce_ai:feedback:{record.request_id}"))
+        return [
+            {
+                "id": str(uuid.uuid4()),
+                "timestamp": _iso_utc(now),
+                "type": "score-create",
+                "body": {
+                    "id": score_id,
+                    "traceId": record.request_id,
+                    "name": "user_feedback",
+                    "value": 1 if record.rating == FeedbackRating.UP else 0,
+                    "dataType": "NUMERIC",
+                },
+            }
+        ]
+
+    async def record_feedback(self, record: FeedbackRecord) -> None:
+        """Post one deterministic Langfuse score-create event best-effort without raising."""
+        try:
+            batch = self._build_feedback_batch(record)
+            await self._post_batch(batch)
+        except Exception as exc:
+            logger.warning(
+                "Unexpected Langfuse feedback trace error ignored cleanly: %s",
                 self._scrub_text(f"{type(exc).__name__}: {exc}"),
             )
 

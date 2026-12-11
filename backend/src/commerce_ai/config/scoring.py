@@ -4,6 +4,8 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+SCORING_VERSION: str = "1"
+
 
 class ScoringConfig(BaseModel):
     """Typed parameters governing value scoring, Bayesian priors, and outlier guards."""

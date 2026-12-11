@@ -30,6 +30,9 @@ dev = [
     "ruff>=0.8,<1.0",
     "mypy>=1.13,<2.0",
 ]
+loadtest = [
+    "locust>=2.32,<3.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/commerce_ai"]

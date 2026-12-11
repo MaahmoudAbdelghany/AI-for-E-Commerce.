@@ -4,6 +4,7 @@ import ast
 import socket
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -851,3 +852,36 @@ def test_offline_determinism_and_performance_budget(monkeypatch: pytest.MonkeyPa
     assert avg_seconds < 0.050, (
         f"Expected < 50 ms CI ceiling per 100-offer ranking call, got {avg_seconds:.6f}s"
     )
+
+
+def test_ranking_ignores_fetched_at_while_preserving_offer_timestamp() -> None:
+    """T1.10 — Ranking scores depend only on price/rating/reviews, while keeping fetched_at."""
+    intent = SearchIntent(query="Anker Soundcore", country=CountryCode.EG)
+    t_old = datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+    t_new = t_old + timedelta(hours=6)
+
+    offers_none = [
+        _make_offer("o1", price="1200.00", rating=4.6, review_count=150),
+        _make_offer("o2", price="1500.00", rating=4.8, review_count=300),
+        _make_offer("o3", price="1800.00", rating=4.4, review_count=80),
+    ]
+    offers_stamped = [
+        offers_none[0].model_copy(update={"fetched_at": t_old}),
+        offers_none[1].model_copy(update={"fetched_at": t_new}),
+        offers_none[2].model_copy(update={"fetched_at": None}),
+    ]
+
+    res_none = rank_top_offers(offers_none, intent)
+    res_stamped = rank_top_offers(offers_stamped, intent)
+    assert [i.offer.offer_id for i in res_none.ranked_offers] == [
+        i.offer.offer_id for i in res_stamped.ranked_offers
+    ]
+    for item_a, item_b in zip(res_none.ranked_offers, res_stamped.ranked_offers, strict=True):
+        assert item_a.value_score == item_b.value_score
+        assert item_a.price_norm == item_b.price_norm
+        assert item_a.bayesian_rating == item_b.bayesian_rating
+        assert item_a.match_reasons == item_b.match_reasons
+    stamped_by_id = {i.offer.offer_id: i.offer.fetched_at for i in res_stamped.ranked_offers}
+    assert stamped_by_id["o1"] == t_old
+    assert stamped_by_id["o2"] == t_new
+    assert stamped_by_id["o3"] is None

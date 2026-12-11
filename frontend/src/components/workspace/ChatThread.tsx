@@ -2,20 +2,36 @@
 
 import { useEffect, useRef } from "react";
 
-import type { ChatMessageItem } from "@/lib/contracts";
+import type { ChatMessageItem, FeedbackRating } from "@/lib/contracts";
 import type { TranslationDictionary } from "@/lib/i18n";
+
+import { FeedbackButtons } from "./FeedbackButtons";
 
 export interface ChatThreadProps {
   messages: ChatMessageItem[];
   isLoading: boolean;
   t: TranslationDictionary;
+  streamingStatusMessage?: string | null;
+  streamingReply?: string | null;
+  pendingFeedbackByMessageId?: Record<string, boolean>;
+  feedbackErrorByMessageId?: Record<string, string>;
+  onSubmitFeedback?: (message: ChatMessageItem, rating: FeedbackRating) => void;
 }
 
 /**
  * Bilingual RTL/LTR (`dir="auto"`) chat timeline with turn metadata badges,
  * accessible loading skeleton, and jsdom-safe auto-scroll.
  */
-export function ChatThread({ messages, isLoading, t }: ChatThreadProps) {
+export function ChatThread({
+  messages,
+  isLoading,
+  t,
+  streamingStatusMessage = null,
+  streamingReply = null,
+  pendingFeedbackByMessageId,
+  feedbackErrorByMessageId,
+  onSubmitFeedback,
+}: ChatThreadProps) {
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -92,6 +108,16 @@ export function ChatThread({ messages, isLoading, t }: ChatThreadProps) {
                 >
                   {msg.content}
                 </p>
+
+                {!isUser && Boolean(msg.requestId) && onSubmitFeedback && (
+                  <FeedbackButtons
+                    rating={msg.feedback}
+                    isPending={Boolean(pendingFeedbackByMessageId?.[msg.id])}
+                    errorMessage={feedbackErrorByMessageId?.[msg.id] ?? null}
+                    onSelect={(rating) => onSubmitFeedback(msg, rating)}
+                    t={t}
+                  />
+                )}
               </li>
             );
           })}
@@ -104,11 +130,22 @@ export function ChatThread({ messages, isLoading, t }: ChatThreadProps) {
           aria-live="polite"
           className="me-6 space-y-2 rounded-2xl border border-teal-200 bg-teal-50/40 p-3 text-xs text-teal-900"
         >
-          <p className="font-semibold">{t.workspace.loadingResponse}</p>
-          <div className="space-y-1.5" aria-hidden="true">
-            <div className="h-2.5 w-3/4 animate-pulse rounded bg-teal-200/70" />
-            <div className="h-2.5 w-1/2 animate-pulse rounded bg-teal-200/60" />
-          </div>
+          <p className="font-semibold">
+            {streamingStatusMessage ?? t.workspace.loadingResponse}
+          </p>
+          {streamingReply ? (
+            <p
+              dir="auto"
+              className="min-w-0 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-900"
+            >
+              {streamingReply}
+            </p>
+          ) : (
+            <div className="space-y-1.5" aria-hidden="true">
+              <div className="h-2.5 w-3/4 animate-pulse rounded bg-teal-200/70" />
+              <div className="h-2.5 w-1/2 animate-pulse rounded bg-teal-200/60" />
+            </div>
+          )}
         </div>
       )}
 

@@ -70,6 +70,42 @@ Parameters:
     MaxValue: 10000
     Description: Application-layer distributed Redis sliding-window RPM ceiling per IP.
 
+  ServiceMinCapacity:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: Minimum ECS Fargate task count per service (closed-beta default 1 for 99.5% SLO; GA profile 2 across >=2 AZ PrivateSubnetIds for 99.9% Multi-AZ).
+
+  ServiceMaxCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 10
+    Description: Maximum ECS Fargate task count per service (closed-beta default 5; GA profile 10; hard cap 10).
+
+  CpuTargetUtilization:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 90
+    Description: Target average CPU utilization percentage for ECS TargetTrackingScaling.
+
+  AlbRequestsPerTarget:
+    Type: Number
+    Default: 1200
+    MinValue: 100
+    MaxValue: 10000
+    Description: Target ALB request count per target per minute for ECS TargetTrackingScaling.
+
+  SaleMode:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable sale-day 10-minute price freshness TTL via backend SALE_MODE env var (redeploy to change).
+
   DatabaseUrlSecretArn:
     Type: String
     AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
@@ -508,6 +544,8 @@ Resources:
               Value: !Ref VpcCidrBlock
             - Name: CORS_ALLOWED_ORIGINS
               Value: !Ref CorsAllowedOrigins
+            - Name: SALE_MODE
+              Value: !Ref SaleMode
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn
@@ -602,9 +640,9 @@ Resources:
       Cluster: !Ref EcsCluster
       TaskDefinition: !Ref BackendTaskDefinition
       LaunchType: FARGATE
-      DesiredCount: 2
+      DesiredCount: !Ref ServiceMinCapacity
       DeploymentConfiguration:
-        MinimumHealthyPercent: 50
+        MinimumHealthyPercent: 100
         MaximumPercent: 200
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -625,9 +663,9 @@ Resources:
       Cluster: !Ref EcsCluster
       TaskDefinition: !Ref FrontendTaskDefinition
       LaunchType: FARGATE
-      DesiredCount: 2
+      DesiredCount: !Ref ServiceMinCapacity
       DeploymentConfiguration:
-        MinimumHealthyPercent: 50
+        MinimumHealthyPercent: 100
         MaximumPercent: 200
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -639,6 +677,81 @@ Resources:
         - ContainerName: frontend
           ContainerPort: 3000
           TargetGroupArn: !Ref FrontendTargetGroup
+
+  # =========================================================================
+  # ECS Service Application Auto Scaling (Service-Linked Role; Zero New IAM)
+  # =========================================================================
+  BackendScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref ServiceMaxCapacity
+      MinCapacity: !Ref ServiceMinCapacity
+      ResourceId: !Sub "service/${EcsCluster}/${BackendService.Name}"
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  BackendCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${ProjectName}-${Environment}-backend-cpu"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref BackendScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref CpuTargetUtilization
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  BackendAlbRequestScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${ProjectName}-${Environment}-backend-alb-requests"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref BackendScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref AlbRequestsPerTarget
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub "${InternalBackendAlb.LoadBalancerFullName}/${BackendTargetGroup.TargetGroupFullName}"
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  FrontendScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref ServiceMaxCapacity
+      MinCapacity: !Ref ServiceMinCapacity
+      ResourceId: !Sub "service/${EcsCluster}/${FrontendService.Name}"
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  FrontendCpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${ProjectName}-${Environment}-frontend-cpu"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref FrontendScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref CpuTargetUtilization
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  FrontendAlbRequestScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${ProjectName}-${Environment}-frontend-alb-requests"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref FrontendScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref AlbRequestsPerTarget
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub "${ApplicationLoadBalancer.LoadBalancerFullName}/${FrontendTargetGroup.TargetGroupFullName}"
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
 
 Outputs:
   PublicAlbDnsName:

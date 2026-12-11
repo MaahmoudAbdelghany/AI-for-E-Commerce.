@@ -1,18 +1,29 @@
 """Bounded LangGraph multi-turn shopping workflow orchestrating guardrails, memory, and ranking."""
 
+import inspect
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import ValidationError
 
 from commerce_ai.agent.guardrails import check_input_guardrails, validate_llm_output_prose
 from commerce_ai.agent.intent import extract_turn_intent
-from commerce_ai.agent.prompts import build_explanation_request
+from commerce_ai.agent.prompts import PROMPT_VERSION, build_explanation_request
+from commerce_ai.agent.response_cache import (
+    CachedChatPayload,
+    CacheLayer,
+    build_cached_chat_payload,
+    build_l2_response_cache_key,
+    is_l2_cacheable,
+    is_l2_payload_fresh,
+    resolve_cache_layer,
+)
 from commerce_ai.agent.templates import (
     render_clarification_message,
     render_comparison_summary,
@@ -23,9 +34,14 @@ from commerce_ai.agent.templates import (
     render_spend_cap_cache_miss_message,
     render_store_support_message,
 )
-from commerce_ai.config.scoring import ScoringConfig
+from commerce_ai.config.scoring import SCORING_VERSION, ScoringConfig
 from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
-from commerce_ai.domain.errors import CatalogProviderError, LLMProviderError, SessionStoreError
+from commerce_ai.domain.errors import (
+    CacheStoreError,
+    CatalogProviderError,
+    LLMProviderError,
+    SessionStoreError,
+)
 from commerce_ai.domain.models import (
     CatalogSearchResult,
     CatalogSourceMode,
@@ -42,11 +58,13 @@ from commerce_ai.domain.models import (
     StoreFilter,
     TurnAction,
     TurnStatus,
+    TurnStreamEvent,
     TurnTelemetry,
     TurnTraceRecord,
 )
 from commerce_ai.domain.ports import (
     CacheOnlyCatalogProvider,
+    CacheStore,
     CatalogProvider,
     LLMClient,
     SessionRepository,
@@ -73,6 +91,241 @@ def _append_reason(reasons: list[str], reason: str | None) -> list[str]:
     if reason and reason not in reasons:
         reasons.append(reason)
     return reasons
+
+
+StreamEventSink = Callable[[TurnStreamEvent], Awaitable[None] | None]
+
+
+def _merge_graph_update(state: dict[str, Any], node_output: Mapping[str, Any]) -> None:
+    state.update(node_output)
+
+
+def _format_degraded_reason(state: Mapping[str, Any]) -> str | None:
+    reasons = list(state.get("degraded_reasons", []))
+    return "; ".join(reasons) if reasons else None
+
+
+def _build_events_for_node_update(
+    node_name: str,
+    state: Mapping[str, Any],
+) -> tuple[TurnStreamEvent, ...]:
+    if node_name == "route":
+        action = cast(TurnAction, state["action"])
+        active_intent = cast(SearchIntent | None, state.get("active_intent"))
+        return (
+            TurnStreamEvent(
+                event="intent",
+                data={
+                    "action": action.value,
+                    "status": None,
+                    "intent": (
+                        active_intent.model_dump(mode="json") if active_intent is not None else None
+                    ),
+                    "language": state["language"],
+                    "tier_used": state.get("tier_used"),
+                },
+            ),
+        )
+
+    if node_name == "respond_guard_or_clarify":
+        action = cast(TurnAction, state["action"])
+        status = cast(TurnStatus, state["status"])
+        events: list[TurnStreamEvent] = []
+        if not bool(state.get("guard_allowed", True)):
+            events.append(
+                TurnStreamEvent(
+                    event="intent",
+                    data={
+                        "action": action.value,
+                        "status": status.value,
+                        "intent": None,
+                        "language": state["language"],
+                        "tier_used": None,
+                    },
+                )
+            )
+        events.append(
+            TurnStreamEvent(
+                event="offers",
+                data={
+                    "top_offers": [],
+                    "ranking_result": None,
+                    "catalog_called": False,
+                    "catalog_cache_hit": False,
+                    "catalog_source_mode": None,
+                    "cache_layer": None,
+                },
+            )
+        )
+        events.append(
+            TurnStreamEvent(
+                event="summary",
+                data={
+                    "reply": str(state["reply"]),
+                    "action": action.value,
+                    "status": status.value,
+                    "used_template_summary": bool(state.get("used_template_summary", True)),
+                    "degraded_reason": _format_degraded_reason(state),
+                },
+            )
+        )
+        return tuple(events)
+
+    if node_name == "l2_lookup":
+        if not bool(state.get("l2_cache_hit", False)):
+            return ()
+        top_offers = [
+            item.model_dump(mode="json")
+            for item in cast(list[RankedOffer], state.get("top_offers", []))
+        ]
+        ranking_result = cast(RankingResult | None, state.get("ranking_result"))
+        src_mode = cast(CatalogSourceMode | None, state.get("catalog_source_mode"))
+        return (
+            TurnStreamEvent(
+                event="offers",
+                data={
+                    "top_offers": top_offers,
+                    "ranking_result": (
+                        ranking_result.model_dump(mode="json")
+                        if ranking_result is not None
+                        else None
+                    ),
+                    "catalog_called": False,
+                    "catalog_cache_hit": True,
+                    "catalog_source_mode": src_mode.value if src_mode is not None else None,
+                    "cache_layer": "l2",
+                },
+            ),
+            TurnStreamEvent(
+                event="summary",
+                data={
+                    "reply": str(state["reply"]),
+                    "action": cast(TurnAction, state["action"]).value,
+                    "status": cast(TurnStatus, state["status"]).value,
+                    "used_template_summary": bool(state.get("used_template_summary", True)),
+                    "degraded_reason": _format_degraded_reason(state),
+                },
+            ),
+        )
+
+    if node_name == "fetch_catalog":
+        if not bool(state.get("catalog_degraded", False)):
+            return ()
+        src_mode = cast(CatalogSourceMode | None, state.get("catalog_source_mode"))
+        cache_layer = resolve_cache_layer(
+            l2_hit=False,
+            catalog_called=bool(state.get("catalog_called", False)),
+            catalog_cache_hit=False,
+            explicit_cache_layer=cast(CacheLayer | None, state.get("cache_layer")),
+        )
+        return (
+            TurnStreamEvent(
+                event="offers",
+                data={
+                    "top_offers": [],
+                    "ranking_result": None,
+                    "catalog_called": bool(state.get("catalog_called", False)),
+                    "catalog_cache_hit": False,
+                    "catalog_source_mode": src_mode.value if src_mode is not None else None,
+                    "cache_layer": cache_layer,
+                },
+            ),
+            TurnStreamEvent(
+                event="summary",
+                data={
+                    "reply": str(state["reply"]),
+                    "action": cast(TurnAction, state["action"]).value,
+                    "status": cast(TurnStatus, state["status"]).value,
+                    "used_template_summary": bool(state.get("used_template_summary", True)),
+                    "degraded_reason": _format_degraded_reason(state),
+                },
+            ),
+        )
+
+    if node_name == "rank_offers":
+        top_offers = [
+            item.model_dump(mode="json")
+            for item in cast(list[RankedOffer], state.get("top_offers", []))
+        ]
+        ranking_result = cast(RankingResult | None, state.get("ranking_result"))
+        src_mode = cast(CatalogSourceMode | None, state.get("catalog_source_mode"))
+        cache_layer = resolve_cache_layer(
+            l2_hit=False,
+            catalog_called=bool(state.get("catalog_called", False)),
+            catalog_cache_hit=bool(state.get("catalog_cache_hit", False)),
+            explicit_cache_layer=cast(CacheLayer | None, state.get("cache_layer")),
+        )
+        return (
+            TurnStreamEvent(
+                event="offers",
+                data={
+                    "top_offers": top_offers,
+                    "ranking_result": (
+                        ranking_result.model_dump(mode="json")
+                        if ranking_result is not None
+                        else None
+                    ),
+                    "catalog_called": bool(state.get("catalog_called", False)),
+                    "catalog_cache_hit": bool(state.get("catalog_cache_hit", False)),
+                    "catalog_source_mode": src_mode.value if src_mode is not None else None,
+                    "cache_layer": cache_layer,
+                },
+            ),
+        )
+
+    if node_name == "compare_saved":
+        top_offers = [
+            item.model_dump(mode="json")
+            for item in cast(list[RankedOffer], state.get("top_offers", []))
+        ]
+        return (
+            TurnStreamEvent(
+                event="offers",
+                data={
+                    "top_offers": top_offers,
+                    "ranking_result": None,
+                    "catalog_called": False,
+                    "catalog_cache_hit": False,
+                    "catalog_source_mode": None,
+                    "cache_layer": None,
+                },
+            ),
+        )
+
+    if node_name == "explain":
+        return (
+            TurnStreamEvent(
+                event="summary",
+                data={
+                    "reply": str(state["reply"]),
+                    "action": cast(TurnAction, state["action"]).value,
+                    "status": cast(TurnStatus, state["status"]).value,
+                    "used_template_summary": bool(state.get("used_template_summary", False)),
+                    "degraded_reason": _format_degraded_reason(state),
+                },
+            ),
+        )
+
+    return ()
+
+
+async def _dispatch_stream_event(
+    sink: StreamEventSink | None,
+    event: TurnStreamEvent,
+    *,
+    settings: AppSettings,
+) -> None:
+    if sink is None:
+        return
+    try:
+        maybe_coro = sink(event)
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+    except Exception as exc:
+        logger.warning(
+            "Workflow event_sink failed (%s); continuing turn cleanly",
+            _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
 
 
 class _WorkflowState(TypedDict, total=False):
@@ -104,8 +357,10 @@ class _WorkflowState(TypedDict, total=False):
     degraded_reasons: list[str]
 
     missing_saved_offers_for_compare: bool
-    route_target: Literal["respond_guard_or_clarify", "fetch_catalog", "compare_saved"]
+    route_target: Literal["respond_guard_or_clarify", "l2_lookup", "compare_saved"]
 
+    l2_cache_hit: bool
+    cache_layer: CacheLayer | None
     catalog_called: bool
     catalog_cache_hit: bool
     catalog_source_mode: CatalogSourceMode | None
@@ -134,7 +389,9 @@ class ShoppingAssistantWorkflow:
         scoring_config: ScoringConfig | None = None,
         telemetry_tracer: TelemetryTracer | None = None,
         *,
+        response_cache: CacheStore | None = None,
         clock: Callable[[], float] = time.monotonic,
+        utc_clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._settings = settings
         self._catalog_provider = catalog_provider
@@ -142,8 +399,16 @@ class ShoppingAssistantWorkflow:
         self._llm_client = llm_client
         self._scoring_config = scoring_config or settings.scoring
         self._telemetry_tracer = telemetry_tracer
+        self._response_cache = response_cache
         self._clock = clock
+        self._utc_clock = utc_clock or (lambda: datetime.now(UTC))
         self._compiled_graph = self._build_graph()
+
+    def _now_utc(self) -> datetime:
+        now = self._utc_clock()
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("utc_clock must return a timezone-aware datetime")
+        return now.astimezone(UTC)
 
     @property
     def compiled_graph(self) -> Any:
@@ -157,6 +422,7 @@ class ShoppingAssistantWorkflow:
         graph.add_node("parse", self._node_parse)
         graph.add_node("route", self._node_route)
         graph.add_node("respond_guard_or_clarify", self._node_respond_guard_or_clarify)
+        graph.add_node("l2_lookup", self._node_l2_lookup)
         graph.add_node("fetch_catalog", self._node_fetch_catalog)
         graph.add_node("rank_offers", self._node_rank_offers)
         graph.add_node("compare_saved", self._node_compare_saved)
@@ -179,8 +445,16 @@ class ShoppingAssistantWorkflow:
             self._edge_after_route,
             {
                 "respond_guard_or_clarify": "respond_guard_or_clarify",
-                "fetch_catalog": "fetch_catalog",
+                "l2_lookup": "l2_lookup",
                 "compare_saved": "compare_saved",
+            },
+        )
+        graph.add_conditional_edges(
+            "l2_lookup",
+            self._edge_after_l2_lookup,
+            {
+                "save_session": "save_session",
+                "fetch_catalog": "fetch_catalog",
             },
         )
         graph.add_conditional_edges(
@@ -330,12 +604,86 @@ class ShoppingAssistantWorkflow:
             }
 
         return {
-            "route_target": "fetch_catalog",
+            "route_target": "l2_lookup",
             "missing_saved_offers_for_compare": False,
         }
 
     def _edge_after_route(self, state: _WorkflowState) -> str:
         return state["route_target"]
+
+    def _build_l2_key(self, intent: SearchIntent, language: Literal["ar", "en"]) -> str:
+        return build_l2_response_cache_key(
+            intent=intent,
+            language=language,
+            catalog_version=self._settings.catalog_version,
+            prompt_version=PROMPT_VERSION,
+            scoring_version=SCORING_VERSION,
+            scoring_config=self._scoring_config,
+        )
+
+    async def _node_l2_lookup(self, state: _WorkflowState) -> dict[str, Any]:
+        intent = state.get("active_intent")
+        language = state["language"]
+        if (
+            self._response_cache is None
+            or not self._settings.response_cache_enabled
+            or intent is None
+        ):
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        l2_key = self._build_l2_key(intent, language)
+        try:
+            cached_raw = await self._response_cache.get(l2_key)
+        except CacheStoreError as exc:
+            logger.warning(
+                "L2 cache read failed; degrading cleanly to catalog path: %s",
+                _scrub_log_text(str(exc), settings=self._settings),
+            )
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        if cached_raw is None:
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        try:
+            payload = CachedChatPayload.model_validate_json(
+                cached_raw,
+                context={"allow_verified_google_shopping_from_cache": True},
+            )
+        except (ValidationError, ValueError) as exc:
+            logger.warning(
+                "Corrupt/invalid L2 response cache entry bypassed cleanly: %s",
+                _scrub_log_text(str(exc), settings=self._settings),
+            )
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        if not is_l2_payload_fresh(
+            payload,
+            effective_ttl_seconds=self._settings.effective_cache_ttl_seconds,
+            now_utc=self._now_utc(),
+        ):
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        return {
+            "l2_cache_hit": True,
+            "cache_layer": "l2",
+            "status": TurnStatus.OK,
+            "reply": payload.reply,
+            "action": payload.action,
+            "active_intent": payload.active_intent,
+            "top_offers": list(payload.top_offers),
+            "ranking_result": payload.ranking_result,
+            "degraded_fewer_than_k": payload.degraded_fewer_than_k,
+            "catalog_called": False,
+            "catalog_cache_hit": True,
+            "catalog_source_mode": payload.catalog_source_mode,
+            "catalog_candidates_count": payload.catalog_candidates_count,
+            "used_template_summary": True,
+        }
+
+    def _edge_after_l2_lookup(self, state: _WorkflowState) -> str:
+        if state.get("l2_cache_hit", False):
+            return "save_session"
+        return "fetch_catalog"
 
     async def _node_respond_guard_or_clarify(self, state: _WorkflowState) -> dict[str, Any]:
         action = state["action"]
@@ -414,6 +762,7 @@ class ShoppingAssistantWorkflow:
             return {
                 "catalog_called": False,
                 "catalog_cache_hit": False,
+                "cache_layer": "miss",
                 "catalog_source_mode": None,
                 "catalog_offers": (),
                 "catalog_degraded": True,
@@ -557,6 +906,9 @@ class ShoppingAssistantWorkflow:
                         provider=response.provider,
                         model=response.model,
                         input_tokens=response.input_tokens,
+                        cached_input_tokens=min(
+                            response.input_tokens, response.cached_input_tokens
+                        ),
                         output_tokens=response.output_tokens,
                         latency_ms=response.latency_ms,
                         used_fallback_model=response.used_fallback_model,
@@ -602,9 +954,51 @@ class ShoppingAssistantWorkflow:
                     )
                     _append_reason(reasons, f"llm_explain_error:{exc.provider}")
 
+        reply_text = self._render_deterministic_summary(state)
+        active_intent = state.get("active_intent")
+        ranking_result = state.get("ranking_result")
+        catalog_source_mode = state.get("catalog_source_mode")
+        if self._response_cache is not None and is_l2_cacheable(
+            response_cache_enabled=self._settings.response_cache_enabled,
+            action=action,
+            status=TurnStatus.OK,
+            used_template_summary=True,
+            degraded_reasons=reasons,
+            top_offers=top_offers,
+            spend_cap_mode=bool(state.get("spend_cap_mode", False)),
+            active_intent=active_intent,
+            ranking_result=ranking_result,
+            catalog_source_mode=catalog_source_mode,
+        ):
+            assert active_intent is not None
+            assert ranking_result is not None
+            assert catalog_source_mode is not None
+            l2_key = self._build_l2_key(active_intent, language)
+            cache_payload = build_cached_chat_payload(
+                reply=reply_text,
+                active_intent=active_intent,
+                top_offers=top_offers,
+                ranking_result=ranking_result,
+                catalog_source_mode=catalog_source_mode,
+                catalog_candidates_count=int(state.get("catalog_candidates_count", 0)),
+                degraded_fewer_than_k=bool(state.get("degraded_fewer_than_k", False)),
+                now_utc=self._now_utc(),
+            )
+            try:
+                await self._response_cache.set(
+                    l2_key,
+                    cache_payload.model_dump_json(),
+                    self._settings.effective_cache_ttl_seconds,
+                )
+            except CacheStoreError as exc:
+                logger.warning(
+                    "L2 cache write failed; returning uncached turn cleanly: %s",
+                    _scrub_log_text(str(exc), settings=self._settings),
+                )
+
         return {
             "status": TurnStatus.OK,
-            "reply": self._render_deterministic_summary(state),
+            "reply": reply_text,
             "used_template_summary": True,
             "llm_calls": llm_calls,
             "llm_call_usages": usages,
@@ -685,6 +1079,7 @@ class ShoppingAssistantWorkflow:
         request_id: str | None = None,
         spend_cap_mode: bool = False,
         spend_cap_reason: str | None = None,
+        event_sink: StreamEventSink | None = None,
     ) -> ChatTurnResult:
         """Run one bounded conversational shopping turn and return verified ChatTurnResult."""
         started = time.perf_counter()
@@ -716,6 +1111,8 @@ class ShoppingAssistantWorkflow:
             "degraded_reasons": (
                 [effective_spend_cap_reason] if effective_spend_cap_reason else []
             ),
+            "l2_cache_hit": False,
+            "cache_layer": None,
             "catalog_called": False,
             "catalog_cache_hit": False,
             "catalog_source_mode": None,
@@ -728,13 +1125,29 @@ class ShoppingAssistantWorkflow:
 
         budget = DeadlineBudget(self._settings.request_deadline_seconds, clock=self._clock)
         budget_token = bind_deadline_budget(budget)
+        merged_state: dict[str, Any] = dict(initial_state)
         try:
-            final_state = cast(
-                _WorkflowState,
-                await self._compiled_graph.ainvoke(initial_state),
-            )
+            async for update in self._compiled_graph.astream(
+                initial_state,
+                stream_mode="updates",
+            ):
+                if not isinstance(update, Mapping):
+                    continue
+                for node_name, node_output in update.items():
+                    if not isinstance(node_output, Mapping):
+                        continue
+                    _merge_graph_update(merged_state, node_output)
+                    events = _build_events_for_node_update(str(node_name), merged_state)
+                    if event_sink is not None:
+                        for stream_event in events:
+                            await _dispatch_stream_event(
+                                event_sink,
+                                stream_event,
+                                settings=self._settings,
+                            )
         finally:
             reset_deadline_budget(budget_token)
+        final_state = cast(_WorkflowState, merged_state)
         latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         reasons = final_state.get("degraded_reasons", [])
         degraded_reason = "; ".join(reasons) if reasons else None
@@ -744,11 +1157,18 @@ class ShoppingAssistantWorkflow:
         top_offers = list(final_state.get("top_offers", []))
         ranking_result = final_state.get("ranking_result")
 
+        cache_layer = resolve_cache_layer(
+            l2_hit=bool(final_state.get("l2_cache_hit", False)),
+            catalog_called=bool(final_state.get("catalog_called", False)),
+            catalog_cache_hit=bool(final_state.get("catalog_cache_hit", False)),
+            explicit_cache_layer=final_state.get("cache_layer"),
+        )
         telemetry = TurnTelemetry(
             llm_calls=min(2, max(0, int(final_state.get("llm_calls", 0)))),
             catalog_called=bool(final_state.get("catalog_called", False)),
             catalog_cache_hit=bool(final_state.get("catalog_cache_hit", False)),
             catalog_source_mode=final_state.get("catalog_source_mode"),
+            cache_layer=cache_layer,
             used_rule_intent_fallback=bool(final_state.get("used_rule_intent_fallback", False)),
             used_template_summary=bool(final_state.get("used_template_summary", False)),
             degraded_reason=degraded_reason,
@@ -795,6 +1215,10 @@ class ShoppingAssistantWorkflow:
                 used_template_summary=telemetry.used_template_summary,
                 degraded_reason=degraded_reason,
                 guardrail_reason_code=final_state.get("guard_reason_code"),
+                cache_layer=cache_layer,
+                prompt_version=PROMPT_VERSION,
+                scoring_version=SCORING_VERSION,
+                catalog_version=self._settings.catalog_version,
                 latency_ms=telemetry.latency_ms,
                 cost=turn_cost,
             )
@@ -806,6 +1230,20 @@ class ShoppingAssistantWorkflow:
                     _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=self._settings),
                 )
 
+        tokens_in = sum(usage.input_tokens for usage in llm_call_usages)
+        tokens_out = sum(usage.output_tokens for usage in llm_call_usages)
+        llm_fallback_used = any(usage.used_fallback_model for usage in llm_call_usages)
+        distinct_providers = list(
+            dict.fromkeys(usage.provider for usage in llm_call_usages if usage.provider)
+        )
+        llm_provider = (
+            distinct_providers[0]
+            if len(distinct_providers) == 1
+            else "+".join(distinct_providers)
+            if distinct_providers
+            else "none"
+        )
+
         return ChatTurnResult(
             session_id=effective_session_id,
             status=status,
@@ -816,4 +1254,10 @@ class ShoppingAssistantWorkflow:
             ranking_result=ranking_result,
             telemetry=telemetry,
             cost=turn_cost,
+            scope=final_state.get("intent_scope"),
+            tier_used=final_state.get("tier_used"),
+            llm_fallback_used=llm_fallback_used,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            llm_provider=llm_provider,
         )

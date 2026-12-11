@@ -34,6 +34,7 @@ from commerce_ai.domain.models import (
     CatalogSourceMode,
     CountryCode,
     CurrencyCode,
+    FeedbackRecord,
     IntentScope,
     ProductOffer,
     RankedOffer,
@@ -1109,6 +1110,9 @@ async def test_default_template_mode_scope_templates_and_deadline_skip() -> None
         async def record_direct_search(self, trace: SearchTraceRecord) -> None:
             return None
 
+        async def record_feedback(self, record: FeedbackRecord) -> None:
+            return None
+
         async def aclose(self) -> None:
             return None
 
@@ -1186,3 +1190,139 @@ async def test_default_template_mode_scope_templates_and_deadline_skip() -> None
     assert deadline_res.telemetry.llm_calls == 1
     assert deadline_res.telemetry.used_template_summary is True
     assert deadline_res.telemetry.degraded_reason == "deadline_budget_exhausted"
+
+
+async def test_workflow_run_turn_streaming_equivalence_ordering_and_sink_isolation() -> None:
+    """T2.6/T3.7 — run_turn stream updates match REST result, emit ordered events, isolate sinks."""
+    from datetime import UTC, datetime
+
+    from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
+    from commerce_ai.domain.models import TurnStreamEvent
+
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    timeline: list[str] = []
+
+    class _RecordingSeedProvider(SeedCatalogProvider):
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            timeline.append("catalog_called")
+            return await super().search_offers(intent)
+
+    def _build_wf(
+        *,
+        failing_catalog: bool = False,
+        l2_cache: InMemoryTTLCache | None = None,
+    ) -> tuple[graph_module.ShoppingAssistantWorkflow, InMemorySessionStore]:
+        store = InMemorySessionStore()
+
+        class _ErrProvider:
+            async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+                timeline.append("catalog_called")
+                raise CatalogProviderError(provider="serper", retriable=True, reason="timeout")
+
+        provider: Any = (
+            _ErrProvider() if failing_catalog else _RecordingSeedProvider(clock=lambda: t0)
+        )
+        wf = graph_module.ShoppingAssistantWorkflow(
+            settings=AppSettings(
+                _env_file=None,
+                catalog_mode="seed",
+                llm_mode="fake",
+                explain_mode="template",
+                response_cache_enabled=True,
+            ),
+            catalog_provider=provider,
+            session_repository=store,
+            llm_client=FakeLLMClient(),
+            response_cache=l2_cache,
+            utc_clock=lambda: t0,
+        )
+        return wf, store
+
+    # 1. Verify search miss emits intent BEFORE catalog call, then offers, then summary.
+    wf_rest, _ = _build_wf(l2_cache=InMemoryTTLCache())
+    wf_stream, _ = _build_wf(l2_cache=InMemoryTTLCache())
+    timeline.clear()
+
+    def _sync_sink(evt: TurnStreamEvent) -> None:
+        timeline.append(f"event:{evt.event}")
+        recorded_events.append(evt)
+
+    recorded_events: list[TurnStreamEvent] = []
+    res_rest = await wf_rest.run_turn(message="Anker earbuds in Egypt", session_id="s-eq-1")
+    timeline.clear()
+    res_stream = await wf_stream.run_turn(
+        message="Anker earbuds in Egypt",
+        session_id="s-eq-1",
+        event_sink=_sync_sink,
+    )
+    assert res_stream.model_copy(
+        update={"telemetry": res_stream.telemetry.model_copy(update={"latency_ms": 0.0})}
+    ) == res_rest.model_copy(
+        update={"telemetry": res_rest.telemetry.model_copy(update={"latency_ms": 0.0})}
+    )
+    assert [e.event for e in recorded_events] == ["intent", "offers", "summary"]
+    assert timeline.index("event:intent") < timeline.index("catalog_called")
+    assert timeline.index("catalog_called") < timeline.index("event:offers")
+    assert res_stream.telemetry.llm_calls == res_rest.telemetry.llm_calls
+
+    # 2. Verify L2 hit, compare saved, clarify, off-topic, guard refused, and degraded paths.
+    async def _collect_path(
+        wf: graph_module.ShoppingAssistantWorkflow,
+        msg: str,
+        sid: str,
+    ) -> list[TurnStreamEvent]:
+        evts: list[TurnStreamEvent] = []
+
+        async def _async_sink(e: TurnStreamEvent) -> None:
+            evts.append(e)
+
+        res_plain = await wf.run_turn(message=msg, session_id=f"{sid}-plain")
+        res_with_sink = await wf.run_turn(
+            message=msg,
+            session_id=f"{sid}-sink",
+            event_sink=_async_sink,
+        )
+        assert res_with_sink.model_copy(
+            update={
+                "session_id": res_plain.session_id,
+                "telemetry": res_with_sink.telemetry.model_copy(update={"latency_ms": 0.0}),
+            }
+        ) == res_plain.model_copy(
+            update={"telemetry": res_plain.telemetry.model_copy(update={"latency_ms": 0.0})}
+        )
+        assert [e.event for e in evts] == ["intent", "offers", "summary"]
+        return evts
+
+    # Warm L2 + compare saved:
+    l2_hit_evts = await _collect_path(wf_stream, "Anker earbuds in Egypt", "s-l2")
+    assert l2_hit_evts[1].data["cache_layer"] == "l2"
+
+    # Compare saved in same seeded sessions:
+    await wf_stream.run_turn(message="compare them", session_id="s-l2-plain")
+    cmp_evts: list[TurnStreamEvent] = []
+    await wf_stream.run_turn(
+        message="compare them",
+        session_id="s-l2-sink",
+        event_sink=cmp_evts.append,
+    )
+    assert [e.event for e in cmp_evts] == ["intent", "offers", "summary"]
+    assert cmp_evts[0].data["action"] == "compare"
+
+    await _collect_path(wf_stream, "hello", "s-clarify")
+    await _collect_path(wf_stream, "tell me a joke please", "s-oos")
+    await _collect_path(wf_stream, "my credit card 4111111111111111", "s-refuse")
+
+    wf_deg, _ = _build_wf(failing_catalog=True)
+    await _collect_path(wf_deg, "Anker earbuds in Egypt", "s-deg")
+
+    # 3. T3.7 — Sink raising RuntimeError never breaks or alters ChatTurnResult.
+    def _exploding_sink(_evt: TurnStreamEvent) -> None:
+        raise RuntimeError("boom inside UI sink")
+
+    res_sink_fail = await wf_rest.run_turn(
+        message="hello",
+        session_id="s-sink-err",
+        event_sink=_exploding_sink,
+    )
+    assert res_sink_fail.status == TurnStatus.CLARIFY
+    assert res_sink_fail.action == TurnAction.CLARIFY

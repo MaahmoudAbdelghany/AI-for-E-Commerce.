@@ -177,3 +177,52 @@ export function sanitizeHttpsUrl(rawUrl: string | null | undefined): string | nu
 
   return parsed.href;
 }
+
+const ISO_UTC_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+function toLatinDigits(value: string): string {
+  return value.replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660));
+}
+
+export function isValidIsoTimestamp(raw: unknown): raw is string {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const trimmed = raw.trim();
+  if (!ISO_UTC_TIMESTAMP_RE.test(trimmed)) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(trimmed));
+}
+
+export function formatLastUpdated(
+  fetchedAtIso: string | null | undefined,
+  language: UiLanguage,
+  now: Date = new Date(),
+): string | null {
+  if (!isValidIsoTimestamp(fetchedAtIso)) {
+    return null;
+  }
+  const fetchedMs = Date.parse(fetchedAtIso);
+  const nowMs = now.getTime();
+  if (!Number.isFinite(fetchedMs) || !Number.isFinite(nowMs)) {
+    return null;
+  }
+
+  const diffSeconds = Math.max(0, Math.floor((nowMs - fetchedMs) / 1000));
+  const prefix = language === "ar" ? "آخر تحديث:" : "Last updated:";
+  if (diffSeconds < 60) {
+    return `${prefix} ${language === "ar" ? "الآن" : "just now"}`;
+  }
+
+  const totalMinutes = Math.floor(diffSeconds / 60);
+  const locale = language === "ar" ? "ar-u-nu-latn" : "en";
+  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  const relative =
+    totalMinutes < 60
+      ? rtf.format(-totalMinutes, "minute")
+      : rtf.format(-Math.floor(totalMinutes / 60), "hour");
+
+  return `${prefix} ${toLatinDigits(relative)}`;
+}

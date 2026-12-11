@@ -173,9 +173,17 @@ export interface TranslationDictionary {
     userRoleLabel: string;
     assistantRoleLabel: string;
     loadingResponse: string;
+    streamingProgressIntent: string;
+    streamingProgressOffers: string;
     offersCountBadge: string;
     turnActions: Record<TurnAction, string>;
     turnStatuses: Record<TurnStatus, string>;
+    feedback: {
+      groupLabel: string;
+      thumbsUpLabel: string;
+      thumbsDownLabel: string;
+      errorText: string;
+    };
     composer: {
       chatLabel: string;
       chatPlaceholder: string;
@@ -213,6 +221,7 @@ export interface TranslationDictionary {
       unavailableLinkCta: string;
       imageFallbackAlt: string;
       outOfStockBadge: string;
+      lastUpdatedPrefix: string;
     };
     telemetry: {
       title: string;
@@ -316,6 +325,8 @@ const AR_DICTIONARY: TranslationDictionary = {
     userRoleLabel: "أنت",
     assistantRoleLabel: "المساعد",
     loadingResponse: "جارٍ البحث ومقارنة العروض الموثقة...",
+    streamingProgressIntent: "جارٍ تحليل طلبك والبحث في المتاجر...",
+    streamingProgressOffers: "تم تجهيز العروض، جارٍ كتابة الملخص...",
     offersCountBadge: "عروض موثقة",
     turnActions: {
       search: "بحث",
@@ -330,6 +341,12 @@ const AR_DICTIONARY: TranslationDictionary = {
       off_topic: "خارج نطاق التسوق",
       refused: "مرفوض أمنياً",
       degraded: "خدمة متأثرة",
+    },
+    feedback: {
+      groupLabel: "تقييم الإجابة",
+      thumbsUpLabel: "إجابة مفيدة",
+      thumbsDownLabel: "إجابة غير مفيدة",
+      errorText: "تعذر حفظ تقييمك الآن. يرجى المحاولة مرة أخرى.",
     },
     composer: {
       chatLabel: "رسالة البحث أو المقارنة",
@@ -369,6 +386,7 @@ const AR_DICTIONARY: TranslationDictionary = {
       unavailableLinkCta: "رابط غير متاح بأمان",
       imageFallbackAlt: "صورة غير متوفرة للمنتج",
       outOfStockBadge: "غير متوفر حالياً",
+      lastUpdatedPrefix: "آخر تحديث:",
     },
     telemetry: {
       title: "بيانات المصدر والتكلفة",
@@ -480,6 +498,8 @@ const EN_DICTIONARY: TranslationDictionary = {
     userRoleLabel: "You",
     assistantRoleLabel: "Advisor",
     loadingResponse: "Searching and ranking verified marketplace offers...",
+    streamingProgressIntent: "Understanding your request and checking stores...",
+    streamingProgressOffers: "Offers loaded, preparing summary...",
     offersCountBadge: "verified offers",
     turnActions: {
       search: "Search",
@@ -494,6 +514,12 @@ const EN_DICTIONARY: TranslationDictionary = {
       off_topic: "Off-topic",
       refused: "Refused",
       degraded: "Degraded",
+    },
+    feedback: {
+      groupLabel: "Rate this response",
+      thumbsUpLabel: "Helpful response",
+      thumbsDownLabel: "Unhelpful response",
+      errorText: "Could not save your rating right now. Please try again.",
     },
     composer: {
       chatLabel: "Shopping message",
@@ -533,6 +559,7 @@ const EN_DICTIONARY: TranslationDictionary = {
       unavailableLinkCta: "Safe link unavailable",
       imageFallbackAlt: "Product image unavailable",
       outOfStockBadge: "Out of stock",
+      lastUpdatedPrefix: "Last updated:",
     },
     telemetry: {
       title: "Provenance & Cost Telemetry",

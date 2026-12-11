@@ -1,0 +1,18 @@
+[
+  {"country": "AE", "query": "سماعة بلوتوث أنكر", "language": "ar", "store": "both"},
+  {"country": "AE", "query": "Anker earbuds", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Anker earbuds", "language": "en", "store": "noon"},
+  {"country": "AE", "query": "Anker earbuds", "language": "en", "store": "amazon"},
+  {"country": "AE", "query": "أبل إيربودز برو", "language": "ar", "store": "both"},
+  {"country": "AE", "query": "Apple AirPods Pro", "language": "en", "store": "both"},
+  {"country": "AE", "query": "آيفون 15", "language": "ar", "store": "both"},
+  {"country": "AE", "query": "iPhone 15", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Samsung Galaxy smartphone", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Lenovo IdeaPad laptop", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Apple MacBook Air M2", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Apple Watch Series 9", "language": "en", "store": "both"},
+  {"country": "AE", "query": "ساعة هواوي GT 4", "language": "ar", "store": "both"},
+  {"country": "AE", "query": "Huawei Watch GT 4", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Philips Air Fryer", "language": "en", "store": "both"},
+  {"country": "AE", "query": "Ninja Air Fryer", "language": "en", "store": "both"}
+]

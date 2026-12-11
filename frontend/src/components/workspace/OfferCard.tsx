@@ -6,6 +6,7 @@ import type { RankedOffer, UiLanguage } from "@/lib/contracts";
 import {
   formatBayesianScore,
   formatExactPrice,
+  formatLastUpdated,
   formatRatingValue,
   formatValueScore,
   sanitizeHttpsUrl,
@@ -33,6 +34,7 @@ export function OfferCard({ rankedOffer, language, t }: OfferCardProps) {
   const safeImageUrl = sanitizeHttpsUrl(offer.image_url);
   const showImage = safeImageUrl !== null && failedImageUrl !== safeImageUrl;
   const safeOfferUrl = sanitizeHttpsUrl(offer.url);
+  const lastUpdatedLabel = formatLastUpdated(offer.fetched_at, language);
 
   const storeLabel = STORE_LABELS[offer.store][language];
   const isUnrated =
@@ -109,6 +111,11 @@ export function OfferCard({ rankedOffer, language, t }: OfferCardProps) {
           <p className="text-lg font-extrabold text-teal-800" dir="auto">
             {formatExactPrice(offer.price, offer.currency, language)}
           </p>
+          {lastUpdatedLabel && (
+            <p dir="auto" className="text-[11px] font-medium text-slate-500">
+              {lastUpdatedLabel}
+            </p>
+          )}
         </div>
 
         <dl className="space-y-1.5 rounded-xl border border-slate-100 bg-slate-50/70 p-2.5 text-xs">

@@ -18,12 +18,15 @@ const MAX_POST_BODY_BYTES = 65_536;
 interface AllowedRouteSpec {
   method: "GET" | "POST";
   upstreamPath: string;
+  allowSse?: boolean;
 }
 
 const ALLOWED_V1_ROUTES: Record<string, AllowedRouteSpec> = {
   markets: { method: "GET", upstreamPath: "/api/v1/markets" },
   chat: { method: "POST", upstreamPath: "/api/v1/chat" },
+  "chat/stream": { method: "POST", upstreamPath: "/api/v1/chat/stream", allowSse: true },
   search: { method: "POST", upstreamPath: "/api/v1/search" },
+  feedback: { method: "POST", upstreamPath: "/api/v1/feedback" },
   "session-reset": { method: "POST", upstreamPath: "" },
 };
 
@@ -102,6 +105,38 @@ function isJsonContentType(rawContentType: string | null): boolean {
   }
   const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mediaType === "application/json" || (mediaType.includes("/") && mediaType.endsWith("+json"));
+}
+
+function isSseContentType(rawContentType: string | null): boolean {
+  if (!rawContentType) {
+    return false;
+  }
+  const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "text/event-stream";
+}
+
+function applySessionCookieUpdate(
+  nextResponse: NextResponse,
+  request: NextRequest,
+  cookieState: ReturnType<typeof parseSessionCookieMap>,
+  activeMarket: CountryCode,
+  upstreamStatus: number,
+  upstreamOk: boolean,
+  upstreamSessionToken: string | null,
+  allowSessionCookieWrite = true,
+): void {
+  if (upstreamStatus === 401) {
+    if (cookieState.corrupted || cookieState.map[activeMarket] !== undefined) {
+      const nextMap = { ...cookieState.map };
+      delete nextMap[activeMarket];
+      writeSessionCookie(nextResponse, request, nextMap);
+    }
+  } else if (allowSessionCookieWrite && upstreamOk && upstreamSessionToken) {
+    if (cookieState.map[activeMarket] !== upstreamSessionToken || cookieState.corrupted) {
+      const nextMap = { ...cookieState.map, [activeMarket]: upstreamSessionToken };
+      writeSessionCookie(nextResponse, request, nextMap);
+    }
+  }
 }
 
 function shouldUseSecureCookie(request: NextRequest): boolean {
@@ -386,7 +421,11 @@ async function forwardToBackend(
   upstreamPath: string,
   timeoutMs: number,
   requestId: string,
-  options: { manageSessionCookie?: boolean } = {},
+  options: {
+    manageSessionCookie?: boolean;
+    allowSessionCookieWrite?: boolean;
+    allowSse?: boolean;
+  } = {},
 ): Promise<NextResponse> {
   const backendBase = resolveBackendApiUrl();
   let targetUrl: string;
@@ -452,6 +491,7 @@ async function forwardToBackend(
 
   const { signal, cleanup } = createUpstreamAbortSignal(timeoutMs, request.signal);
   let upstreamResponse: Response;
+  let deferCleanupToStream = false;
   try {
     upstreamResponse = await fetch(targetUrl, {
       method,
@@ -461,6 +501,148 @@ async function forwardToBackend(
       redirect: "error",
       signal,
     });
+
+    const rawUpstreamRequestId = sanitizeHeaderValue(upstreamResponse.headers.get("x-request-id"));
+    const effectiveRequestId =
+      rawUpstreamRequestId && REQUEST_ID_RE.test(rawUpstreamRequestId)
+        ? rawUpstreamRequestId
+        : requestId;
+
+    const degradedMode = sanitizeHeaderValue(upstreamResponse.headers.get("x-degraded-mode"));
+    // Never expose X-Session-Token to browser JavaScript.
+    const upstreamSessionToken = sanitizeHeaderValue(
+      upstreamResponse.headers.get("x-session-token"),
+    );
+
+    if (
+      options.allowSse &&
+      upstreamResponse.status === 200 &&
+      isSseContentType(upstreamResponse.headers.get("content-type")) &&
+      upstreamResponse.body !== null
+    ) {
+      deferCleanupToStream = true;
+      const upstreamBody = upstreamResponse.body;
+      const reader = upstreamBody.getReader();
+      let cleanedUp = false;
+      const finalizeCleanup = () => {
+        if (!cleanedUp) {
+          cleanedUp = true;
+          cleanup();
+        }
+      };
+
+      const passthroughStream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              finalizeCleanup();
+              controller.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              controller.enqueue(value);
+            }
+          } catch (streamErr) {
+            finalizeCleanup();
+            controller.error(streamErr);
+          }
+        },
+        async cancel(reason) {
+          finalizeCleanup();
+          await reader.cancel(reason).catch(() => {});
+        },
+      });
+
+      const sseHeaders = new Headers();
+      sseHeaders.set("Content-Type", "text/event-stream; charset=utf-8");
+      sseHeaders.set("Cache-Control", "no-cache, no-transform");
+      sseHeaders.set("X-Accel-Buffering", "no");
+      sseHeaders.set("X-Content-Type-Options", "nosniff");
+      sseHeaders.set("X-Request-ID", effectiveRequestId);
+      if (degradedMode) {
+        sseHeaders.set("X-Degraded-Mode", degradedMode);
+      }
+
+      const nextResponse = new NextResponse(passthroughStream, {
+        status: 200,
+        headers: sseHeaders,
+      });
+
+      if (manageCookie) {
+        applySessionCookieUpdate(
+          nextResponse,
+          request,
+          cookieState,
+          activeMarket,
+          upstreamResponse.status,
+          upstreamResponse.ok,
+          upstreamSessionToken,
+          options.allowSessionCookieWrite !== false,
+        );
+      }
+      return nextResponse;
+    }
+
+    const responseText = await upstreamResponse.text();
+
+    let isValidJson = false;
+    if (isJsonContentType(upstreamResponse.headers.get("content-type"))) {
+      try {
+        JSON.parse(responseText);
+        isValidJson = true;
+      } catch {
+        isValidJson = false;
+      }
+    }
+
+    if (!isValidJson) {
+      const isUpstreamServerError = upstreamResponse.status >= 500;
+      return jsonErrorResponse(isUpstreamServerError ? upstreamResponse.status : 502, {
+        error_code: isUpstreamServerError ? "backend_unreachable" : "upstream_invalid_response",
+        message: isUpstreamServerError
+          ? "Backend service is temporarily unavailable."
+          : "Backend service returned an invalid response.",
+        retriable: true,
+        request_id: effectiveRequestId,
+        details: null,
+      });
+    }
+
+    const responseHeaders = new Headers();
+    responseHeaders.set("Content-Type", "application/json; charset=utf-8");
+    responseHeaders.set("X-Content-Type-Options", "nosniff");
+    responseHeaders.set("X-Request-ID", effectiveRequestId);
+    responseHeaders.set("Cache-Control", "no-store");
+
+    const retryAfter = sanitizeHeaderValue(upstreamResponse.headers.get("retry-after"));
+    if (retryAfter) {
+      responseHeaders.set("Retry-After", retryAfter);
+    }
+
+    if (degradedMode) {
+      responseHeaders.set("X-Degraded-Mode", degradedMode);
+    }
+
+    const nextResponse = new NextResponse(responseText, {
+      status: upstreamResponse.status,
+      headers: responseHeaders,
+    });
+
+    if (manageCookie) {
+      applySessionCookieUpdate(
+        nextResponse,
+        request,
+        cookieState,
+        activeMarket,
+        upstreamResponse.status,
+        upstreamResponse.ok,
+        upstreamSessionToken,
+        options.allowSessionCookieWrite !== false,
+      );
+    }
+
+    return nextResponse;
   } catch {
     return jsonErrorResponse(503, {
       error_code: "backend_unreachable",
@@ -470,79 +652,10 @@ async function forwardToBackend(
       details: null,
     });
   } finally {
-    cleanup();
-  }
-
-  const responseText = await upstreamResponse.text();
-  const rawUpstreamRequestId = sanitizeHeaderValue(upstreamResponse.headers.get("x-request-id"));
-  const effectiveRequestId =
-    rawUpstreamRequestId && REQUEST_ID_RE.test(rawUpstreamRequestId)
-      ? rawUpstreamRequestId
-      : requestId;
-
-  let isValidJson = false;
-  if (isJsonContentType(upstreamResponse.headers.get("content-type"))) {
-    try {
-      JSON.parse(responseText);
-      isValidJson = true;
-    } catch {
-      isValidJson = false;
+    if (!deferCleanupToStream) {
+      cleanup();
     }
   }
-
-  if (!isValidJson) {
-    const isUpstreamServerError = upstreamResponse.status >= 500;
-    return jsonErrorResponse(isUpstreamServerError ? upstreamResponse.status : 502, {
-      error_code: isUpstreamServerError ? "backend_unreachable" : "upstream_invalid_response",
-      message: isUpstreamServerError
-        ? "Backend service is temporarily unavailable."
-        : "Backend service returned an invalid response.",
-      retriable: true,
-      request_id: effectiveRequestId,
-      details: null,
-    });
-  }
-
-  const responseHeaders = new Headers();
-  responseHeaders.set("Content-Type", "application/json; charset=utf-8");
-  responseHeaders.set("X-Content-Type-Options", "nosniff");
-  responseHeaders.set("X-Request-ID", effectiveRequestId);
-  responseHeaders.set("Cache-Control", "no-store");
-
-  const retryAfter = sanitizeHeaderValue(upstreamResponse.headers.get("retry-after"));
-  if (retryAfter) {
-    responseHeaders.set("Retry-After", retryAfter);
-  }
-
-  const degradedMode = sanitizeHeaderValue(upstreamResponse.headers.get("x-degraded-mode"));
-  if (degradedMode) {
-    responseHeaders.set("X-Degraded-Mode", degradedMode);
-  }
-
-  // Never expose X-Session-Token to browser JavaScript.
-  const upstreamSessionToken = sanitizeHeaderValue(upstreamResponse.headers.get("x-session-token"));
-
-  const nextResponse = new NextResponse(responseText, {
-    status: upstreamResponse.status,
-    headers: responseHeaders,
-  });
-
-  if (manageCookie) {
-    if (upstreamResponse.status === 401) {
-      if (cookieState.corrupted || cookieState.map[activeMarket] !== undefined) {
-        const nextMap = { ...cookieState.map };
-        delete nextMap[activeMarket];
-        writeSessionCookie(nextResponse, request, nextMap);
-      }
-    } else if (upstreamResponse.ok && upstreamSessionToken) {
-      if (cookieState.map[activeMarket] !== upstreamSessionToken || cookieState.corrupted) {
-        const nextMap = { ...cookieState.map, [activeMarket]: upstreamSessionToken };
-        writeSessionCookie(nextResponse, request, nextMap);
-      }
-    }
-  }
-
-  return nextResponse;
 }
 
 export async function proxyV1Request(
@@ -553,7 +666,11 @@ export async function proxyV1Request(
   const resolvedParams = await context.params;
   const segments = resolvedParams.path ?? [];
 
-  if (hasPathTraversalOrBadEncoding(request, segments) || segments.length !== 1) {
+  const isAllowedSegmentCount =
+    segments.length === 1 ||
+    (segments.length === 2 && segments[0] === "chat" && segments[1] === "stream");
+
+  if (hasPathTraversalOrBadEncoding(request, segments) || !isAllowedSegmentCount) {
     return jsonErrorResponse(404, {
       error_code: "route_not_found",
       message: "Requested API route was not found.",
@@ -563,9 +680,9 @@ export async function proxyV1Request(
     });
   }
 
-  const segment = segments[0] ?? "";
-  const routeSpec = Object.prototype.hasOwnProperty.call(ALLOWED_V1_ROUTES, segment)
-    ? ALLOWED_V1_ROUTES[segment]
+  const routeKey = segments.join("/");
+  const routeSpec = Object.prototype.hasOwnProperty.call(ALLOWED_V1_ROUTES, routeKey)
+    ? ALLOWED_V1_ROUTES[routeKey]
     : undefined;
 
   if (!routeSpec) {
@@ -593,12 +710,15 @@ export async function proxyV1Request(
     );
   }
 
-  if (segment === "session-reset") {
+  if (routeKey === "session-reset") {
     return handleLocalSessionReset(request, requestId);
   }
 
   return forwardToBackend(request, routeSpec.upstreamPath, resolveV1TimeoutMs(), requestId, {
-    manageSessionCookie: segment === "chat",
+    manageSessionCookie:
+      routeKey === "chat" || routeKey === "chat/stream" || routeKey === "feedback",
+    allowSessionCookieWrite: routeKey !== "feedback",
+    allowSse: routeSpec.allowSse === true,
   });
 }
 

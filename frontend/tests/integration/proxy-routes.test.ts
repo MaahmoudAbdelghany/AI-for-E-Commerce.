@@ -897,4 +897,240 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       vi.stubEnv("NODE_ENV", originalNodeEnv);
     }
   });
+
+  it("allowlists POST /api/v1/chat/stream, pipes SSE unbuffered, enforces method/route guards, and keeps cookie logic identical (T2.10)", async () => {
+    process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
+
+    // Reject GET on chat/stream (405) and unallowlisted multi-segment paths (404)
+    const getStreamRes = await v1Get(
+      new NextRequest("http://localhost:3000/api/v1/chat/stream"),
+      { params: Promise.resolve({ path: ["chat", "stream"] }) },
+    );
+    expect(getStreamRes.status).toBe(405);
+    expect(getStreamRes.headers.get("allow")).toBe("POST");
+
+    for (const badSegments of [
+      ["chat", "extra"],
+      ["search", "stream"],
+      ["chat", "stream", "nested"],
+    ]) {
+      const notFoundRes = await v1Post(
+        new NextRequest(`http://localhost:3000/api/v1/${badSegments.join("/")}`, {
+          method: "POST",
+          body: JSON.stringify({ message: "hi" }),
+        }),
+        { params: Promise.resolve({ path: badSegments }) },
+      );
+      expect(notFoundRes.status).toBe(404);
+    }
+
+    // Stream chunks arrive progressively without calling response.text() buffering on upstream body
+    const encoder = new TextEncoder();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 1. Streaming SSE success for EG (mints EG token into HttpOnly cookie without exposing header)
+      .mockImplementationOnce(async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"ar","tier_used":"tier0"}\n\n',
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                'event: done\ndata: {"status":"ok","reply":"تم"}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "X-Request-ID": "req-proxy-sse-1",
+            "X-Session-Token": "v1.stream0001.sig1",
+            "X-Degraded-Mode": "spend_cap",
+          },
+        });
+      })
+      // 2. Upstream 401 JSON on /api/v1/chat/stream clears EG while keeping SA cookie entry
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error_code: "invalid_session_token",
+            message: "Expired session.",
+            retriable: false,
+            request_id: "req-proxy-sse-401",
+            details: null,
+          }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-proxy-sse-401",
+            },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const streamRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Token": "v1.spoofed-browser-token",
+        },
+        body: JSON.stringify({ message: "سماعة أنكر", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["chat", "stream"] }) },
+    );
+
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(streamRes.headers.get("cache-control")).toBe("no-cache, no-transform");
+    expect(streamRes.headers.get("x-accel-buffering")).toBe("no");
+    expect(streamRes.headers.get("x-request-id")).toBe("req-proxy-sse-1");
+    expect(streamRes.headers.get("x-degraded-mode")).toBe("spend_cap");
+    expect(streamRes.headers.get("x-session-token")).toBeNull();
+
+    const upHeaders1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
+    expect(upHeaders1.get("x-session-token")).toBeNull();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/chat/stream");
+
+    const setCookieHeader = streamRes.headers.get("set-cookie") ?? "";
+    expect(setCookieHeader.toLowerCase()).toContain("httponly");
+    const decodedMap = JSON.parse(
+      decodeURIComponent(
+        setCookieHeader.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+      ),
+    );
+    expect(decodedMap).toEqual({ EG: "v1.stream0001.sig1" });
+
+    // Read SSE body incrementally via reader (confirming ReadableStream passthrough)
+    const bodyReader = streamRes.body!.getReader();
+    const receivedChunks: string[] = [];
+    const decoder = new TextDecoder();
+    while (true) {
+      const { done, value } = await bodyReader.read();
+      if (done) break;
+      receivedChunks.push(decoder.decode(value, { stream: true }));
+    }
+    expect(receivedChunks.join("")).toContain("event: intent");
+    expect(receivedChunks.join("")).toContain("event: done");
+
+    // 401 on chat/stream injects market token, parses JSON error, clears EG while preserving SA
+    const twoMarketCookie = encodeURIComponent(
+      JSON.stringify({ EG: "v1.stream0001.sig1", SA: "v1.sa-keep.sig2" }),
+    );
+    const rejectedStreamRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${twoMarketCookie}`,
+        },
+        body: JSON.stringify({ message: "hi", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["chat", "stream"] }) },
+    );
+    expect(rejectedStreamRes.status).toBe(401);
+    const upHeaders2 = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
+    expect(upHeaders2.get("x-session-token")).toBe("v1.stream0001.sig1");
+    const after401Cookie = decodeURIComponent(
+      (rejectedStreamRes.headers.get("set-cookie") ?? "")
+        .split(";")[0]!
+        .slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(after401Cookie)).toEqual({ SA: "v1.sa-keep.sig2" });
+  });
+
+  it("proxies /api/v1/feedback safely without minting cookies on 200 and clears active market on 401 (T2.8)", async () => {
+    process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
+
+    const getRes = await v1Get(
+      new NextRequest("http://localhost:3000/api/v1/feedback", { method: "GET" }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+    expect(getRes.status).toBe(405);
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ request_id: "req-fb-sa-1", rating: "up", status: "recorded" }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-fb-sa-1",
+              "X-Session-Token": "v1.unexpected-minted-token.sig",
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error_code: "invalid_session_token",
+            message: "Expired session.",
+            retriable: false,
+            request_id: "req-fb-401",
+            details: null,
+          }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-fb-401",
+            },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cookieMap = encodeURIComponent(
+      JSON.stringify({ EG: "v1.eg-keep.sig1", SA: "v1.sa-token.sig2" }),
+    );
+    const okRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${cookieMap}`,
+          "X-Session-Token": "v1.spoofed-browser-token",
+        },
+        body: JSON.stringify({ request_id: "req-fb-sa-1", rating: "up", country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("x-session-token")).toBeNull();
+    expect(okRes.headers.get("set-cookie")).toBeNull();
+    const upstreamHeaders1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
+    expect(upstreamHeaders1.get("x-session-token")).toBe("v1.sa-token.sig2");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/feedback");
+
+    const rejectedRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/feedback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${cookieMap}`,
+        },
+        body: JSON.stringify({ request_id: "req-fb-401", rating: "down", country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["feedback"] }) },
+    );
+    expect(rejectedRes.status).toBe(401);
+    const updatedCookie = decodeURIComponent(
+      (rejectedRes.headers.get("set-cookie") ?? "")
+        .split(";")[0]!
+        .slice(`${SESSION_COOKIE_NAME}=`.length),
+    );
+    expect(JSON.parse(updatedCookie)).toEqual({ EG: "v1.eg-keep.sig1" });
+  });
 });

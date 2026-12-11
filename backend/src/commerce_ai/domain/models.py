@@ -4,6 +4,7 @@ import hashlib
 import re
 import unicodedata
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Literal, Self
@@ -27,6 +28,32 @@ from commerce_ai.domain.errors import OfferValidationError
 _CENTS = Decimal("0.01")
 MAX_BUDGET_DECIMAL = Decimal("10000000.00")
 _HTTP_URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
+
+
+def _normalize_optional_utc_datetime(value: Any, *, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, (bool, int, float)):
+        raise OfferValidationError(
+            f"{field_name} must be an ISO-8601 timestamp or timezone-aware datetime"
+        )
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise OfferValidationError(f"{field_name} must not be empty")
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise OfferValidationError(f"{field_name} must be a valid ISO-8601 timestamp") from exc
+    else:
+        raise OfferValidationError(
+            f"{field_name} must be an ISO-8601 timestamp or timezone-aware datetime"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise OfferValidationError(f"{field_name} must be timezone-aware")
+    return parsed.astimezone(UTC)
 
 
 def _has_control_or_whitespace(value: str) -> bool:
@@ -136,6 +163,13 @@ class IntentScope(StrEnum):
     STORE_SUPPORT = "store_support"
 
 
+class FeedbackRating(StrEnum):
+    """Binary user feedback rating for an assistant turn."""
+
+    UP = "up"
+    DOWN = "down"
+
+
 def _validate_positive_currency_decimal(
     value: Decimal,
     *,
@@ -187,6 +221,7 @@ class ProductOffer(BaseModel):
     review_count: int = Field(default=0, ge=0)
     image_url: str | None = None
     in_stock: bool = True
+    fetched_at: datetime | None = None
     _google_attribution_verified: bool = PrivateAttr(default=False)
 
     @field_validator("offer_id")
@@ -225,6 +260,11 @@ class ProductOffer(BaseModel):
         if parsed.username is not None or parsed.password is not None:
             raise OfferValidationError("image_url must not contain embedded credentials")
         return raw
+
+    @field_validator("fetched_at", mode="before")
+    @classmethod
+    def _validate_fetched_at(cls, value: Any) -> datetime | None:
+        return _normalize_optional_utc_datetime(value, field_name="fetched_at")
 
     @model_validator(mode="after")
     def _validate_market_and_url(self, info: ValidationInfo) -> Self:
@@ -391,6 +431,7 @@ class LLMResponse(BaseModel):
     provider: str
     model: str
     input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
@@ -434,6 +475,7 @@ class TurnTelemetry(BaseModel):
     catalog_called: bool = False
     catalog_cache_hit: bool = False
     catalog_source_mode: CatalogSourceMode | None = None
+    cache_layer: Literal["l2", "l1", "miss"] | None = None
     used_rule_intent_fallback: bool = False
     used_template_summary: bool = False
     degraded_reason: str | None = None
@@ -468,6 +510,12 @@ class ChatTurnResult(BaseModel):
     ranking_result: RankingResult | None = None
     telemetry: TurnTelemetry
     cost: CostBreakdown | None = None
+    scope: IntentScope | None = None
+    tier_used: str | None = None
+    llm_fallback_used: bool = False
+    tokens_in: int = Field(default=0, ge=0)
+    tokens_out: int = Field(default=0, ge=0)
+    llm_provider: str = "none"
 
     @field_validator("session_id")
     @classmethod
@@ -484,6 +532,7 @@ class LLMCallUsage(BaseModel):
     provider: str
     model: str
     input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
@@ -517,6 +566,10 @@ class TurnTraceRecord(BaseModel):
     used_template_summary: bool = False
     degraded_reason: str | None = None
     guardrail_reason_code: str | None = None
+    cache_layer: Literal["l2", "l1", "miss"] | None = None
+    prompt_version: str | None = None
+    scoring_version: str | None = None
+    catalog_version: str | None = None
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     cost: CostBreakdown | None = None
 
@@ -579,3 +632,32 @@ class IntentExtractionResult(BaseModel):
     llm_calls_used: int = Field(default=0, ge=0, le=1)
     llm_usage: LLMCallUsage | None = None
     degraded_reason: str | None = None
+
+
+class TurnStreamEvent(BaseModel):
+    """Structured workflow progression milestone emitted during turn execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal["intent", "offers", "summary"]
+    data: dict[str, Any]
+
+
+class FeedbackRecord(BaseModel):
+    """Sanitized user feedback telemetry payload (zero free text or raw session ID)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    session_hash: str
+    rating: FeedbackRating
+
+    @field_validator("request_id")
+    @classmethod
+    def _validate_request_id(cls, value: str) -> str:
+        return _require_non_empty_text(value, field_name="request_id")
+
+    @field_validator("session_hash")
+    @classmethod
+    def _validate_session_hash(cls, value: str) -> str:
+        return _require_non_empty_text(value, field_name="session_hash")

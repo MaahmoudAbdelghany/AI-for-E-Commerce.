@@ -13,6 +13,7 @@ from commerce_ai.domain.models import (
 )
 
 MAX_EXPLAIN_TOKENS = 300
+PROMPT_VERSION: str = "1"
 
 _SYSTEM_PROMPT_EN = (
     "You are a concise, trusted e-commerce shopping advisor for Egypt (EG), Saudi Arabia (SA), "

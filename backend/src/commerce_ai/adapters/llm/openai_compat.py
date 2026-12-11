@@ -255,6 +255,13 @@ class OpenAICompatibleLLMClient:
             input_tokens = (
                 _extract_non_neg_int(usage, "prompt_tokens") if isinstance(usage, dict) else 0
             )
+            prompt_details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+            raw_cached_tokens = (
+                _extract_non_neg_int(prompt_details, "cached_tokens")
+                if isinstance(prompt_details, dict)
+                else 0
+            )
+            cached_input_tokens = min(raw_cached_tokens, input_tokens)
             output_tokens = (
                 _extract_non_neg_int(usage, "completion_tokens") if isinstance(usage, dict) else 0
             )
@@ -271,6 +278,7 @@ class OpenAICompatibleLLMClient:
                 provider=self._provider,
                 model=model_used,
                 input_tokens=input_tokens,
+                cached_input_tokens=cached_input_tokens,
                 output_tokens=output_tokens,
                 latency_ms=round(latency_ms, 2),
                 used_fallback_model=False,

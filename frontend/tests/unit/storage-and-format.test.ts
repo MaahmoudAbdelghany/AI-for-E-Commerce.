@@ -10,6 +10,7 @@ import type {
 import {
   formatBayesianScore,
   formatExactPrice,
+  formatLastUpdated,
   formatLatencyMs,
   formatRatingValue,
   formatValueScore,
@@ -389,5 +390,137 @@ describe("format, i18n, and storage (unit & edge)", () => {
     expect(reloaded.SA.activeComparison?.rankedOffers).toHaveLength(1);
     expect(reloaded.SA.activeComparison?.rankingResult).toBeNull();
     expect(reloaded.AE.activeComparison).toBeNull();
+  });
+
+  it("formatLastUpdated formats relative AR/EN timestamps with Latin digits and storage preserves fetched_at & cache_layer (T1.12/T1.15/T1.17)", () => {
+    const now = new Date("2026-06-01T12:30:00Z");
+
+    expect(formatLastUpdated("2026-06-01T12:29:30Z", "en", now)).toBe("Last updated: just now");
+    expect(formatLastUpdated("2026-06-01T12:29:30Z", "ar", now)).toBe("آخر تحديث: الآن");
+    expect(formatLastUpdated("2026-06-01T12:35:00Z", "en", now)).toBe("Last updated: just now");
+    expect(formatLastUpdated("2026-06-01T12:35:00Z", "ar", now)).toBe("آخر تحديث: الآن");
+
+    expect(formatLastUpdated("2026-06-01T12:25:00Z", "en", now)).toBe(
+      "Last updated: 5 minutes ago",
+    );
+    expect(formatLastUpdated("2026-06-01T12:25:00Z", "ar", now)).toBe(
+      "آخر تحديث: قبل 5 دقائق",
+    );
+
+    const ar2h = formatLastUpdated("2026-06-01T10:30:00Z", "ar", now);
+    const en2h = formatLastUpdated("2026-06-01T10:30:00Z", "en", now);
+    expect(en2h).toBe("Last updated: 2 hours ago");
+    expect(ar2h).toMatch(/^آخر تحديث:/);
+    expect(ar2h).not.toMatch(/[٠-٩]/);
+
+    expect(formatLastUpdated(null, "en", now)).toBeNull();
+    expect(formatLastUpdated(undefined, "ar", now)).toBeNull();
+    expect(formatLastUpdated("not-a-timestamp", "en", now)).toBeNull();
+    expect(formatLastUpdated("2026-06-01T12:00:00", "en", now)).toBeNull();
+
+    // T1.12/T1.17 storage round-trip preserves valid fetched_at & cache_layer while stripping invalid fetched_at
+    const validTs = "2026-06-01T12:20:00Z";
+    window.localStorage.setItem(
+      MARKET_SESSIONS_STORAGE_KEY,
+      JSON.stringify({
+        EG: {
+          hasActiveSession: true,
+          messages: [
+            {
+              id: "msg-l2-1",
+              role: "assistant",
+              content: "Cached reply",
+              createdAtIso: "2026-06-01T12:21:00Z",
+              status: "ok",
+              action: "search",
+              requestId: "req-storage-1",
+              feedback: "up",
+              telemetry: {
+                llm_calls: 1,
+                catalog_called: false,
+                catalog_cache_hit: true,
+                catalog_source_mode: "seed",
+                cache_layer: "l2",
+                used_rule_intent_fallback: false,
+                used_template_summary: true,
+                degraded_reason: null,
+                latency_ms: 4.5,
+              },
+            },
+            {
+              id: "msg-invalid-fb",
+              role: "assistant",
+              content: "Reply with invalid persisted feedback",
+              createdAtIso: "2026-06-01T12:22:00Z",
+              feedback: "invalid-value",
+            },
+          ],
+          activeComparison: {
+            mode: "chat",
+            queryLabel: "Anker",
+            rankedOffers: [
+              {
+                rank: 1,
+                offer: {
+                  offer_id: "eg-valid-ts",
+                  title: "Anker Valid",
+                  price: "1500.00",
+                  currency: "EGP",
+                  store: "noon",
+                  country: "EG",
+                  url: "https://www.noon.com/egypt-en/p/1",
+                  rating: 4.5,
+                  review_count: 100,
+                  image_url: null,
+                  in_stock: true,
+                  fetched_at: validTs,
+                },
+                value_score: 90,
+                price_norm: 1,
+                bayesian_rating: 4.5,
+                match_reasons: [],
+              },
+              {
+                rank: 2,
+                offer: {
+                  offer_id: "eg-bad-ts",
+                  title: "Anker Bad Timestamp",
+                  price: "1600.00",
+                  currency: "EGP",
+                  store: "amazon",
+                  country: "EG",
+                  url: "https://www.amazon.eg/dp/B2",
+                  rating: 4.4,
+                  review_count: 50,
+                  image_url: null,
+                  in_stock: true,
+                  fetched_at: "not-iso-timestamp",
+                },
+                value_score: 85,
+                price_norm: 0.9,
+                bayesian_rating: 4.4,
+                match_reasons: [],
+              },
+            ],
+            rankingResult: null,
+            sourceMode: "seed",
+            cacheHit: true,
+            llmCalls: 1,
+            latencyMs: 5,
+            requestId: "req-storage-1",
+            degradedReason: null,
+            status: "ok",
+            updatedAtIso: "2026-06-01T12:21:00Z",
+          },
+        },
+      }),
+    );
+
+    const restored = loadMarketSessions();
+    expect(restored.EG.messages[0]?.telemetry?.cache_layer).toBe("l2");
+    expect(restored.EG.messages[0]?.feedback).toBe("up");
+    expect(restored.EG.messages[1]?.feedback).toBeUndefined();
+    expect(restored.EG.activeComparison?.rankedOffers[0]?.offer.fetched_at).toBe(validTs);
+    expect(restored.EG.activeComparison?.rankedOffers[1]?.offer.fetched_at).toBeUndefined();
   });
 });

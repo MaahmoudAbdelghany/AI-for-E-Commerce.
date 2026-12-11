@@ -2,6 +2,7 @@
 
 import json
 import logging
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -686,3 +687,39 @@ async def test_serper_single_in_budget_retry_breaker_and_non_retriable() -> None
     )
     assert isinstance(wired, SerperShoppingProvider)
     assert wired._circuit_breaker is registry.get("serper")
+
+
+async def test_serper_provider_stamps_utc_fetched_at_on_receipt() -> None:
+    """T1.4 — SerperShoppingProvider stamps UTC fetched_at on all parsed offers."""
+    fixed_ts = datetime(2026, 6, 1, 15, 45, tzinfo=UTC)
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "shopping": [
+                    {
+                        "title": "Anker Soundcore Liberty 4 NC",
+                        "source": "Amazon.eg",
+                        "link": "https://www.amazon.eg/dp/B099TEST1",
+                        "price": "EGP 2,499.00",
+                        "rating": 4.8,
+                        "ratingCount": 410,
+                        "productId": "eg-1",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as client:
+        provider = SerperShoppingProvider(
+            api_key=SecretStr("key-123"),
+            client=client,
+            clock=lambda: fixed_ts,
+        )
+        res = await provider.search_offers(
+            SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+        )
+    assert len(res.offers) == 1
+    assert res.offers[0].fetched_at == fixed_ts
+    assert res.offers[0].fetched_at is not None and res.offers[0].fetched_at.tzinfo == UTC

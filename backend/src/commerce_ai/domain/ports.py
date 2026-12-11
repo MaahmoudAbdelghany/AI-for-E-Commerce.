@@ -5,6 +5,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from commerce_ai.domain.models import (
     CatalogSearchResult,
+    FeedbackRecord,
     LLMRequest,
     LLMResponse,
     QuotaCheckResult,
@@ -89,6 +90,10 @@ class TelemetryTracer(Protocol):
         """Emit structured trace and cost telemetry for one direct search request."""
         ...
 
+    async def record_feedback(self, record: FeedbackRecord) -> None:
+        """Emit user feedback score telemetry for a previously traced request."""
+        ...
+
     async def aclose(self) -> None:
         """Release any underlying transport resources cleanly."""
         ...
@@ -141,6 +146,23 @@ class SpendLedger(Protocol):
 
     async def record_spend(self, amount_usd: Decimal) -> Decimal:
         """Atomically record amount_usd into today's UTC spend total and return updated USD."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release any underlying connection or transport resources cleanly."""
+        ...
+
+
+@runtime_checkable
+class DistributedLock(Protocol):
+    """Abstract asynchronous distributed lock port for cross-container single-flight."""
+
+    async def acquire(self, key: str, *, ttl_ms: int) -> str | None:
+        """Acquire an exclusive lock for key and ttl_ms, returning an owner token or None."""
+        ...
+
+    async def release(self, key: str, token: str) -> bool:
+        """Release the lock only if the stored token matches; return True when released."""
         ...
 
     async def aclose(self) -> None:

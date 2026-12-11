@@ -8,7 +8,12 @@ from pydantic import ValidationError
 
 from commerce_ai.adapters.llm import FakeLLMClient
 from commerce_ai.agent.guardrails import GuardrailResult, check_input_guardrails
-from commerce_ai.agent.intent import IntentExtractionResult, extract_turn_intent
+from commerce_ai.agent.intent import (
+    IntentExtractionResult,
+    _build_intent_llm_request,
+    extract_turn_intent,
+)
+from commerce_ai.agent.prompts import build_explanation_request
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import (
     CountryCode,
@@ -551,3 +556,111 @@ async def test_extract_turn_intent_edge_cases() -> None:
     assert cap_rules.used_rule_fallback is True
     assert cap_rules.degraded_reason == "spend_ledger_unavailable"
     assert spy_llm.call_count == 0
+
+
+async def test_prompt_static_prefix_ordering_and_cached_token_forwarding() -> None:
+    """T1.8 — Call #1/#2 prompts preserve static prefix before variable user data."""
+    prior = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+    history = [
+        SessionTurn(
+            role="user",
+            content="anker earbuds",
+            action=TurnAction.SEARCH,
+            created_at_iso="2026-06-01T10:00:00Z",
+        )
+    ]
+    req_a = _build_intent_llm_request(
+        "first specific message",
+        default_country=CountryCode.EG,
+        store_override=None,
+        max_budget_override=None,
+        language_hint="en",
+        prior_intent=prior,
+        recent_turns=history,
+        has_saved_offers=True,
+    )
+    req_b = _build_intent_llm_request(
+        "totally different message",
+        default_country=CountryCode.EG,
+        store_override=None,
+        max_budget_override=None,
+        language_hint="en",
+        prior_intent=prior,
+        recent_turns=history,
+        has_saved_offers=True,
+    )
+    assert req_a.messages[0].role == "system"
+    assert req_a.messages[0].content == req_b.messages[0].content
+    parsed_a = json.loads(req_a.messages[1].content)
+    parsed_b = json.loads(req_b.messages[1].content)
+    assert list(parsed_a.keys()) == list(parsed_b.keys())
+    assert list(parsed_a.keys()) == [
+        "default_country",
+        "overrides",
+        "has_saved_offers",
+        "prior_intent",
+        "recent_turns",
+        "message",
+    ]
+    assert list(parsed_a.keys())[-1] == "message"
+    assert (
+        req_a.messages[1].content.split('"message":')[0]
+        == req_b.messages[1].content.split('"message":')[0]
+    )
+
+    # Call #2 static instructions precede <search_context> and <verified_offers_data>.
+    from commerce_ai.domain.models import CurrencyCode, ProductOffer, RankedOffer
+
+    offer = ProductOffer(
+        offer_id="o1",
+        title="Anker Soundcore Liberty 4",
+        price=Decimal("1999.00"),
+        currency=CurrencyCode.EGP,
+        store="amazon",  # type: ignore[arg-type]
+        country=CountryCode.EG,
+        url="https://www.amazon.eg/dp/B001",
+    )
+    ranked = [
+        RankedOffer(
+            rank=1,
+            offer=offer,
+            value_score=91.0,
+            price_norm=1.0,
+            bayesian_rating=4.5,
+            match_reasons=("best_overall_value",),
+        )
+    ]
+    for lang in ("en", "ar"):
+        explain_req = build_explanation_request(
+            ranked,
+            intent=prior,
+            action=TurnAction.SEARCH,
+            language=lang,  # type: ignore[arg-type]
+        )
+        assert explain_req.messages[0].role == "system"
+        user_text = explain_req.messages[1].content
+        assert user_text.index("<search_context>") < user_text.index("<verified_offers_data>")
+
+    # extract_turn_intent forwards clamped cached_input_tokens into LLMCallUsage.
+    class _CachedStubLLM:
+        async def complete(self, request: object) -> object:
+            from commerce_ai.domain.models import LLMResponse
+
+            return LLMResponse(
+                content='{"action": "search", "query": "Anker R50i", "language": "en"}',
+                provider="gemini",
+                model="gemini/gemini-2.5-flash",
+                input_tokens=400,
+                cached_input_tokens=300,
+                output_tokens=40,
+                latency_ms=12.0,
+            )
+
+    extracted = await extract_turn_intent(
+        "Anker R50i earbuds in Egypt",
+        default_country=CountryCode.EG,
+        llm_client=_CachedStubLLM(),  # type: ignore[arg-type]
+    )
+    assert extracted.llm_usage is not None
+    assert extracted.llm_usage.input_tokens == 400
+    assert extracted.llm_usage.cached_input_tokens == 300

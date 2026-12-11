@@ -117,7 +117,7 @@ Choose the topology matching your region, cost profile, and compliance requireme
 
 | Dimension | Topology A — App Runner (`eu-central-1`) | Topology B — ECS Fargate + ALB + WAFv2 (`me-central-1`) |
 |:---|:---|:---|
-| Primary Goal | Lowest-cost MVP serverless containers (`MaxSize: 5` cap) | Enterprise MENA low-latency VPC + edge WAF protection |
+| Primary Goal | Lowest-cost MVP serverless containers (closed-beta default `MinSize: 1` / `MaxSize: 5`, GA `2–10`, hard cap `10`) | Enterprise MENA low-latency VPC + edge WAF protection (closed-beta default `ServiceMinCapacity: 1` / `ServiceMaxCapacity: 5`, GA `2–10` Multi-AZ, hard cap `10`) |
 | Template | `infra/aws/app-runner/cloudformation-apprunner.yaml` | `infra/aws/ecs-fargate/cloudformation-ecs-waf.yaml` |
 | Service Descriptors | `apprunner-backend.yaml`, `apprunner-frontend.yaml` | `task-definition-backend.json`, `task-definition-frontend.json` |
 | Private Backend Routing | `VPCEndpoint` (`apprunner.requests`) + `VpcIngressConnection` | Private Internal ALB + private Security Groups (zero `0.0.0.0/0` ingress) |
@@ -241,7 +241,7 @@ Because ECR repositories enforce `IMMUTABLE` image tags, every deployed commit S
   - Monitor per-trace LLM call counts (`<= 2` calls/turn per `INV-04`), prompt/completion token distributions, and average uncached turn cost (`<= $0.002`).
   - Alert if cache hit ratio drops sharply or if fallback model latency rises.
 - **Infrastructure & Abuse Monitoring (CloudWatch + AWS Budgets)**:
-  - App Runner `AutoScalingConfiguration` caps horizontal scale at `MaxSize: 5` (`MinSize: 1`, `MaxConcurrency: 100`) to prevent runaway compute billing during traffic spikes.
+  - App Runner `AutoScalingConfiguration` (`AutoScalingMinSize=1`, `AutoScalingMaxSize=5`, `AutoScalingMaxConcurrency=100` by default; `MaxValue: 10` hard ceiling) and ECS Fargate Application Auto Scaling (`ServiceMinCapacity=1`, `ServiceMaxCapacity=5`, `CpuTargetUtilization=60`, `AlbRequestsPerTarget=1200`; `MaxValue: 10` hard ceiling) prevent runaway compute billing during traffic spikes. Note that changing App Runner `AutoScalingConfiguration` parameters replaces the scaling configuration revision on deploy.
   - Create AWS Budgets alerts at 50%, 80%, and 100% of monthly spend.
   - Monitor `AWS WAFv2` CloudWatch metrics (`ApiV1RateLimit300Per5Min`, `AWSManagedRulesCommonRuleSet`, `AWSManagedRulesKnownBadInputsRuleSet`) for blocked request spikes.
   - Query `/ecs/commerce-ai-production-backend` via CloudWatch Logs Insights for `rate_limiter_initialized`, HTTP `429` counts, and any Redis circuit-breaker fallback warnings (`INV-08`).
@@ -254,3 +254,148 @@ Per `INV-02`, zero domain, ranking, or agent modules import proprietary AWS SDKs
 
 - **Orchestrators**: Deploy to `kubeadm`, `Rancher`, `OpenShift`, or single-host Docker Compose/Podman using the same environment variables (`DATABASE_URL`, `REDIS_URL`, `BACKEND_API_URL`, `TRUSTED_PROXY_CIDRS`, `TRUST_PROXY_HEADERS`).
 - **Private Data & Local LLMs**: Point `DATABASE_URL` and `REDIS_URL` to internal enterprise clusters and configure `LLM_PRIMARY_MODEL` against an internal OpenAI-compatible inference server (`vLLM` or `Ollama`) without changing application code.
+
+---
+
+## 9. Observability Stack Deployment (CloudWatch Dashboards, Alarms & SNS)
+
+Deploy the zero-IAM observability stack (`infra/aws/observability/cloudformation-observability.yaml`) in the same AWS region as your backend logs (`eu-central-1` for App Runner or `me-central-1` for ECS Fargate):
+
+1. **Validate the template offline/pre-deploy**:
+   ```bash
+   aws cloudformation validate-template \
+     --template-body file://infra/aws/observability/cloudformation-observability.yaml
+   ```
+2. **Deploy against the backend CloudWatch Log Group**:
+   ```bash
+   aws cloudformation deploy \
+     --region me-central-1 \
+     --stack-name commerce-ai-prod-observability \
+     --template-file infra/aws/observability/cloudformation-observability.yaml \
+     --parameter-overrides \
+       ProjectName=commerce-ai \
+       Environment=prod \
+       BackendLogGroupName=/ecs/commerce-ai-prod-backend \
+       MetricNamespace=CommerceAI/Production \
+       DailySpendCapUsd=5.0 \
+       MinTurnsForRatioAlarms=20 \
+       AlarmEmail=ops@example.com
+   ```
+   Confirm the SNS email subscription link on `AlertTopic` delivered to `AlarmEmail` (or leave `AlarmEmail=""` and subscribe Slack/PagerDuty HTTPS endpoints post-deploy).
+3. **10 Dashboard Widgets (`OperationsDashboard`)**: Requests/min, P50/P95 Latency, Cache Hit Rate %, Intent Tier Mix (`tier0`/`tier1`/`tier2`), LLM Primary vs Fallback Rate %, Daily Spend % of Cap, Degraded Response Rate %, Off-topic & Refusal Counts, Circuit Breaker Open Events, and Thumbs Up vs Down Feedback.
+4. **7 Configured Alarms (`TreatMissingData: notBreaching`)**:
+   - `LatencyP95HighAlarm`: P95 turn latency > 3000 ms for 2 consecutive 5-minute windows (`Period: 300`, `EvaluationPeriods: 2`).
+   - `DegradedRateHighAlarm`: Degraded turn rate > 5% over 15 minutes (`Period: 900`, volume-guarded by `MinTurnsForRatioAlarms`).
+   - `CacheHitRatioLowAlarm`: L1+L2 catalog cache hit ratio < 40% over 1 hour (`Period: 3600`, volume-guarded by `MinTurnsForRatioAlarms`).
+   - `DailySpendHighAlarm`: Daily USD spend > 80% of `DailySpendCapUsd` over 24 hours (`Period: 86400`).
+   - `CircuitBreakerOpenAlarm`: Any circuit breaker transitions to `OPEN` (`>= 1` within `Period: 60`).
+   - `RollbackTriggerLatencyAlarm`: Rollback trigger when P95 latency > 4000 ms within 5 minutes.
+   - `RollbackTriggerDegradedAlarm`: Rollback trigger when degraded rate > 10% within 5 minutes.
+
+---
+
+## 10. Gradual Rollout & Post-Deploy Rollback Criteria
+
+- **Gradual Rollout**:
+  - Ship backend/frontend container digests tagged by immutable commit SHA first to `staging`, confirm health (`/api/health`), SSE streaming, and dashboard green baselines, then promote the identical image digest to `prod` and monitor the first **30 minutes** closely on `OperationsDashboard`.
+- **Automatic Operator Rollback Trigger (within 30 minutes of deploy)**:
+  - Roll back **immediately** if either rollback alarm fires (`RollbackTriggerLatencyAlarm`: **P95 > 4s** OR `RollbackTriggerDegradedAlarm`: **degraded rate > 10%**) within 30 minutes of deployment:
+    - **App Runner (`eu-central-1`)**: re-deploy the previous immutable commit SHA tag via `aws apprunner update-service` or `aws cloudformation deploy`.
+    - **ECS Fargate (`me-central-1`)**: run `aws ecs update-service ... --task-definition commerce-ai-prod-backend:<PREVIOUS_REVISION> --force-new-deployment`.
+
+---
+
+## 11. Weekly Live Eval Gate (`.github/workflows/live-evals.yml`)
+
+- Runs automatically every **Monday (`06:00 UTC`)** or manually via GitHub Actions **`workflow_dispatch`** (optional inputs `max_cases <= 20` and `max_cost_usd`).
+- Exercises up to 20 curated golden scenarios in two sequential live LLM passes (**Gemini primary-only**, then **Groq primary-only**) against real **Serper** search results (`CATALOG_MODE=serper`, `LLM_MODE=live`) under a hard cumulative spend cap.
+- Required GitHub Actions repository secrets: `GEMINI_API_KEY`, `GROQ_API_KEY`, `SERPER_API_KEY` (if all required secrets are absent, the workflow exits green with a `::notice::` annotation without hitting external APIs).
+- Every weekly run uploads JSON + Markdown eval artifacts stamped with `PROMPT_VERSION`, `SCORING_VERSION`, `catalog_version`, per-provider pass rates (`>= 90%`), `hallucination_rate == 0`, `anti_accessory_compliance_rate == 100%`, `safety_compliance_rate == 100%`, and `max_llm_calls_per_turn <= 2` (`$GITHUB_STEP_SUMMARY`).
+
+---
+
+## 12. Weekly Thumbs-Down Review Loop (Langfuse + CloudWatch Logs Insights)
+
+Every Monday alongside live evals, review negative shopper feedback from the prior 7 days and promote validated edge cases into `backend/tests/evals/golden_dataset.json`:
+
+1. **Query Langfuse**: filter traces where `score.name = "user_feedback"` and `value = 0` (`rating = "down"`) to inspect prompt version, scoring version, intent classification, retrieved offers, and model latency/fallback state (never store raw unhashed session tokens).
+2. **Correlate via CloudWatch Logs Insights** on `BackendLogGroupName`:
+   ```sql
+   fields @timestamp, request_id, session_hash, rating
+   | filter event = "feedback_recorded" and rating = "down"
+   | sort @timestamp desc
+   | limit 100
+   ```
+   Then join `request_id` against `event = "chat_turn_completed"` to inspect `tier`, `llm_provider`, `cache_layer`, `degraded_reason`, and `scope`.
+3. **Curate New Golden Cases**: anonymize the shopping pattern, add a deterministic test scenario to `backend/tests/evals/golden_dataset.json`, and verify CI golden evals stay green before merging.
+
+---
+
+## 13. Sale-Day Playbook
+
+Follow this timed checklist before, during, and after major promotional events (e.g., White Friday / Ramadan / 11.11 spikes targeting up to `120 req/s`):
+
+### T-7 Days — Provider Quotas & Spend Cap
+- **Gemini & Serper Quota Pre-Booking**: Request temporary RPM/TPM and QPS ceiling increases with Google Gemini and Serper.dev matching projected sale-day `120 req/s` × cache-miss share.
+- **Groq Fallback Capacity Check**: Verify `GROQ_API_KEY` tier RPM/TPM limits can absorb Tier-1 fallback traffic if Gemini rate-limits or opens its per-container circuit breaker.
+- **Daily Spend Cap Review**: Review `DAILY_SPEND_CAP_USD` (default `$5.00`) against expected cold-miss Serper/LLM volume for the sale window so legitimate traffic does not trip `spend_cap` prematurely.
+
+### T-1 Day — GA Capacity Profile & Load Test
+- **Switch to GA Capacity Profile** (99.9% Multi-AZ target; closed-beta default remains `1..5` for 99.5%):
+  - **Topology A (App Runner, `eu-central-1`)** — pass explicit `--parameter-overrides`:
+    ```text
+    AutoScalingMinSize=2 AutoScalingMaxSize=10 AutoScalingMaxConcurrency=80
+    ```
+  - **Topology B (ECS Fargate, `me-central-1`)** — ensure `PrivateSubnetIds` span `>= 2` Availability Zones and pass explicit `--parameter-overrides`:
+    ```text
+    ServiceMinCapacity=2 ServiceMaxCapacity=10 CpuTargetUtilization=60 AlbRequestsPerTarget=1200
+    ```
+- **Run Local Mock-Provider Load Test** on adequate load-generation hardware and record P95 / error rate:
+  ```bash
+  # Terminal 1: backend with mock providers & load-test limit overrides (never production defaults)
+  CATALOG_MODE=seed LLM_MODE=fake OBSERVABILITY_MODE=noop \
+    RATE_LIMIT_RPM=0 DAILY_SESSION_QUOTA=0 DAILY_IP_QUOTA=0 \
+    uv run --directory backend uvicorn commerce_ai.main:app --host 127.0.0.1 --port 8000
+
+  # Terminal 2: install loadtest group locally and run smoke -> 120 req/s target
+  uv sync --directory backend --group loadtest
+  uv run --directory backend locust -f backend/loadtest/locustfile.py --headless -u 10 -r 5 -t 15s --host http://127.0.0.1:8000
+  uv run --directory backend locust -f backend/loadtest/locustfile.py --headless -u 120 -r 20 -t 60s --host http://127.0.0.1:8000
+  ```
+
+### T-30 Minutes — Enable `SALE_MODE`
+- Deploy the current immutable backend image digest with `SaleMode=true` (`SALE_MODE=true`), shortening L1/L2 catalog freshness TTL from `1800s` (30 min) to `600s` (10 min):
+  - **App Runner**: `aws cloudformation deploy ... --parameter-overrides ... SaleMode=true`
+  - **ECS Fargate**: `aws cloudformation deploy ... --parameter-overrides ... SaleMode=true`
+
+### T-15 Minutes — Pre-Warm L1 Catalog Cache Inside the VPC
+- Always inspect the dry-run plan first (zero network/Redis calls), then run `--execute` from inside the VPC (because ElastiCache Redis is private):
+  ```bash
+  # 1. Dry-run preview (local or VPC)
+  uv run --directory backend python -m commerce_ai.ops.warm_cache --market all --top 20
+
+  # 2. ECS Fargate: run inside private VPC subnets using the backend container image
+  aws ecs run-task \
+    --region me-central-1 \
+    --cluster commerce-ai-production-cluster \
+    --task-definition commerce-ai-production-backend \
+    --launch-type FARGATE \
+    --network-configuration "awsvpcConfiguration={subnets=[<PRIV_SUBNET_1>,<PRIV_SUBNET_2>],securityGroups=[<BACKEND_SG_ID>],assignPublicIp=DISABLED}" \
+    --overrides '{"containerOverrides":[{"name":"backend","command":["python","-m","commerce_ai.ops.warm_cache","--market","all","--execute"]}]}'
+
+  # 3. App Runner: run the same backend ECR image from a VPC-attached admin host with private Redis access
+  docker run --rm --env-file /etc/commerce-ai/prod.env <BACKEND_IMAGE_URI> \
+    python -m commerce_ai.ops.warm_cache --market all --execute
+  ```
+- **Re-Warm Cadence**: During the first hour of the sale, re-run `--execute` every `7–8 minutes` (shorter than the `600s` `SALE_MODE` effective TTL) so top-N market intents never go cold simultaneously.
+
+### During Sale — Live Monitoring & Rollback
+- Watch `OperationsDashboard` (`§9`) and SNS `AlertTopic` alarms (`LatencyP95HighAlarm`, `CacheHitRatioLowAlarm`, `DailySpendHighAlarm`, `CircuitBreakerOpenAlarm`).
+- Verify startup logs in CloudWatch Logs Insights confirm `event = "distributed_lock_initialized"` with `backend = "redis"` and watch for any `Distributed catalog lock unavailable` fail-open `WARNING` spikes.
+- If `RollbackTriggerLatencyAlarm` (**P95 > 4s**) or `RollbackTriggerDegradedAlarm` (**degraded rate > 10%**) fires, follow **Section 6** and **Section 10** immediately.
+
+### Post-Sale — Revert to Normal Profile
+1. Re-deploy with `SaleMode=false` (`1800s` normal TTL).
+2. Revert autoscaling overrides back to the closed-beta / baseline profile (`AutoScalingMinSize=1 AutoScalingMaxSize=5 AutoScalingMaxConcurrency=100` on App Runner; `ServiceMinCapacity=1 ServiceMaxCapacity=5` on ECS).
+3. Restore standard `DAILY_SPEND_CAP_USD` and review Langfuse cost/latency traces.
+

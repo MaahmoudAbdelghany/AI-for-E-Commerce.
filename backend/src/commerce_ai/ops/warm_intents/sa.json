@@ -1,0 +1,18 @@
+[
+  {"country": "SA", "query": "سماعة بلوتوث أنكر", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "Anker earbuds", "language": "en", "store": "both"},
+  {"country": "SA", "query": "سماعة أنكر", "language": "ar", "store": "noon"},
+  {"country": "SA", "query": "سماعة أنكر", "language": "ar", "store": "amazon"},
+  {"country": "SA", "query": "أبل إيربودز برو", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "Apple AirPods Pro", "language": "en", "store": "both"},
+  {"country": "SA", "query": "آيفون 15", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "iPhone 15", "language": "en", "store": "both"},
+  {"country": "SA", "query": "جوال سامسونج جالكسي", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "Samsung Galaxy smartphone", "language": "en", "store": "both"},
+  {"country": "SA", "query": "لابتوب لينوفو", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "MacBook Air M2", "language": "en", "store": "both"},
+  {"country": "SA", "query": "ساعة أبل واتش", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "Huawei Watch GT 4", "language": "en", "store": "both"},
+  {"country": "SA", "query": "قلاية هوائية نينجا", "language": "ar", "store": "both"},
+  {"country": "SA", "query": "Philips Air Fryer", "language": "en", "store": "both"}
+]

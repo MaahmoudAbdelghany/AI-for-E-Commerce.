@@ -18,6 +18,7 @@ import type {
   ChatMessageItem,
   CountryCode,
   DecimalString,
+  FeedbackRating,
   HealthResponse,
   HealthStatus,
   MarketInfoSchema,
@@ -112,6 +113,11 @@ export interface ShopSessionContextValue {
   sessionResetNonce: number;
   appendMarketTurn: (payload: AppendMarketTurnPayload) => void;
   setActiveComparison: (comparison: ActiveComparisonState | null, country?: CountryCode) => void;
+  setMessageFeedback: (
+    messageId: string,
+    feedback: FeedbackRating | undefined,
+    country?: CountryCode,
+  ) => void;
   resetActiveMarketSession: () => void;
 }
 
@@ -362,6 +368,39 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const setMessageFeedback = useCallback(
+    (messageId: string, feedback: FeedbackRating | undefined, targetCountry?: CountryCode) => {
+      const resolvedCountry = targetCountry ?? countryRef.current;
+      setMarketSessions((prev) => {
+        const existing = prev[resolvedCountry];
+        let changed = false;
+        const nextMessages = existing.messages.map((item) => {
+          if (item.id !== messageId) {
+            return item;
+          }
+          changed = true;
+          if (feedback === undefined) {
+            const copy = { ...item };
+            delete copy.feedback;
+            return copy;
+          }
+          return { ...item, feedback };
+        });
+        if (!changed) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [resolvedCountry]: {
+            ...existing,
+            messages: nextMessages,
+          },
+        };
+      });
+    },
+    [],
+  );
+
   const resetActiveMarketSession = useCallback(() => {
     const active = countryRef.current;
     setMarketSessions((prev) => ({
@@ -416,6 +455,7 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       sessionResetNonce,
       appendMarketTurn,
       setActiveComparison,
+      setMessageFeedback,
       resetActiveMarketSession,
     }),
     [
@@ -442,6 +482,7 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       sessionResetNonce,
       appendMarketTurn,
       setActiveComparison,
+      setMessageFeedback,
       resetActiveMarketSession,
     ],
   );

@@ -5,12 +5,16 @@ import {
   extractDegradedMode,
   fetchHealth,
   fetchMarkets,
+  isChatStreamingEnabled,
   resetMarketSession,
   searchOffers,
   sendChatTurn,
+  sendFeedback,
+  streamChatTurn,
 } from "@/lib/api";
 import type {
   ChatResponse,
+  ChatStreamEvent,
   HealthResponse,
   MarketsResponse,
   SearchResponse,
@@ -26,11 +30,36 @@ function jsonResponse(body: unknown, status = 200, headers?: Record<string, stri
   });
 }
 
+function sseResponse(
+  chunks: string[],
+  status = 200,
+  headers?: Record<string, string>,
+): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      ...(headers ?? {}),
+    },
+  });
+}
+
 describe("api client (unit & edge)", () => {
   const originalBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL;
+  const originalStreaming = process.env.NEXT_PUBLIC_CHAT_STREAMING;
 
   beforeEach(() => {
     delete process.env.NEXT_PUBLIC_API_BASE_URL;
+    delete process.env.NEXT_PUBLIC_CHAT_STREAMING;
   });
 
   afterEach(() => {
@@ -38,6 +67,11 @@ describe("api client (unit & edge)", () => {
       delete process.env.NEXT_PUBLIC_API_BASE_URL;
     } else {
       process.env.NEXT_PUBLIC_API_BASE_URL = originalBaseUrl;
+    }
+    if (originalStreaming === undefined) {
+      delete process.env.NEXT_PUBLIC_CHAT_STREAMING;
+    } else {
+      process.env.NEXT_PUBLIC_CHAT_STREAMING = originalStreaming;
     }
     vi.unstubAllGlobals();
   });
@@ -499,5 +533,185 @@ describe("api client (unit & edge)", () => {
         body: JSON.stringify({ country: "SA" }),
       }),
     );
+  });
+
+  it("streamChatTurn emits progressive events, falls back once pre-first-event, and honors kill switch & non-fallback errors (T3.1/T3.2)", async () => {
+    const sampleDone: ChatResponse = {
+      status: "ok",
+      reply: "تم العثور على أفضل العروض.",
+      action: "search",
+      active_intent: null,
+      top_offers: [],
+      ranking_result: null,
+      telemetry: {
+        llm_calls: 1,
+        catalog_called: true,
+        catalog_cache_hit: false,
+        catalog_source_mode: "seed",
+        cache_layer: "l2",
+        used_rule_intent_fallback: false,
+        used_template_summary: true,
+        degraded_reason: null,
+        latency_ms: 11.2,
+      },
+      request_id: "req-stream-ok-1",
+    };
+
+    // 1. Normal SSE progression + X-Degraded-Mode propagation
+    const fetchOk = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      sseResponse(
+        [
+          'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"ar","tier_used":"tier0"}\n\n',
+          'event: offers\ndata: {"top_offers":[],"ranking_result":null,"catalog_called":false,"catalog_cache_hit":true,"catalog_source_mode":"seed","cache_layer":"l2"}\n\n',
+          'event: summary\ndata: {"reply":"تم العثور على أفضل العروض.","action":"search","status":"ok","used_template_summary":true,"degraded_reason":null}\n\n',
+          `event: done\ndata: ${JSON.stringify(sampleDone)}\n\n`,
+        ],
+        200,
+        { "X-Request-ID": "req-stream-ok-1", "X-Degraded-Mode": "spend_cap" },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchOk);
+
+    const seen: ChatStreamEvent[] = [];
+    const streamed = await streamChatTurn(
+      { message: "سماعة أنكر" },
+      { onEvent: (e) => seen.push(e) },
+    );
+    expect(fetchOk).toHaveBeenCalledTimes(1);
+    expect(seen.map((e) => e.event)).toEqual(["intent", "offers", "summary", "done"]);
+    expect(streamed.telemetry.cache_layer).toBe("l2");
+    expect(extractDegradedMode(streamed)).toBe("spend_cap");
+
+    // 2. Pre-first-event failure falls back ONCE to /api/v1/chat across all allowed causes
+    const fallbackTriggers: Array<() => Promise<Response>> = [
+      () => Promise.reject(new TypeError("network down")),
+      () => Promise.resolve(jsonResponse({ error_code: "bad_gw", message: "502", retriable: true, request_id: "r", details: null }, 502)),
+      () => Promise.resolve(jsonResponse({ error_code: "not_found", message: "404", retriable: false, request_id: "r", details: null }, 404)),
+      () => Promise.resolve(jsonResponse({ status: "ok" }, 200)), // non-SSE content-type
+      () => Promise.resolve(sseResponse([], 200)), // clean EOF with zero events
+    ];
+    for (const makeFailure of fallbackTriggers) {
+      const fbMock = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(makeFailure)
+        .mockResolvedValueOnce(jsonResponse(sampleDone, 200));
+      vi.stubGlobal("fetch", fbMock);
+      const res = await streamChatTurn({ message: "Anker" });
+      expect(res.request_id).toBe("req-stream-ok-1");
+      expect(fbMock).toHaveBeenCalledTimes(2);
+      expect(fbMock.mock.calls[0]![0]).toBe("/api/v1/chat/stream");
+      expect(fbMock.mock.calls[1]![0]).toBe("/api/v1/chat");
+    }
+
+    // 3. NO fallback on 401, 413, 422, 429
+    for (const status of [401, 413, 422, 429]) {
+      const noFbMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error_code: `err_${status}`,
+            message: `blocked ${status}`,
+            retriable: status === 429,
+            request_id: `r-${status}`,
+            details: null,
+          },
+          status,
+        ),
+      );
+      vi.stubGlobal("fetch", noFbMock);
+      await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+        name: "ApiClientError",
+        status,
+        errorCode: `err_${status}`,
+      });
+      expect(noFbMock).toHaveBeenCalledTimes(1);
+    }
+
+    // 4. Mid-stream drop AFTER first event -> NO fallback, throws retriable stream_interrupted
+    const midDropMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      sseResponse([
+        'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"en","tier_used":"tier1"}\n\n',
+      ]),
+    );
+    vi.stubGlobal("fetch", midDropMock);
+    await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      errorCode: "stream_interrupted",
+      retriable: true,
+    });
+    expect(midDropMock).toHaveBeenCalledTimes(1);
+
+    // 5. SSE error event maps to ApiClientError without REST fallback
+    const sseErrMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      sseResponse([
+        'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"en","tier_used":"tier1"}\n\n',
+        'event: error\ndata: {"error_code":"internal_error","message":"Please retry.","retriable":true,"request_id":"req-sse-err","details":null}\n\n',
+      ]),
+    );
+    vi.stubGlobal("fetch", sseErrMock);
+    await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      errorCode: "internal_error",
+      retriable: true,
+      requestId: "req-sse-err",
+    });
+    expect(sseErrMock).toHaveBeenCalledTimes(1);
+
+    // 6. Kill switch NEXT_PUBLIC_CHAT_STREAMING=false skips /api/v1/chat/stream directly
+    process.env.NEXT_PUBLIC_CHAT_STREAMING = "false";
+    expect(isChatStreamingEnabled()).toBe(false);
+    const killMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(sampleDone, 200));
+    vi.stubGlobal("fetch", killMock);
+    await streamChatTurn({ message: "Anker" });
+    expect(killMock).toHaveBeenCalledTimes(1);
+    expect(killMock.mock.calls[0]![0]).toBe("/api/v1/chat");
+  });
+
+  it("posts turn feedback and maps API failures cleanly (T1.10)", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ request_id: "req-fb-1", rating: "up", status: "recorded" }, 200),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error_code: "feedback_request_not_found",
+            message: "Turn not found.",
+            retriable: false,
+            request_id: "req-fb-404",
+            details: null,
+          },
+          404,
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const okResult = await sendFeedback({
+      request_id: "req-fb-1",
+      rating: "up",
+      country: "EG",
+      language: "ar",
+    });
+    expect(okResult).toEqual({
+      request_id: "req-fb-1",
+      rating: "up",
+      status: "recorded",
+    });
+    expect(fetchMock.mock.calls[0]![0]).toBe("/api/v1/feedback");
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]?.body))).toEqual({
+      request_id: "req-fb-1",
+      rating: "up",
+      country: "EG",
+      language: "ar",
+    });
+
+    await expect(
+      sendFeedback({ request_id: "req-missing", rating: "down", country: "SA", language: "en" }),
+    ).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 404,
+      errorCode: "feedback_request_not_found",
+    });
   });
 });

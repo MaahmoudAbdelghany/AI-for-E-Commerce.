@@ -1,0 +1,125 @@
+name: Weekly Live Eval Gate
+
+"on":
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_cases:
+        description: "Maximum curated scenarios to execute per provider pass (1-20)"
+        required: false
+        default: "18"
+        type: string
+      max_cost_usd:
+        description: "Hard cumulative USD spend cap across both live passes"
+        required: false
+        default: "0.50"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  weekly-live-evals:
+    name: Sequential Gemini & Groq Live Eval Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check live eval API secrets
+        id: secrets_check
+        shell: bash
+        env:
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -z "${SERPER_API_KEY:-}" ] || { [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${GROQ_API_KEY:-}" ]; }; then
+            echo "::notice::Skipping weekly live evals cleanly: SERPER_API_KEY and at least one LLM secret (GEMINI_API_KEY or GROQ_API_KEY) are required."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Weekly Live Eval Gate"
+              echo ""
+              echo "Skipped cleanly: live API secrets are not configured on this repository."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up uv and Python 3.11
+        if: steps.secrets_check.outputs.configured == 'true'
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Verify uv lockfile is up to date
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: uv lock --check
+
+      - name: Install locked backend dependencies
+        if: steps.secrets_check.outputs.configured == 'true'
+        run: uv sync --frozen --all-extras --dev
+
+      - name: Clamp dispatch parameters and run live evals
+        if: steps.secrets_check.outputs.configured == 'true'
+        shell: bash
+        env:
+          LIVE_EVAL_OPT_IN: "1"
+          LLM_MODE: live
+          CATALOG_MODE: serper
+          OBSERVABILITY_MODE: noop
+          LOG_JSON: "true"
+          LIVE_EVAL_REPORT_DIR: artifacts/live-evals
+          RAW_MAX_CASES: ${{ inputs.max_cases }}
+          RAW_MAX_COST_USD: ${{ inputs.max_cost_usd }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          raw_cases="${RAW_MAX_CASES:-18}"
+          if ! [[ "$raw_cases" =~ ^[0-9]+$ ]] || [ "$raw_cases" -lt 1 ]; then
+            clamped_cases=18
+          elif [ "$raw_cases" -gt 20 ]; then
+            clamped_cases=20
+          else
+            clamped_cases="$raw_cases"
+          fi
+          raw_cost="${RAW_MAX_COST_USD:-0.50}"
+          if ! [[ "$raw_cost" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+            clamped_cost="0.50"
+          else
+            clamped_cost="$raw_cost"
+          fi
+          export LIVE_EVAL_MAX_CASES="$clamped_cases"
+          export LIVE_EVAL_MAX_COST_USD="$clamped_cost"
+          uv run --no-sync pytest tests/evals/test_live_evals.py -m live -v
+
+      - name: Publish live eval summary to step summary
+        if: always() && steps.secrets_check.outputs.configured == 'true'
+        shell: bash
+        run: |
+          if [ -f artifacts/live-evals/live-eval-report.md ]; then
+            cat artifacts/live-evals/live-eval-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload live eval report artifact
+        if: always() && steps.secrets_check.outputs.configured == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: weekly-live-eval-report
+          path: |
+            backend/artifacts/live-evals/live-eval-report.json
+            backend/artifacts/live-evals/live-eval-report.md
+          if-no-files-found: ignore
+          retention-days: 30

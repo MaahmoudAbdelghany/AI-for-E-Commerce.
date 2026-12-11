@@ -1,5 +1,6 @@
 import type {
   ActiveComparisonState,
+  CacheLayer,
   CatalogSourceMode,
   ChatMessageItem,
   CountryCode,
@@ -14,6 +15,7 @@ import type {
   UiLanguage,
   UserPreferences,
 } from "@/lib/contracts";
+import { isValidIsoTimestamp } from "@/lib/format";
 
 export const PREFS_STORAGE_KEY = "commerce_ai.prefs.v1";
 export const MARKET_SESSIONS_STORAGE_KEY = "commerce_ai.market_sessions.v1";
@@ -106,6 +108,7 @@ function sanitizeProductOffer(raw: unknown): ProductOffer | null {
     review_count: raw.review_count,
     image_url: raw.image_url,
     in_stock: raw.in_stock,
+    ...(isValidIsoTimestamp(raw.fetched_at) ? { fetched_at: raw.fetched_at } : {}),
   };
 }
 
@@ -196,11 +199,19 @@ function sanitizeTurnTelemetry(raw: unknown): TurnTelemetry | null {
     return null;
   }
 
+  const validCacheLayer =
+    raw.cache_layer === "l2" || raw.cache_layer === "l1" || raw.cache_layer === "miss"
+      ? (raw.cache_layer as CacheLayer)
+      : raw.cache_layer === null
+        ? null
+        : undefined;
+
   return {
     llm_calls: raw.llm_calls,
     catalog_called: raw.catalog_called,
     catalog_cache_hit: raw.catalog_cache_hit,
     catalog_source_mode: sourceMode as CatalogSourceMode | null,
+    ...(validCacheLayer !== undefined ? { cache_layer: validCacheLayer } : {}),
     used_rule_intent_fallback: raw.used_rule_intent_fallback,
     used_template_summary: raw.used_template_summary,
     degraded_reason: raw.degraded_reason,
@@ -248,6 +259,9 @@ function sanitizeMessages(raw: unknown): ChatMessageItem[] {
     }
     if (isFiniteNumber(item.offerCount)) {
       sanitized.offerCount = item.offerCount;
+    }
+    if (item.feedback === "up" || item.feedback === "down") {
+      sanitized.feedback = item.feedback;
     }
     result.push(sanitized);
   }

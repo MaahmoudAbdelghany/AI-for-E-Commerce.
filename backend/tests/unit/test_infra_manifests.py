@@ -27,7 +27,9 @@ INFRA_DIR = REPO_ROOT / "infra"
 DOCKER_DIR = INFRA_DIR / "docker"
 APP_RUNNER_DIR = INFRA_DIR / "aws" / "app-runner"
 ECS_FARGATE_DIR = INFRA_DIR / "aws" / "ecs-fargate"
+OBSERVABILITY_DIR = INFRA_DIR / "aws" / "observability"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LIVE_EVAL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "live-evals.yml"
 COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 RUNBOOK_PATH = INFRA_DIR / "aws" / "RUNBOOK.md"
@@ -236,7 +238,12 @@ def _contains_wildcard(value: Any) -> bool:
     return any("*" in s for s in _iter_value_strings(value))
 
 
-def _assert_iam_least_privilege(template: dict[str, Any], template_name: str) -> None:
+def _assert_iam_least_privilege(
+    template: dict[str, Any],
+    template_name: str,
+    *,
+    require_statements: bool = True,
+) -> None:
     resources = template.get("Resources", {})
     assert isinstance(resources, dict), f"{template_name}: missing Resources"
 
@@ -256,7 +263,8 @@ def _assert_iam_least_privilege(template: dict[str, Any], template_name: str) ->
                 )
 
     statements = list(_iter_iam_statements(template))
-    assert statements, f"{template_name}: expected IAM inline/managed policy statements"
+    if require_statements:
+        assert statements, f"{template_name}: expected IAM inline/managed policy statements"
 
     for role_id, stmt in statements:
         actions = [str(a) for a in _as_list(stmt.get("Action"))]
@@ -715,6 +723,164 @@ def test_t1_6_github_actions_ci_security_and_gates() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _assert_apprunner_autoscaling_bounds(template: dict[str, Any]) -> None:
+    params = template.get("Parameters", {})
+    assert isinstance(params, dict)
+    for req_param in (
+        "AutoScalingMinSize",
+        "AutoScalingMaxSize",
+        "AutoScalingMaxConcurrency",
+        "SaleMode",
+    ):
+        assert req_param in params, f"App Runner template missing parameter `{req_param}`"
+
+    min_p = params["AutoScalingMinSize"]
+    max_p = params["AutoScalingMaxSize"]
+    conc_p = params["AutoScalingMaxConcurrency"]
+    assert min_p.get("Type") == "Number" and min_p.get("Default") == 1
+    assert isinstance(min_p.get("MaxValue"), int) and min_p["MaxValue"] <= 10
+    assert max_p.get("Type") == "Number"
+    assert isinstance(max_p.get("Default"), int) and max_p["Default"] <= 5
+    assert isinstance(max_p.get("MaxValue"), int) and max_p["MaxValue"] <= 10
+    assert conc_p.get("Type") == "Number" and conc_p.get("Default") == 100
+
+    sale_p = params["SaleMode"]
+    assert sale_p.get("Default") == "false"
+    assert set(sale_p.get("AllowedValues") or []) == {"true", "false"}
+
+    resources = template.get("Resources", {})
+    asg_list = [
+        res
+        for res in resources.values()
+        if isinstance(res, dict) and res.get("Type") == "AWS::AppRunner::AutoScalingConfiguration"
+    ]
+    assert len(asg_list) >= 1
+    asg_props = asg_list[0].get("Properties", {})
+    assert asg_props.get("MinSize") == {"Ref": "AutoScalingMinSize"}
+    assert asg_props.get("MaxSize") == {"Ref": "AutoScalingMaxSize"}
+    assert asg_props.get("MaxConcurrency") == {"Ref": "AutoScalingMaxConcurrency"}
+
+    backend_svc = resources.get("BackendAppRunnerService", {})
+    env_vars = (
+        backend_svc.get("Properties", {})
+        .get("SourceConfiguration", {})
+        .get("ImageRepository", {})
+        .get("ImageConfiguration", {})
+        .get("RuntimeEnvironmentVariables", [])
+    )
+    assert any(
+        isinstance(item, dict)
+        and item.get("Name") == "SALE_MODE"
+        and item.get("Value") == {"Ref": "SaleMode"}
+        for item in env_vars
+    ), "BackendAppRunnerService must inject SALE_MODE from !Ref SaleMode"
+
+
+def _assert_ecs_autoscaling_and_sale_mode(template: dict[str, Any]) -> None:
+    params = template.get("Parameters", {})
+    assert isinstance(params, dict)
+    for req_param in (
+        "ServiceMinCapacity",
+        "ServiceMaxCapacity",
+        "CpuTargetUtilization",
+        "AlbRequestsPerTarget",
+        "SaleMode",
+    ):
+        assert req_param in params, f"ECS template missing parameter `{req_param}`"
+
+    min_p = params["ServiceMinCapacity"]
+    max_p = params["ServiceMaxCapacity"]
+    cpu_p = params["CpuTargetUtilization"]
+    alb_p = params["AlbRequestsPerTarget"]
+    sale_p = params["SaleMode"]
+
+    assert min_p.get("Type") == "Number" and min_p.get("Default") == 1
+    assert isinstance(min_p.get("MaxValue"), int) and min_p["MaxValue"] <= 10
+    assert max_p.get("Type") == "Number"
+    assert isinstance(max_p.get("Default"), int) and max_p["Default"] <= 5
+    assert isinstance(max_p.get("MaxValue"), int) and max_p["MaxValue"] <= 10
+    assert cpu_p.get("Type") == "Number" and cpu_p.get("Default") == 60
+    assert alb_p.get("Type") == "Number" and alb_p.get("Default") == 1200
+    assert sale_p.get("Default") == "false"
+    assert set(sale_p.get("AllowedValues") or []) == {"true", "false"}
+
+    resources = template.get("Resources", {})
+    backend_td = resources.get("BackendTaskDefinition", {})
+    be_env = (
+        backend_td.get("Properties", {}).get("ContainerDefinitions", [{}])[0].get("Environment", [])
+    )
+    assert any(
+        isinstance(item, dict)
+        and item.get("Name") == "SALE_MODE"
+        and item.get("Value") == {"Ref": "SaleMode"}
+        for item in be_env
+    ), "BackendTaskDefinition must inject SALE_MODE from !Ref SaleMode"
+
+    for svc_id in ("BackendService", "FrontendService"):
+        svc_props = resources[svc_id]["Properties"]
+        assert svc_props.get("DesiredCount") == {"Ref": "ServiceMinCapacity"}
+        dep_cfg = svc_props.get("DeploymentConfiguration", {})
+        assert dep_cfg.get("MinimumHealthyPercent") == 100
+
+    targets = {
+        lid: res["Properties"]
+        for lid, res in resources.items()
+        if (
+            isinstance(res, dict)
+            and res.get("Type") == "AWS::ApplicationAutoScaling::ScalableTarget"
+        )
+    }
+    assert len(targets) == 2, f"Expected 2 ECS ScalableTargets, got {list(targets.keys())}"
+    for tid, tprops in targets.items():
+        assert "RoleARN" not in tprops, f"{tid} must omit RoleARN and use service-linked role"
+        assert tprops.get("ServiceNamespace") == "ecs"
+        assert tprops.get("ScalableDimension") == "ecs:service:DesiredCount"
+        assert tprops.get("MinCapacity") == {"Ref": "ServiceMinCapacity"}
+        assert tprops.get("MaxCapacity") == {"Ref": "ServiceMaxCapacity"}
+
+    policies = [
+        (lid, res["Properties"])
+        for lid, res in resources.items()
+        if isinstance(res, dict) and res.get("Type") == "AWS::ApplicationAutoScaling::ScalingPolicy"
+    ]
+    assert len(policies) == 4, f"Expected 4 ECS ScalingPolicies (CPU+ALB x 2), got {len(policies)}"
+    cpu_policies = [
+        p
+        for _, p in policies
+        if p.get("TargetTrackingScalingPolicyConfiguration", {})
+        .get("PredefinedMetricSpecification", {})
+        .get("PredefinedMetricType")
+        == "ECSServiceAverageCPUUtilization"
+    ]
+    alb_policies = [
+        p
+        for _, p in policies
+        if p.get("TargetTrackingScalingPolicyConfiguration", {})
+        .get("PredefinedMetricSpecification", {})
+        .get("PredefinedMetricType")
+        == "ALBRequestCountPerTarget"
+    ]
+    assert len(cpu_policies) == 2
+    assert len(alb_policies) == 2
+    for cp in cpu_policies:
+        assert cp["PolicyType"] == "TargetTrackingScaling"
+        assert cp["TargetTrackingScalingPolicyConfiguration"]["TargetValue"] == {
+            "Ref": "CpuTargetUtilization"
+        }
+    alb_labels: list[str] = []
+    for ap in alb_policies:
+        assert ap["PolicyType"] == "TargetTrackingScaling"
+        cfg = ap["TargetTrackingScalingPolicyConfiguration"]
+        assert cfg["TargetValue"] == {"Ref": "AlbRequestsPerTarget"}
+        label = str(cfg["PredefinedMetricSpecification"].get("ResourceLabel", ""))
+        assert "/" in label
+        alb_labels.append(label)
+    assert any("InternalBackendAlb" in lbl and "BackendTargetGroup" in lbl for lbl in alb_labels)
+    assert any(
+        "ApplicationLoadBalancer" in lbl and "FrontendTargetGroup" in lbl for lbl in alb_labels
+    )
+
+
 def test_t1_7_aws_app_runner_templates() -> None:
     cfn_path = APP_RUNNER_DIR / "cloudformation-apprunner.yaml"
     be_cfg_path = APP_RUNNER_DIR / "apprunner-backend.yaml"
@@ -748,16 +914,12 @@ def test_t1_7_aws_app_runner_templates() -> None:
         "backend ingress"
     )
 
-    # Bounded autoscaling configuration to prevent runaway cost
+    # Bounded parameterized autoscaling configuration to prevent runaway cost (A2)
     autoscaling = by_type.get("AWS::AppRunner::AutoScalingConfiguration", [])
     assert len(autoscaling) >= 1, (
         "App Runner CloudFormation must define AWS::AppRunner::AutoScalingConfiguration"
     )
-    asg_props = autoscaling[0][1].get("Properties", {})
-    assert isinstance(asg_props.get("MaxSize"), int) and asg_props["MaxSize"] <= 5, (
-        f"App Runner AutoScalingConfiguration MaxSize must be <= 5, "
-        f"got {asg_props.get('MaxSize')!r}"
-    )
+    _assert_apprunner_autoscaling_bounds(template)
 
     # VPC Connector SG must allow DNS port 53 egress (UDP & TCP) to VPC CIDR
     sg_list = by_type.get("AWS::EC2::SecurityGroup", [])
@@ -1091,7 +1253,13 @@ def _collect_scanned_infra_files() -> list[Path]:
     files: list[Path] = []
     if INFRA_DIR.is_dir():
         files.extend(sorted(p for p in INFRA_DIR.rglob("*") if p.is_file()))
-    for single in (COMPOSE_PATH, CI_WORKFLOW_PATH, DOCKERIGNORE_PATH, BACKEND_ENV_EXAMPLE_PATH):
+    for single in (
+        COMPOSE_PATH,
+        CI_WORKFLOW_PATH,
+        LIVE_EVAL_WORKFLOW_PATH,
+        DOCKERIGNORE_PATH,
+        BACKEND_ENV_EXAMPLE_PATH,
+    ):
         if single.is_file():
             files.append(single)
     return files
@@ -1114,7 +1282,7 @@ def test_t3_3_zero_leaked_secrets_and_no_insecure_policies() -> None:
             )
 
         # Explicitly ban GitHub Actions overly broad token permissions
-        if path == CI_WORKFLOW_PATH:
+        if path in {CI_WORKFLOW_PATH, LIVE_EVAL_WORKFLOW_PATH}:
             assert "write-all" not in text.lower(), (
                 f"Overly broad `permissions: write-all` forbidden in {rel}"
             )
@@ -1124,8 +1292,18 @@ def test_t3_3_zero_leaked_secrets_and_no_insecure_policies() -> None:
     assert len(cfn_files) >= 2, "Expected App Runner and ECS Fargate CloudFormation templates"
     for cfn_path in cfn_files:
         template = _load_cfn_yaml(cfn_path)
-        _assert_iam_least_privilege(template, str(cfn_path.relative_to(REPO_ROOT)))
         resources = template.get("Resources", {})
+        is_observability_stack = cfn_path.parent == OBSERVABILITY_DIR
+        if is_observability_stack:
+            assert not any(
+                isinstance(r, dict) and str(r.get("Type", "")).startswith("AWS::IAM::")
+                for r in resources.values()
+            ), f"{cfn_path.name}: observability stack must not define IAM resources"
+        _assert_iam_least_privilege(
+            template,
+            str(cfn_path.relative_to(REPO_ROOT)),
+            require_statements=not is_observability_stack,
+        )
         if any(
             isinstance(r, dict) and r.get("Type") == "AWS::EC2::SecurityGroup"
             for r in resources.values()
@@ -1283,3 +1461,128 @@ def test_t3_3_negative_overbroad_iam_policies_fail(
 )
 def test_t3_3_all_feature_402_infra_artifacts_exist(relative_path: str) -> None:
     assert (REPO_ROOT / relative_path).is_file(), f"Missing required artifact: {relative_path}"
+
+
+# ---------------------------------------------------------------------------
+# Feature 6.3 — Autoscaling parameters, SaleMode, Sale-Day Playbook & negative tests
+# ---------------------------------------------------------------------------
+
+
+def test_t1_11_and_t1_13_app_runner_autoscaling_profiles_and_sale_mode() -> None:
+    """T1.11 & T1.13 — App Runner params, closed-beta/GA profiles, and SALE_MODE."""
+    template = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
+    _assert_apprunner_autoscaling_bounds(template)
+
+    be_cfg = _load_plain_yaml(APP_RUNNER_DIR / "apprunner-backend.yaml")
+    fe_cfg = _load_plain_yaml(APP_RUNNER_DIR / "apprunner-frontend.yaml")
+
+    for label, cfg in (("backend", be_cfg), ("frontend", fe_cfg)):
+        asg = cfg["service"]["autoScaling"]
+        assert asg["minSize"] == 1
+        assert asg["maxSize"] == 5
+        assert asg["maxConcurrency"] == 100
+        profiles = asg["profiles"]
+        assert profiles["closedBeta"]["minSize"] == 1
+        assert profiles["closedBeta"]["maxSize"] == 5
+        assert profiles["closedBeta"]["maxConcurrency"] == 100
+        assert "99.5" in str(profiles["closedBeta"]["availabilitySlo"])
+        assert profiles["ga"]["minSize"] == 2
+        assert profiles["ga"]["maxSize"] == 10
+        assert profiles["ga"]["maxConcurrency"] == 80
+        assert "99.9" in str(profiles["ga"]["availabilitySlo"])
+        assert "multiAz" in profiles["ga"], f"{label} GA profile must note Multi-AZ"
+
+    be_env = be_cfg["service"]["runtimeEnvironmentVariables"]
+    assert be_env.get("SALE_MODE") == "false"
+
+
+def test_t1_12_and_t1_13_ecs_autoscaling_policies_and_sale_mode() -> None:
+    """T1.12 & T1.13 — ECS ScalableTarget, CPU/ALB policies, zero extra IAM, and SALE_MODE."""
+    template = _load_cfn_yaml(ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml")
+    _assert_ecs_autoscaling_and_sale_mode(template)
+
+    iam_roles = [
+        lid
+        for lid, res in template["Resources"].items()
+        if isinstance(res, dict) and res.get("Type") == "AWS::IAM::Role"
+    ]
+    assert set(iam_roles) == {
+        "EcsTaskExecutionRole",
+        "FrontendTaskExecutionRole",
+        "BackendTaskRole",
+        "FrontendTaskRole",
+    }
+
+    be_td = _load_json(ECS_FARGATE_DIR / "task-definition-backend.json")
+    be_env = {
+        str(item["name"]): str(item["value"])
+        for item in be_td["containerDefinitions"][0]["environment"]
+    }
+    assert be_env.get("SALE_MODE") == "false"
+
+
+def test_t1_14_runbook_sale_day_playbook_and_capacity_wording() -> None:
+    """T1.14 — RUNBOOK.md includes Sale-Day Playbook and updated §4/§7 capacity details."""
+    text = RUNBOOK_PATH.read_text(encoding="utf-8")
+    lower = text.lower()
+    for required_fragment in (
+        "sale-day playbook",
+        "t-7 days",
+        "t-1 day",
+        "t-30 minutes",
+        "t-15 minutes",
+        "salemode=true",
+        "salemode=false",
+        "sale_mode=true",
+        "autoscalingminsize=2",
+        "autoscalingmaxsize=10",
+        "autoscalingmaxconcurrency=80",
+        "servicemincapacity=2",
+        "servicemaxcapacity=10",
+        "cputargetutilization=60",
+        "albrequestspertarget=1200",
+        "commerce_ai.ops.warm_cache",
+        "--execute",
+        "aws ecs run-task",
+        "groq",
+        "daily_spend_cap_usd",
+        "locustfile.py",
+        "distributed_lock_initialized",
+    ):
+        assert required_fragment in lower, f"RUNBOOK.md missing sale-day item: {required_fragment}"
+
+
+def test_t3_6_negative_autoscaling_bounds_and_sale_mode_checks_fail() -> None:
+    """T3.6 — Removing bounds > 10 or SaleMode wiring fails manifest verification."""
+    ar_base = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
+    ar_over_cap = copy.deepcopy(ar_base)
+    ar_over_cap["Parameters"]["AutoScalingMaxSize"]["MaxValue"] = 11
+    with pytest.raises(AssertionError):
+        _assert_apprunner_autoscaling_bounds(ar_over_cap)
+
+    ar_no_sale = copy.deepcopy(ar_base)
+    ar_no_sale["Resources"]["BackendAppRunnerService"]["Properties"]["SourceConfiguration"][
+        "ImageRepository"
+    ]["ImageConfiguration"]["RuntimeEnvironmentVariables"] = []
+    with pytest.raises(AssertionError, match="SALE_MODE"):
+        _assert_apprunner_autoscaling_bounds(ar_no_sale)
+
+    ecs_base = _load_cfn_yaml(ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml")
+    ecs_over_cap = copy.deepcopy(ecs_base)
+    ecs_over_cap["Parameters"]["ServiceMaxCapacity"]["MaxValue"] = 12
+    with pytest.raises(AssertionError):
+        _assert_ecs_autoscaling_and_sale_mode(ecs_over_cap)
+
+    ecs_with_role_arn = copy.deepcopy(ecs_base)
+    ecs_with_role_arn["Resources"]["BackendScalableTarget"]["Properties"]["RoleARN"] = (
+        "arn:aws:iam::123456789012:role/bad"
+    )
+    with pytest.raises(AssertionError, match="RoleARN"):
+        _assert_ecs_autoscaling_and_sale_mode(ecs_with_role_arn)
+
+    ecs_no_sale = copy.deepcopy(ecs_base)
+    ecs_no_sale["Resources"]["BackendTaskDefinition"]["Properties"]["ContainerDefinitions"][0][
+        "Environment"
+    ] = []
+    with pytest.raises(AssertionError, match="SALE_MODE"):
+        _assert_ecs_autoscaling_and_sale_mode(ecs_no_sale)
