@@ -26,7 +26,7 @@ Every `sdd-*` skill starts by reading `spec/sdd-profile.md` in the current proje
 | **Phase mode** | ✅ (unless the profile says otherwise) | `sdd-phase` (orchestrates the others) | 4 stops: spec review → build summary → phase validation → phase closed |
 | **Feature mode** | Only when the human explicitly asks | `sdd-feature-spec` → `sdd-implement` → `sdd-validation` → `sdd-review` | Gates 1–3 |
 | **Project wrap-up** | Once, after all roadmap phases are done and before launch review | `sdd-project-wrapup` → `explaining-phase-architecture` + `explaining-phase-concepts` | STOP 1 (full architecture) → STOP 2 (full programming & AI concepts) |
-| **Launch review** | Once, after project wrap-up | `launch-review` | Go / No-Go |
+| **Launch review** | Once, after project wrap-up | `launch-review` → `problem-solving` (fixes inside every step) | Per unit: inspect → agent fixes → guided human fixes → regression & summary; final Go / No-Go |
 
 ```mermaid
 flowchart LR
@@ -39,6 +39,7 @@ flowchart LR
     W -->|"step 1"| AR["explaining-phase-architecture"]
     W -->|"step 2"| CO["explaining-phase-concepts"]
     W -->|"before launch"| LR["launch-review"]
+    LR -->|"every step: fix + regression"| PS["problem-solving"] --> LR
     C -.->|"on request"| F["sdd-feature-spec"] -.-> I
     I -.->|"feature mode only"| R["sdd-review"]
 ```
@@ -57,7 +58,8 @@ flowchart LR
 | `sdd-changelog` | Stakeholder-friendly `CHANGELOG.md` updates |
 | `sdd-replan` | Between features/phases, change of direction, constitution/process updates |
 | `sdd-research-backlog` | Park an idea/research without derailing the current scope |
-| `launch-review` | After all phases and `sdd-project-wrapup`: pre-launch readiness review and Go / No-Go |
+| `launch-review` | After all phases and `sdd-project-wrapup`: fix-as-you-go pre-launch readiness review (no step starts with an open Blocker/Major in an earlier one) and Go / No-Go |
+| `problem-solving` | Any issue at any time (and inside every `launch-review` step): simple diagnosis (problem, root cause, 2–3 solutions), agent fix or guided human micro-steps for external services, then a regression and architecture check |
 
 ---
 
@@ -83,11 +85,13 @@ flowchart LR
 |:---|:---|:---|:---|
 | Roadmap phase | `phase/<N>-<kebab-slug>` | latest main branch | In `sdd-phase` Step 6, after validation (STOP 3) is approved |
 | Constitution / roadmap / process change | `replan/<kebab-topic>` | latest main branch | After the replan is approved |
+| Launch-review fixes | `launch-fix/<version>` | the starting release-candidate commit | In `launch-review` Step 12, after a GO is approved |
 
 - One commit per feature (Conventional Commits: `feat(<scope>): implement Feature X.Y <title>`). Spec commits may be separate (`docs(spec): …`).
   - Feature mode: commit after Gate 2.
   - Phase mode: **local** commit once the feature is validated and the orchestrator has verified it. Changes requested at later stops, and fixes from phase validation, become additional `fix(...)` commits; no history rewriting.
-- **Push only in feature-mode Gate 2 or phase-mode Step 6.** Never force-push. Never commit secrets or `.env` files.
+- **Push only in feature-mode Gate 2, phase-mode Step 6, or `launch-review` Step 12 (GO, with approval).** Never force-push. Never commit secrets or `.env` files.
+- Launch-review fixes: one local `fix(<scope>): … (<finding-ID>)` commit per issue (or per shared root cause) on `launch-fix/<version>`.
 - A roadmap checkbox tick may ride on the feature commit. Anything bigger goes to a `replan/` branch.
 - Before creating or switching branches: the working tree must be clean, or the human decides what happens to uncommitted work. Never stash or discard human work silently.
 - No git repo or no remote? Report it and skip the git steps that need them; don't initialise anything without asking.
@@ -118,6 +122,8 @@ flowchart LR
 - **`sdd-project-wrapup`** (after all roadmap phases, before `launch-review`): STOP 1 (full project architecture across all phases via `explaining-phase-architecture`) → STOP 2 (full project programming & AI concepts across all phases via `explaining-phase-concepts`) → `launch-review`.
 
 No deep review inside phase mode. The project runs `sdd-project-wrapup` and then `launch-review` once all phases are done.
+
+**Launch review** (`launch-review`; one unit per turn): every unit runs Stop A (inspection: issues + fix plan) → Stop B (agent fixes summary) → Stop C (guided human fixes, one micro-step per message) → Stop D (regression & architecture check + short step summary + approval to move on). Stops collapse when empty. Step 11 = new RC tag + final regression + Go / No-Go; Step 12 = merge/tag on GO, deferred items on NO-GO.
 
 - Approval words: `<profile: Approval Words>` (default: `approved`, `go ahead`, `proceed`, plus their equivalents in the human's language).
 - Anything else (questions, "looks good but…", requested changes) is **not** approval: apply changes (spec first), re-present, wait.
