@@ -4,20 +4,22 @@ Use these lists in each stage. Adapt the project-specific examples to the projec
 
 ---
 
-## 0. Proportionality Matrix & Stage 1B Mini Guard
+## 0. Scope & In-Stage Resolution Matrix & Stage 1B Mini Guard
 
-### Proportionality Matrix (applied at Stage 0)
-Classify every check and finding upfront according to the chosen launch type. In **Closed Beta**, items in the right column may be classified as `Deferred (Pre-GA)` **only** with a documented technical rationale (including non-exploitability proof for CVEs), an owner, and a deadline in report §5. `Deferred (Pre-GA)` tracks GA blockers for Public (one market) / Full Public launch and **does NOT count as `⏭️ Not run`** for Closed Beta Go/No-Go. Items in the left column are a **non-negotiable floor** and may never be downgraded.
+### Scope & In-Stage Resolution Matrix (Launch Type Scope + Legal/Commercial Track)
+Applied at Stage 0 to lock two clear rules:
+1. **Zero Technical Deferrals (100% In-Stage Resolution):** **every** verified technical, security, AI-quality, operational, performance, cost, test, documentation, dependency CVE, and **Minor** finding discovered in **any** stage — including all 4 points of the Technical & Beta-Disclosure Legal Floor (`§5A`) — is fixed **in-stage** before advancing to the next stage or wave. Never defer technical findings, dependency CVEs, or Minors.
+2. **Launch Type Scope (Stage 4 checks) & `Legal/Commercial Track [H]` (`§5B` ONLY):** Launch Type (`Closed beta`, `Public (one market)`, or `Full public`) scopes **which Stage 4 operational/scale/HA checks execute** (out-of-tier public-scale checks are marked `N/A (Closed Beta scope)`, not `⏭️ Not run`). The **only** parallel non-blocking `[H]` track during Closed Beta is **`Legal/Commercial Track [H]` (`§5B`)** — strictly external non-technical Local Legal Counsel review and Commercial Vendor/Affiliate Terms sign-off, tracked in `report §5` with owner and deadline (mandatory blocker before Public One Market or Full Public launch; never counts as `⏭️ Not run`).
 
-| Domain | Mandatory Non-Negotiable Floor (Closed Beta + Public — never downgraded) | Allowed `Deferred (Pre-GA)` (Closed Beta only — requires rationale, owner & deadline) |
+| Domain | Mandatory In-Stage Resolution (Closed Beta + Public — 100% fixed in-stage) | Launch Type Scope (Stage 4 checks) / Legal & Commercial Track `[H]` |
 |:---|:---|:---|
-| **Secrets & Logging** | Secret protection in repo/history/config; secret redaction in startup/config validation errors and exception logs; session/user ID obfuscation before external telemetry. | — *(never deferred)* |
-| **Guardrails & Entry Points** | Input and output guardrails, PII/payment blocking, `Bidi/Cf` & external-payload sanitization, and domain allowlists enforced across **every** entry point (zero bypass routes). | — *(never deferred)* |
-| **AI Grounding & Resilience** | Zero-hallucination enforcement (every user-visible fact grounded in verified data); graceful degradation with zero HTTP 500 or fabricated output; negative-control eval discrimination; production-parity live evals. | — *(never deferred)* |
-| **Cost & Spend Controls** | Accurate unit pricing (including hidden thinking/reasoning tokens & search/tool retries); enforced app-level & provider spend caps; spend-ledger outage alerting / fail-loud behavior. | — *(never deferred)* |
-| **Health & Dependencies** | Explicit liveness vs readiness separation (e.g. `/livez` vs `/readyz`); runtime-exploitable Critical/High dependency CVEs fixed in-scope. | Dependency CVEs **only** with documented proof of runtime non-exploitability (e.g. build-time, dev-only, or unreachable/unused code paths). |
-| **Performance, Load & HA** | Fix any broken load-test harness needed for target-tier testing; execute realistic closed-beta load (e.g. 10–20 RPS) on staging; bounded call-amplification ceiling; non-blocking telemetry export. | Public peak & seasonal/sale-peak load tests; multi-region high availability (HA); single-instance DB migration or complex multi-node failover drills. |
-| **Privacy, Legal & Beta Disclosures** | Technical privacy gaps closed & client IP obfuscation across every entry point; in-app Privacy Policy, Terms, non-affiliation/price/AI disclaimers & localStorage/cookie notice in all project languages; real support & data-rights contact channel; invite-only authenticated access with closed-beta acknowledgement. | Full local legal counsel sign-off against target-market laws & formal commercial third-party data/API/affiliate vendor-terms sign-off *(tracked on parallel track blocking Public One Market / Full Public)*. |
+| **Secrets & Logging** | Secret protection in repo/history/config; secret redaction in startup/config validation errors and exception logs; session/user ID obfuscation before external telemetry. | — *(100% in-stage for all launch types)* |
+| **Guardrails & Entry Points** | Input and output guardrails, PII/payment blocking, `Bidi/Cf` & external-payload sanitization, and domain allowlists enforced across **every** entry point (zero bypass routes). | — *(100% in-stage for all launch types)* |
+| **AI Grounding & Resilience** | Zero-hallucination enforcement (every user-visible fact grounded in verified data); graceful degradation with zero HTTP 500 or fabricated output; negative-control eval discrimination; production-parity live evals. | — *(100% in-stage for all launch types)* |
+| **Cost & Spend Controls** | Accurate unit pricing (including hidden thinking/reasoning tokens & search/tool retries); enforced app-level & provider spend caps; spend-ledger outage alerting / fail-loud behavior. | — *(100% in-stage for all launch types)* |
+| **Health & Dependencies** | Explicit liveness vs readiness separation (e.g. `/livez` vs `/readyz`); **100% of flagged or exploitable dependency CVEs** (direct or transitive) fixed in-stage. | — *(zero CVE deferrals; every flagged CVE is fixed in-stage)* |
+| **Performance, Load & HA** | Fix any broken load-test harness needed for target-tier testing; execute realistic closed-beta load (e.g. 10–20 RPS) on staging; bounded call-amplification ceiling; non-blocking telemetry export; basic backup verification & timed rollback rehearsal. Every finding discovered is fixed 100% in-stage. | **Stage 4 Public-tier check scope (`N/A` for Closed Beta):** public peak & seasonal/sale-peak load tests; multi-region HA / CDN scale; single-instance DB migration or complex multi-node failover drills. |
+| **Privacy, Legal & Beta Disclosures** | **4-Point Technical & Beta-Disclosure Floor (`§5A` — 100% in-stage before any beta invitee):** technical privacy gaps closed & client IP obfuscation across every entry point; in-app Privacy Policy, Terms, non-affiliation/price/AI disclaimers & `localStorage`/cookie notice in all project languages; real support & data-rights contact channel; invite-only authenticated access with closed-beta acknowledgement & hard spend cap; accurate docs/changelog. | **`Legal/Commercial Track [H]` (`§5B` ONLY):** external local legal counsel sign-off against target-market laws & formal commercial third-party data/API/affiliate vendor-terms sign-off *(parallel non-blocking `[H]` track in `report §5` during Closed Beta; mandatory blocker before Public One Market / Full Public)*. |
 
 ### Stage 1B Mini Security & Spend Guard (mandatory before any live call)
 Run and pass all 4 checks before executing `Stage 1C` or any live provider calls:
@@ -40,7 +42,7 @@ Run and pass all 4 checks before executing `Stage 1C` or any live provider calls
 - [ ] Sensitive data is never logged (check log statements, trace payloads, and shared cache entries).
 - [ ] Rate limits per client + daily quotas; behavior and user-facing message at the limit.
 - [ ] CORS restricted to real origins; security headers set; outbound links use `rel="noopener noreferrer"`.
-- [ ] **Dependency audit & CVE triage:** run ecosystem audits (e.g. `uvx pip-audit`, `npm audit --omit=dev`). Runtime-exploitable Critical/High CVEs are mandatory in-scope; build-time, dev-only, or unused-path CVEs may be `Deferred (Pre-GA)` in Closed Beta **only** with documented non-exploitability evidence, owner, and deadline.
+- [ ] **Dependency audit & CVE remediation:** run ecosystem audits (e.g. `uvx pip-audit`, `npm audit --omit=dev`). **100% of flagged or exploitable dependency CVEs** are fixed in-stage (upgrade, patch, replace, or remove affected packages) — zero CVE deferrals.
 - [ ] Infra: least-privilege IAM (no wildcard secret ARNs), no `0.0.0.0/0` to DB/cache/backend, containers run as non-root, CI token permissions minimal.
 
 ## 2. AI Quality & Safety Lens
@@ -67,7 +69,7 @@ Run and pass all 4 checks before executing `Stage 1C` or any live provider calls
 - [ ] Single-flight / stampede protection for hot keys.
 - [ ] **Asynchronous / non-blocking telemetry export:** trace, log, and metric export runs off the critical request path (bounded async queue/exporter) so telemetry slowness or outages never block user responses.
 - [ ] **Liveness vs readiness separation:** explicit separate liveness (e.g. `/livez`, process-only) and readiness (e.g. `/readyz`, critical dependencies) endpoints; neither leaks secrets.
-- [ ] Autoscaling min/max set; minimum ≥ 2 instances if the availability target requires it *(multi-region HA may be `Deferred (Pre-GA)` in Closed Beta per §0)*.
+- [ ] Autoscaling min/max set; minimum ≥ 2 instances if the availability target requires it *(Stage 4 multi-region HA checks are Public-tier per §0 and marked `N/A (Closed Beta scope)` in Closed Beta)*.
 - [ ] **Unit cost, spend cap & spend-ledger alerting:** unit cost estimate vs target accounts for hidden thinking/reasoning tokens and search/tool retry costs; app-level spend cap enforced; spend-ledger outages fail loud or trigger alerts.
 
 ## 4. Operations & Release Lens
@@ -77,23 +79,23 @@ Run and pass all 4 checks before executing `Stage 1C` or any live provider calls
 - [ ] Runbook covers deploy, rollback, secret rotation, scaling, incident first steps, and on-call contact.
 - [ ] Traces include request ID, tier/model, cache hits, latency per stage, tokens (including reasoning tokens if present), cost, and degradation reason.
 - [ ] Dashboard + alerts: latency, error/degraded rate, cache hit ratio, spend vs cap, spend-ledger health, and provider health.
-- [ ] Database backups enabled and one restore tested *(per §0 Proportionality Matrix: single-instance DB migration or complex multi-node failover drills may be `Deferred (Pre-GA)` in Closed Beta; basic backup verification remains tracked)*.
+- [ ] Database backups enabled and one restore tested *(per §0 Launch Type scope: basic backup verification is mandatory in-stage; single-instance DB migration and complex multi-node failover drills are Public-tier Stage 4 checks marked `N/A (Closed Beta scope)` in Closed Beta)*.
 - [ ] Separate staging and production environments (keys, DBs, budgets).
-- [ ] Staged load-test harness verified for target tier *(per §0: fixing a broken harness and running realistic beta load e.g. 10–20 RPS is mandatory; public/sale-peak load and multi-region HA may be `Deferred (Pre-GA)` in Closed Beta)*.
+- [ ] Staged load-test harness verified for target tier *(per §0 Launch Type scope: fixing a broken harness and running realistic beta load e.g. 10–20 RPS is mandatory in-stage; public/sale-peak load and multi-region HA are Public-tier Stage 4 checks marked `N/A (Closed Beta scope)` in Closed Beta)*.
 
 ## 5. Product, Legal & Docs Lens *(not legal advice; recommend local counsel)*
 
-### 5A. Mandatory Technical & Disclosure Floor (Before Any External Beta Invitee)
-Non-negotiable before inviting any external user:
+### 5A. Mandatory Technical & Beta-Disclosure Legal Floor (100% In-Stage Before Any External Beta Invitee)
+Non-negotiable in-stage technical deliverables before inviting any external user (never moved to `report §5`):
 - [ ] **Technical privacy & IP obfuscation:** all technical privacy gaps closed and client IP obfuscation enforced across every entry point, log, and external trace.
-- [ ] **In-app disclosures (all project languages):** Privacy Policy (what is stored, retention, purpose, data-rights contact), Terms of Use, non-affiliation disclaimer (brand/store names used without implying affiliation), price/data-accuracy & AI disclaimers (e.g. "prices may change; the store price is final"), and localStorage/cookie notice published visibly in-app in every supported project language.
+- [ ] **In-app disclosures (all project languages):** Privacy Policy (what is stored, retention, purpose, data-rights contact), Terms of Use, non-affiliation disclaimer (brand/store names used without implying affiliation), price/data-accuracy & AI disclaimers (e.g. "prices may change; the store price is final"), and `localStorage`/cookie notice published visibly in-app in every supported project language.
 - [ ] **Real contact & feedback channels:** active, monitored contact channel for data-rights requests and user support, plus an in-product feedback mechanism (e.g. rating + issue report).
 - [ ] **Invite-only access & hard spend cap:** invite-only authenticated access with an explicit closed-beta acknowledgement and an enforced hard spend cap.
 - [ ] **Docs & changelog:** README, onboarding docs, and `CHANGELOG.md` are accurate and up to date.
 
-### 5B. Full GA Legal & Commercial Sign-Off (Parallel Track — Blocking Public Launch)
-Tracked with owner and due date as `Deferred (Pre-GA)` during Closed Beta; mandatory before Public (one market) or Full Public launch:
-- [ ] **Local legal counsel review:** formal review against the applicable target-market data-protection and consumer laws listed in PROFILE "Launch Review" (e.g. GDPR, local PDPLs).
+### 5B. External Legal & Commercial Sign-Off (`Legal/Commercial Track [H]` — Blocking Public Launch)
+Strictly limited to these two external non-technical sign-offs; tracked with owner and due date in `report §5` as `Legal/Commercial Track [H]` during Closed Beta (non-blocking for Closed Beta), and mandatory before `Public (one market)` or `Full public` launch. Zero technical, security, AI, operational, CVE, or Minor findings may ever be placed on this track:
+- [ ] **Local legal counsel review:** formal external legal review against the applicable target-market data-protection and consumer laws listed in PROFILE "Launch Review" (e.g. GDPR, local PDPLs).
 - [ ] **Commercial vendor, data & affiliate terms sign-off:** confirmed compliance with third-party data, search, LLM, and affiliate API/program commercial terms for public operation.
 
 ---

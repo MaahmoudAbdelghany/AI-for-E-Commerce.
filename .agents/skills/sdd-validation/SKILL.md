@@ -1,6 +1,6 @@
 ---
 name: sdd-validation
-description: Defines and executes Spec-Driven Development validation for any project. SPEC mode writes a feature's validation.md (called by sdd-feature-spec / sdd-phase); EXECUTE mode runs every check and records evidence (called by sdd-implement). Covers unit, integration, error/edge-case, regression, build/lint/type, manual/visual, and API/CLI tiers using only the project's real tools (from spec/sdd-profile.md), forbids fabricated tests, and requires a technical justification for every Not Applicable tier.
+description: Defines and executes Spec-Driven Development validation for any project. SPEC mode writes a feature's validation.md (called by sdd-feature-spec / sdd-phase); EXECUTE mode runs every check and records evidence (called by sdd-implement and by problem-solving on every codebase fix). Covers unit, integration, error/edge-case, regression, build/lint/type, manual/visual, and API/CLI tiers using only the project's real tools (from spec/sdd-profile.md), forbids fabricated tests, and requires a technical justification for every Not Applicable tier.
 ---
 
 # sdd-validation — Prove Success With Real Evidence
@@ -8,6 +8,8 @@ description: Defines and executes Spec-Driven Development validation for any pro
 Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE).
 
 > Validation is broader than testing. Tests are one form of evidence; validation defines what counts as complete proof that each requirement was met.
+>
+> **Bidirectional binding with `problem-solving`:** Mode B calls [`problem-solving`](../problem-solving/SKILL.md) whenever any check produces `❌`, and **`problem-solving`** invokes **`sdd-validation` Mode B (Execute) + Strict Rules** on every codebase fix (Level 1 per commit) so validation and problem-solving stay tightly bound in both directions.
 
 `Requirement → What does success mean? → What evidence proves it? → Tests / Manual / API / CLI / Build / Lint / Regression`
 
@@ -36,7 +38,7 @@ Use `templates/validation.md`. Include a **traceability table** (every R/NFR →
 2. Run non-interactive Tier 7 commands. Ask first before anything that contacts real users, sends real messages, or spends significant paid budget.
 3. Tier 6: prepare exact instructions for the human. Never claim manual checks as passed.
 4. Fill in §5 Execution Results (✅ / ❌ / ⏭ N/A plus evidence) and tick only checks that genuinely passed.
-5. ❌ → fix the code (or the spec, under the no-drift rule) and re-run.
+5. ❌ → resolve via **`problem-solving`** (applying its signal-to-noise bar): diagnose the proven root cause, fix **100%** of real findings (including **Minors**; zero technical deferrals) while keeping spec and code synced under the no-drift rule, re-run all affected validation tiers + Strict Rules, update `validation.md` §5 with fresh passing evidence, and capture the structured problem-solved record (symptom + `file:line`, proven root cause + evidence, atomic before/after micro-steps, executed validation tiers + passing output, lesson learned) for the post-stage walkthrough.
 
 ## Strict Rules ⚖️
 1. **Never fabricate a tier**: no hollow, contrived, or over-mocked tests just to fill a checklist.
