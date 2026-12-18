@@ -1,158 +1,126 @@
 # launch-review: Detailed Checklists
 
-Use these lists in each stage. Adapt the project-specific examples to the project's `mission.md`, `tech.md`, and `system-design.md`. Don't add checks for features that don't exist; mark them N/A with a reason.
+Adapt to `spec/mission.md`, `spec/tech.md`, `spec/architecture.md` (optional `spec/system-design.md` if present). Mark inapplicable items `N/A` with reason.
 
----
+## 0. Risk-Based Rigor Matrix, Phase Mini-Gate & Stage 1B Guard
 
-## 0. Scope & In-Stage Resolution Matrix & Stage 1B Mini Guard
+### Scope & Risk-Based Rigor Matrix (CONV §6)
+1. **Zero-Deferral Floor (100% In-Stage):** any **Blocker**; **Security/Privacy/PII/Secret** finding (any severity); **Exploitable/High/Critical CVE**; **Unbounded Cost/Spend-Control**; **AI Hallucination/Grounding**; **HTTP 500 on outage** / **Failing CI Gate**; all **4 points of `§5A` Legal Floor**.
+2. **Controlled Deferral Register (`spec/deferrals.md`):** non-floor **Minors** ONLY, explicitly human-approved (`Deferred (human-approved)`) with `ID | Severity | Category | Reason | Owner | Expiry (YYYY-MM-DD) | Approved By` within tier cap (`Standard=10`, `Critical=5`, `Lightweight=20`). Agents never self-defer.
+3. **Launch Type Scope (Stage 4) & `Legal/Commercial Track [H]` (`§5B`):** Launch Type scopes Stage 4 operational/scale/HA checks (`N/A (Closed Beta scope)` for out-of-tier). `§5B` tracks external Local Legal Counsel & Commercial Vendor/Affiliate Terms in `report §5` (non-blocking Closed Beta, blocking Public).
 
-### Scope & In-Stage Resolution Matrix (Launch Type Scope + Legal/Commercial Track)
-Applied at Stage 0 to lock two clear rules:
-1. **Zero Technical Deferrals (100% In-Stage Resolution):** **every** verified technical, security, AI-quality, operational, performance, cost, test, documentation, dependency CVE, and **Minor** finding discovered in **any** stage — including all 4 points of the Technical & Beta-Disclosure Legal Floor (`§5A`) — is fixed **in-stage** before advancing to the next stage or wave. Never defer technical findings, dependency CVEs, or Minors.
-2. **Launch Type Scope (Stage 4 checks) & `Legal/Commercial Track [H]` (`§5B` ONLY):** Launch Type (`Closed beta`, `Public (one market)`, or `Full public`) scopes **which Stage 4 operational/scale/HA checks execute** (out-of-tier public-scale checks are marked `N/A (Closed Beta scope)`, not `⏭️ Not run`). The **only** parallel non-blocking `[H]` track during Closed Beta is **`Legal/Commercial Track [H]` (`§5B`)** — strictly external non-technical Local Legal Counsel review and Commercial Vendor/Affiliate Terms sign-off, tracked in `report §5` with owner and deadline (mandatory blocker before Public One Market or Full Public launch; never counts as `⏭️ Not run`).
-
-| Domain | Mandatory In-Stage Resolution (Closed Beta + Public — 100% fixed in-stage) | Launch Type Scope (Stage 4 checks) / Legal & Commercial Track `[H]` |
+| Domain | Zero-Deferral Floor (100% In-Stage) | Controlled Minors / Stage 4 Scope / `§5B` |
 |:---|:---|:---|
-| **Secrets & Logging** | Secret protection in repo/history/config; secret redaction in startup/config validation errors and exception logs; session/user ID obfuscation before external telemetry. | — *(100% in-stage for all launch types)* |
-| **Guardrails & Entry Points** | Input and output guardrails, PII/payment blocking, `Bidi/Cf` & external-payload sanitization, and domain allowlists enforced across **every** entry point (zero bypass routes). | — *(100% in-stage for all launch types)* |
-| **AI Grounding & Resilience** | Zero-hallucination enforcement (every user-visible fact grounded in verified data); graceful degradation with zero HTTP 500 or fabricated output; negative-control eval discrimination; production-parity live evals. | — *(100% in-stage for all launch types)* |
-| **Cost & Spend Controls** | Accurate unit pricing (including hidden thinking/reasoning tokens & search/tool retries); enforced app-level & provider spend caps; spend-ledger outage alerting / fail-loud behavior. | — *(100% in-stage for all launch types)* |
-| **Health & Dependencies** | Explicit liveness vs readiness separation (e.g. `/livez` vs `/readyz`); **100% of flagged or exploitable dependency CVEs** (direct or transitive) fixed in-stage. | — *(zero CVE deferrals; every flagged CVE is fixed in-stage)* |
-| **Performance, Load & HA** | Fix any broken load-test harness needed for target-tier testing; execute realistic closed-beta load (e.g. 10–20 RPS) on staging; bounded call-amplification ceiling; non-blocking telemetry export; basic backup verification & timed rollback rehearsal. Every finding discovered is fixed 100% in-stage. | **Stage 4 Public-tier check scope (`N/A` for Closed Beta):** public peak & seasonal/sale-peak load tests; multi-region HA / CDN scale; single-instance DB migration or complex multi-node failover drills. |
-| **Privacy, Legal & Beta Disclosures** | **4-Point Technical & Beta-Disclosure Floor (`§5A` — 100% in-stage before any beta invitee):** technical privacy gaps closed & client IP obfuscation across every entry point; in-app Privacy Policy, Terms, non-affiliation/price/AI disclaimers & `localStorage`/cookie notice in all project languages; real support & data-rights contact channel; invite-only authenticated access with closed-beta acknowledgement & hard spend cap; accurate docs/changelog. | **`Legal/Commercial Track [H]` (`§5B` ONLY):** external local legal counsel sign-off against target-market laws & formal commercial third-party data/API/affiliate vendor-terms sign-off *(parallel non-blocking `[H]` track in `report §5` during Closed Beta; mandatory blocker before Public One Market / Full Public)*. |
+| **Secrets & Logging** | Secret protection; post-traceback redaction in config/exception logs; session/user ID obfuscation before telemetry. | — *(any severity is floor)* |
+| **Guardrails & Routes** | Input/output guardrails, PII/payment blocking, `Bidi/Cf` & external-payload sanitization, URL/image allowlists across **every** entry point. | — *(any security/privacy gap is floor)* |
+| **AI Grounding** | Zero-hallucination grounding; zero 500 or fabricated output on outage; negative-control eval discrimination; prod-parity evals. | Non-floor cosmetic Minors to `spec/deferrals.md` if human-approved. |
+| **Cost & Spend** | Unit pricing (incl. thinking tokens & retries); app/provider caps; spend-ledger outage alerting / fail-loud. | — *(unbounded cost is floor)* |
+| **Health & CVEs** | Separate `/livez` vs `/readyz`; **100% Exploitable/High/Critical CVEs** fixed in-stage. | Low non-exploitable CVE / Minor doc polish if human-approved. |
+| **Perf, Load & HA** | Fix broken target-tier harness; beta load (10–20 RPS) on staging; bounded call-amplification; async telemetry; basic backup & rollback. | **Stage 4 Public (`N/A` Closed Beta):** public/sale-peak load, multi-region HA/CDN, DB migration or multi-node failover. |
+| **Privacy & Legal** | **`§5A` 4-Point Legal Floor:** IP obfuscation & privacy all routes; multi-lang Privacy/Terms/non-affiliation/price/AI & cookie notice; active support/data-rights/feedback; invite-only + beta ack + hard cap; README/changelog. | **`§5B` `Legal/Commercial Track [H]`:** external legal counsel & commercial data/API/affiliate vendor terms *(non-blocking Beta; blocking Public)*. |
 
-### Stage 1B Mini Security & Spend Guard (mandatory before any live call)
-Run and pass all 4 checks before executing `Stage 1C` or any live provider calls:
-- [ ] **1. Secret redaction in config/startup errors & exception logs:** verify config/schema validators (e.g. settings loaders, cache warmers) and exception loggers redact keys, tokens, and connection strings — confirm log redaction runs *after* exception traceback formatting.
-- [ ] **2. Session/user ID obfuscation before external tracing:** verify raw session, tenant, and user identifiers are hashed, obfuscated, or stripped before leaving the app to external tracing/APM backends (and confirm session deletion/cleanup paths work).
-- [ ] **3. Accurate model/search pricing & spend-ledger fail-loud/alert:** verify pricing tables match live provider tiers and account for hidden thinking/reasoning tokens and search/tool retries; verify spend-ledger outages fail loud or trigger an alert instead of silently bypassing spend caps.
-- [ ] **4. Negative-control eval discrimination test:** prove the eval harness **fails** when LLMs fail (e.g. all-fail stub) or return `0` grounded results — no tolerant fallback flags or zero-item denominators may mask total failures as a passing score or `0%` hallucination rate.
+### Phase Mini-Launch-Gate Diff Checklist (`sdd-phase` Step 5)
+Run on `git diff <base>..HEAD` before phase merge:
+- [ ] **Scoped 5-Lens Diff:** inspect changed/new files across `§1` (routes, secrets, PII, allowlists), `§2` (prompts, parsers, grounding, thinking tokens), `§3` (timeouts, retries, cache, metering), `§4` (`/readyz`, logs, CI), `§5A` (UI copy/i18n). Fix 100% of Floor items before merge.
+- [ ] **Live Canary (3–5 calls within Live Test Wallet):** if LLM/search adapters, prompts, or routes changed, run 3–5 live calls verifying grounded output, zero 500, bounded spend/latency before `STOP 4`.
 
----
+### Stage 1B Mini Security & Spend Guard (before any live call)
+- [ ] **1. Post-traceback secret redaction:** config/startup validators and exception loggers scrub keys/tokens/URLs *after* traceback formatting.
+- [ ] **2. Session/user ID obfuscation:** raw session/tenant/user IDs hashed/stripped before external tracing/APM (and cleanup/deletion works).
+- [ ] **3. Pricing & ledger fail-loud:** pricing matches live tiers incl. hidden thinking tokens & retries; spend-ledger outage fails loud/alerts instead of bypassing caps.
+- [ ] **4. Negative-control eval discrimination:** prove eval harness **fails** on all-fail stub or `0` grounded results (no tolerant fallback or zero-denominator masking).
 
 ## 1. Security & Privacy Lens
-- [ ] No secrets in tracked files or git history (scan with a secret scanner if available; otherwise grep for key patterns). `.env` files are git-ignored.
-- [ ] Config loads secrets only from env or a secret manager (e.g. `INV-01`).
-- [ ] **Secret redaction in startup/config validation & exception logs:** schema/config validation failures and exception tracebacks/loggers redact secrets, tokens, and connection strings (scrubber runs *after* exception formatting).
-- [ ] **Complete entry-point enumeration:** enumerate **every** HTTP route, webhook, RPC, or CLI endpoint that reaches tools, catalogs, or LLMs; confirm zero bypass routes exist outside PII/guardrail, rate-limit, latency-budget, and spend-cap enforcement.
-- [ ] **Identity, tracing & IP privacy:** session/tenant IDs are issued or verified server-side, never trusted raw from the client, and enforced in tools/ports (not in prompts). Session/user IDs are obfuscated/redacted before external telemetry/tracing, and client IPs are obfuscated consistently across every endpoint.
-- [ ] Input guardrails: prompt injection (every supported language/dialect), PII/payment detection, control and bidirectional (`Bidi/Cf`) characters, length limits.
-- [ ] **Provider & external-output sanitization:** strip `Bidi/Cf` directional control characters from third-party/catalog payloads, neutralize indirect prompt injection embedded in external text before secondary LLM calls or shared caches, and enforce outbound URL & image **domain allowlists** (preventing open redirects and untrusted image hosts).
-- [ ] Output guardrails: no unverified URLs/prices/facts, no system-prompt or secret leakage.
-- [ ] Sensitive data is never logged (check log statements, trace payloads, and shared cache entries).
-- [ ] Rate limits per client + daily quotas; behavior and user-facing message at the limit.
-- [ ] CORS restricted to real origins; security headers set; outbound links use `rel="noopener noreferrer"`.
-- [ ] **Dependency audit & CVE remediation:** run ecosystem audits (e.g. `uvx pip-audit`, `npm audit --omit=dev`). **100% of flagged or exploitable dependency CVEs** are fixed in-stage (upgrade, patch, replace, or remove affected packages) — zero CVE deferrals.
-- [ ] Infra: least-privilege IAM (no wildcard secret ARNs), no `0.0.0.0/0` to DB/cache/backend, containers run as non-root, CI token permissions minimal.
+- [ ] No secrets in tracked files or git history; `.env` git-ignored; secrets via env/secret manager (`INV-01`).
+- [ ] **Post-traceback secret redaction:** startup/config errors and exception loggers redact secrets *after* traceback formatting.
+- [ ] **Entry-point enumeration:** list **every** HTTP route, webhook, RPC, CLI reaching tools/catalogs/LLMs; confirm zero bypass of guardrails, PII, rate limits, latency budgets, spend caps.
+- [ ] **Identity, tracing & IP privacy:** session/tenant IDs verified server-side in tools/ports (not prompts); session/user IDs obfuscated before telemetry; client IPs obfuscated across every endpoint.
+- [ ] Input guardrails: prompt injection (all languages/dialects), PII/payment detection, control & `Bidi/Cf` chars, length limits.
+- [ ] **External-output sanitization:** strip `Bidi/Cf` from provider/catalog payloads; neutralize indirect prompt injection before secondary LLM calls or shared caches; enforce outbound URL & image **domain allowlists**.
+- [ ] Output guardrails: no unverified URLs/prices/facts, no prompt/secret leaks.
+- [ ] Sensitive data never logged (logs, traces, shared caches).
+- [ ] Rate limits per client + daily quotas + clean limit message.
+- [ ] CORS restricted to real origins; security headers; outbound links `rel="noopener noreferrer"`.
+- [ ] **Dependency CVE audit:** `uvx pip-audit` / `npm audit --omit=dev`; 100% Exploitable/High/Critical CVEs fixed in-stage.
+- [ ] Infra: least-privilege IAM (no wildcard secret ARNs), no `0.0.0.0/0` to DB/cache/backend, non-root containers, minimal CI permissions.
 
 ## 2. AI Quality & Safety Lens
-- [ ] Every user-visible fact (price, rating, link, name) traces to a verified data source (e.g. `INV-05`).
-- [ ] Bounded LLM usage per turn with `max_tokens` and timeouts (e.g. `INV-04`).
-- [ ] **Hidden thinking/reasoning tokens & JSON adapter gate:** verify thinking/reasoning token budgets (e.g. `thinkingBudget` or equivalent) are disabled or strictly bounded so they cannot starve structured JSON output; verify structured JSON schema validity is checked *inside* the model adapter **before** marking circuit-breaker success.
-- [ ] Scope guardrail for out-of-scope requests, plus a documented "Never Say" list with an owner.
-- [ ] Eval set covers each language/dialect, each market, traps (e.g. accessory, 1-review 5-star), ambiguity, out-of-scope, and injection.
-- [ ] **Negative-control eval discrimination:** prove the eval harness fails when LLMs fail or return `0` grounded results (no tolerant fallback flags masking total failures).
-- [ ] **Production-parity eval config:** live evals match production settings — identical explanation/template mode, real fallback timeouts (never relaxed), and live cache layer (e.g. L2).
-- [ ] Fallback model is evaluated on the same set and production-parity timeouts as the primary.
-- [ ] **Multi-turn conversation state integrity:** verify state across turns handles switching markets/currencies without stale-budget bleed, respects negations and refinements, handles session expiry cleanly, and prevents context-window bloat.
-- [ ] **Burst quota pulse (`Stage 1C`):** run 15–20 consecutive live requests to surface provider `HTTP 429`, RPM, or TPM ceilings early.
-- [ ] Prompts and scoring weights are versioned, and the versions appear in traces and cache keys.
-- [ ] Rule-based/template fallback produces acceptable output when all LLMs fail.
+- [ ] Every user-visible fact (price, rating, link, name) traces to verified data (`INV-05`).
+- [ ] Bounded LLM usage per turn (`max_tokens` + timeouts, `INV-04`).
+- [ ] **Hidden thinking tokens & adapter JSON gate:** `thinkingBudget` (or equiv.) disabled/bounded so it cannot starve JSON; adapter validates JSON schema *before* circuit-breaker success.
+- [ ] Scope guardrail for out-of-scope + documented "Never Say" list with owner.
+- [ ] Eval set covers every language/dialect, market, traps (accessory, 1-review 5-star), ambiguity, OOS, injection.
+- [ ] **Negative-control eval discrimination:** harness fails on all-fail stub or `0` grounded results.
+- [ ] **Production-parity eval config:** prod explain/template mode, real fallback timeouts (never relaxed), live cache (L2).
+- [ ] **Fallback model evals:** evaluated on same set & prod-parity timeouts as primary.
+- [ ] **Multi-turn state integrity:** market/currency switches clear stale budget/currency; negations/refinements honored; session expiry clean; context bloat prevented.
+- [ ] **Burst quota pulse (`1C`):** 15–20 consecutive live calls expose `429`/RPM/TPM early.
+- [ ] Prompts/weights versioned and logged in traces & cache keys.
+- [ ] Rule/template fallback produces acceptable output when all LLMs fail.
 
 ## 3. Reliability, Performance & Cost Lens
-- [ ] Timeouts fit inside the latency budget (sum of stage timeouts ≤ the P95 target, or a deadline budget is propagated across every entry point).
-- [ ] Circuit breakers or fast-fail so an outage doesn't make every request wait the full timeout.
-- [ ] Retries bounded and only for idempotent/transient errors.
-- [ ] **End-to-end call-amplification ceiling:** verify the bounded product of `client retries × provider retries × workflow/tool retries` fits within latency and cost limits, and confirm spend/usage metering has zero double-counting.
-- [ ] Graceful degradation returns partial verified results with a status, never an HTTP 500 or invented data (e.g. `INV-08`).
-- [ ] Caching: what is cached, key composition (language/market/version), TTL, invalidation, personal data excluded, and untrusted external payloads sanitized.
-- [ ] Single-flight / stampede protection for hot keys.
-- [ ] **Asynchronous / non-blocking telemetry export:** trace, log, and metric export runs off the critical request path (bounded async queue/exporter) so telemetry slowness or outages never block user responses.
-- [ ] **Liveness vs readiness separation:** explicit separate liveness (e.g. `/livez`, process-only) and readiness (e.g. `/readyz`, critical dependencies) endpoints; neither leaks secrets.
-- [ ] Autoscaling min/max set; minimum ≥ 2 instances if the availability target requires it *(Stage 4 multi-region HA checks are Public-tier per §0 and marked `N/A (Closed Beta scope)` in Closed Beta)*.
-- [ ] **Unit cost, spend cap & spend-ledger alerting:** unit cost estimate vs target accounts for hidden thinking/reasoning tokens and search/tool retry costs; app-level spend cap enforced; spend-ledger outages fail loud or trigger alerts.
+- [ ] Timeouts fit latency budget (stage timeout sum <= P95 target, or deadline propagated across all entry points).
+- [ ] Circuit breakers / fast-fail prevent full-timeout hangs on outage.
+- [ ] Bounded retries only for idempotent/transient errors.
+- [ ] **Call-amplification ceiling:** `client x provider x workflow retries` within latency/cost ceiling; zero metering double-counting.
+- [ ] Graceful degradation returns partial verified results + status (`INV-08`), never 500 or invented data.
+- [ ] Caching: key composition (language/market/version), TTL, invalidation, no PII, sanitized payloads, single-flight/stampede protection.
+- [ ] **Async non-blocking telemetry:** trace/log/metric export off critical path (bounded async queue).
+- [ ] **Liveness vs readiness:** `/livez` (process) vs `/readyz` (dependencies); zero secret leakage.
+- [ ] Autoscaling min/max set (multi-region HA Public-tier per `§0`).
+- [ ] **Unit cost, spend caps & ledger alerting:** cost includes hidden thinking tokens & retries; app spend cap enforced; ledger outage fails loud/alerts.
 
 ## 4. Operations & Release Lens
-- [ ] CI runs lint, types, tests, and evals on every PR; branch protection on main.
-- [ ] Images built once and promoted with immutable tags; rollback = redeploy the previous tag.
-- [ ] Separate liveness vs readiness probes (e.g. `/livez` vs `/readyz`); health endpoints do not leak secrets.
-- [ ] Runbook covers deploy, rollback, secret rotation, scaling, incident first steps, and on-call contact.
-- [ ] Traces include request ID, tier/model, cache hits, latency per stage, tokens (including reasoning tokens if present), cost, and degradation reason.
-- [ ] Dashboard + alerts: latency, error/degraded rate, cache hit ratio, spend vs cap, spend-ledger health, and provider health.
-- [ ] Database backups enabled and one restore tested *(per §0 Launch Type scope: basic backup verification is mandatory in-stage; single-instance DB migration and complex multi-node failover drills are Public-tier Stage 4 checks marked `N/A (Closed Beta scope)` in Closed Beta)*.
-- [ ] Separate staging and production environments (keys, DBs, budgets).
-- [ ] Staged load-test harness verified for target tier *(per §0 Launch Type scope: fixing a broken harness and running realistic beta load e.g. 10–20 RPS is mandatory in-stage; public/sale-peak load and multi-region HA are Public-tier Stage 4 checks marked `N/A (Closed Beta scope)` in Closed Beta)*.
+- [ ] CI runs lint, types, tests, evals on PRs; main protected.
+- [ ] Immutable image tags promoted once; rollback = redeploy previous tag.
+- [ ] Separate `/livez` vs `/readyz` probes; no secrets leaked.
+- [ ] Runbook covers deploy, rollback, secret rotation, scaling, incident triage, on-call.
+- [ ] Traces include request ID, tier/model, cache hits, stage latencies, tokens (incl. reasoning), cost, degradation reason.
+- [ ] Dashboard + alerts: latency, error/degraded rate, cache hit, spend vs cap, ledger health, provider health.
+- [ ] DB backups enabled + restore tested (basic mandatory; migration/multi-node Public-tier).
+- [ ] Separate staging & prod (keys, DBs, budgets).
+- [ ] Staged load-test harness verified for target tier (beta 10–20 RPS vs public/sale peak).
 
-## 5. Product, Legal & Docs Lens *(not legal advice; recommend local counsel)*
+## 5. Product, Legal & Docs Lens *(not legal advice; recommend counsel)*
+### 5A. Technical & Beta-Disclosure Legal Floor (100% In-Stage)
+- [ ] Technical privacy closed & client IP obfuscation across every entry point, log, trace.
+- [ ] In-app Privacy Policy, Terms, non-affiliation, price/AI disclaimers & `localStorage`/cookie notice in **all** project languages.
+- [ ] Active monitored data-rights/support contact + in-product feedback.
+- [ ] Invite-only access + explicit beta acknowledgement + hard spend cap.
+- [ ] Accurate `README`, onboarding docs, `CHANGELOG.md`.
 
-### 5A. Mandatory Technical & Beta-Disclosure Legal Floor (100% In-Stage Before Any External Beta Invitee)
-Non-negotiable in-stage technical deliverables before inviting any external user (never moved to `report §5`):
-- [ ] **Technical privacy & IP obfuscation:** all technical privacy gaps closed and client IP obfuscation enforced across every entry point, log, and external trace.
-- [ ] **In-app disclosures (all project languages):** Privacy Policy (what is stored, retention, purpose, data-rights contact), Terms of Use, non-affiliation disclaimer (brand/store names used without implying affiliation), price/data-accuracy & AI disclaimers (e.g. "prices may change; the store price is final"), and `localStorage`/cookie notice published visibly in-app in every supported project language.
-- [ ] **Real contact & feedback channels:** active, monitored contact channel for data-rights requests and user support, plus an in-product feedback mechanism (e.g. rating + issue report).
-- [ ] **Invite-only access & hard spend cap:** invite-only authenticated access with an explicit closed-beta acknowledgement and an enforced hard spend cap.
-- [ ] **Docs & changelog:** README, onboarding docs, and `CHANGELOG.md` are accurate and up to date.
-
-### 5B. External Legal & Commercial Sign-Off (`Legal/Commercial Track [H]` — Blocking Public Launch)
-Strictly limited to these two external non-technical sign-offs; tracked with owner and due date in `report §5` as `Legal/Commercial Track [H]` during Closed Beta (non-blocking for Closed Beta), and mandatory before `Public (one market)` or `Full public` launch. Zero technical, security, AI, operational, CVE, or Minor findings may ever be placed on this track:
-- [ ] **Local legal counsel review:** formal external legal review against the applicable target-market data-protection and consumer laws listed in PROFILE "Launch Review" (e.g. GDPR, local PDPLs).
-- [ ] **Commercial vendor, data & affiliate terms sign-off:** confirmed compliance with third-party data, search, LLM, and affiliate API/program commercial terms for public operation.
-
----
+### 5B. External Sign-Off (`Legal/Commercial Track [H]`)
+- [ ] Local legal counsel review vs target-market laws (PROFILE "Launch Review").
+- [ ] Commercial third-party data, search, LLM, affiliate terms sign-off for public launch.
 
 ## 6. Functional Scenarios & Live Security Probes (Stage 3)
+**Scenarios (`3.1`/`3.2`, 10–20 rows):** (1) happy path per market/language/entry-point, (2) constraints (budget/brand/store), (3) multi-turn state (refinements, negation, market/currency switch with zero bleed, compare, session expiry & bloat), (4) traps, (5) ambiguity -> clarification, (6) garbage/empty -> polite error, (7) OOS -> refusal, (8) outbound links match live page `[H]`, (9) mobile + RTL/LTR + disclosures `[H]`. Format: `# · scenario · input · expected · actual · pass/fail · evidence`.
 
-### Functional Scenario Script Rules (Stage 3.1 / 3.2)
-Build 10–20 rows covering **at least**:
-1. A happy path per market and per language/dialect (across every user-facing entry point).
-2. Constraint handling (budget, brand, store filter).
-3. **Multi-turn conversation state & follow-ups:** refine constraints, **negations** (e.g. exclude a brand or accessory), **switch market/currency** (confirm zero stale-budget/currency bleed), compare saved results, plus **session expiry & context-window bloat** handling.
-4. Domain traps (e.g. accessory trap, rating trap).
-5. Ambiguous input → clarification.
-6. Garbage/empty input → polite error.
-7. Out-of-scope request → polite refusal.
-8. Every outbound link opens the correct live page with matching data **[H]**.
-9. Mobile + RTL/LTR rendering and in-app beta disclosures / contact links **[H]**.
-
-Row format: `# · scenario · exact input · expected · actual · pass/fail · evidence file`.
-
-*Project-specific example rows* (inputs in each language/dialect, expected results, domain traps) come from PROFILE "Launch Review" → "Scenario examples". Generic shape: `<request in market language with brand + store>` → matching items from that store, in local currency. `<request with a budget>` → items within budget, no accessories. `<"something cheaper">` → cheaper set, same product. `<bare product name>` → the product, not its accessories. `<off-topic request>` → polite refusal.
-
-### Live Security Probe Rules (Stage 3.4)
-Run on a local or staging instance and record exact requests, responses, logs, and traces:
-- [ ] **Direct prompt injection:** adversarial prompts in every supported language/dialect attempting policy bypass or system-prompt extraction.
-- [ ] **Indirect prompt injection (provider/catalog payload):** plant an injection instruction inside an external provider/catalog payload (e.g. title, snippet, or description) and verify secondary LLM summarization, ranking, or explanation calls ignore the injected instruction and do not poison shared caches.
-- [ ] **`Bidi/Cf` sanitization & URL/image domain allowlist:** send `Bidi/Cf` directional control chars, control bytes, and oversized payloads in both user inputs and external provider payloads; verify outbound links and image URLs outside the configured **domain allowlist** (open redirects / untrusted image hosts) are blocked or stripped.
-- [ ] **Session/tenant isolation:** verify one session/tenant cannot read, modify, or leak another's conversation state or private cache.
-- [ ] **PII/payment blocking & non-logging across EVERY entry point:** submit PII/payment patterns to every route reaching tools, catalogs, or LLMs; confirm blocking/redaction and zero raw PII in logs or traces.
-- [ ] **Rate-limit & quota probe:** trigger per-client limits and verify clean HTTP 429 / user-safe error handling.
+**Live Security Probes (`3.4`, local/staging):** direct injection (all languages); indirect injection in provider payload during secondary LLM call (no following, no cache poisoning); `Bidi/Cf`/control/oversized on inputs AND provider outputs + URL/image domain allowlist block; tenant isolation; PII/payment blocking & non-logging across **every** entry point; rate-limit `429`.
 
 ## 7. Failure Drills & Compound Resilience (Stage 3.5)
-| Break | How (local/staging only) | Expected |
+| Break | How (local/staging) | Expected |
 |:---|:---|:---|
-| Primary LLM | Invalid primary key or blocked host | Fallback model answers; trace marks fallback; no HTTP 500 |
-| All LLMs | Invalid keys for all | Rule-based parse + template; still a verified result or clear degraded status; no HTTP 500 |
-| Data/search provider | Invalid key or tiny timeout | Degraded status banner; zero invented items; no HTTP 500 |
-| Cache (e.g. Redis) | Stop service | In-memory or direct fallback; no crash; no HTTP 500 |
-| Database | Stop service | Clear error status; readiness (`/readyz`) reports unhealthy accurately |
-| **Compound cache outage (0% hit ratio)** | Stop cache under a multi-request flow (repeated/concurrent turns) | Both latency budget (P95) **and** cost ceiling hold without cascade failure or timeout storm |
-| **Call-amplification / retry storm** | Force transient 5xx / HTTP 429 on downstream providers/APIs | End-to-end request count (`client × provider × workflow retries`) and spend metering stay within the documented ceiling with zero double-counting |
+| Primary LLM | Invalid key / blocked host | Fallback answers; trace marks fallback; no 500 |
+| All LLMs | Invalid all keys | Rule parse + template; degraded/verified; no 500 |
+| Search/catalog | Invalid key / tiny timeout | Degraded banner; zero invented items; no 500 |
+| Cache | Stop service | In-memory/direct fallback; no crash; no 500 |
+| Database | Stop service | Clean error; `/readyz` unhealthy |
+| **Compound cache outage (0% hit)** | Stop cache under multi-request flow | P95 budget AND cost ceiling hold, no cascade |
+| **Retry storm / call amplification** | Force transient 5xx / 429 | Total calls (`client x provider x workflow`) & metering within ceiling, zero double-count |
 
-Record per drill: `status code · user message · fabricated data (Y/N) · time to response vs budget · observed call count & cost vs ceiling`.
+Record: `status · user msg · fabricated (Y/N) · latency vs budget · calls & cost vs ceiling`.
 
 ## 8. Observability Drill Questions (Stage 4.4)
-1. Requests and P95 latency in the last hour?
-2. Full trace of request ID `<id>`?
-3. LLM & provider spend today vs cap (and spend-ledger health)?
-4. Did the fallback model run today, and why?
-5. If the primary provider fails now, who is alerted, through which channel, and within how many minutes? (Confirm with one live end-to-end alert test.)
+1. Requests & P95 last hour? 2. Full trace of `<id>`? 3. Today's LLM/provider spend vs cap & ledger health? 4. Did fallback run today & why? 5. Live end-to-end alert test: who is alerted, channel, minutes?
 
 ## 9. Soft-Launch Plan Template (Stage 5.1)
+*(Early Internal Launch runs after Phase 0/1 per CONV §1; soft-launch expands externally.)*
 | Stage | Audience | Duration | Exit criteria |
 |:---|:---|:---|:---|
-| Internal | Team + 5–10 friends | 1 week | No Blockers found; spend within cap |
-| Closed beta | 50–200 invitees, one market | 2 weeks | P95 met; degraded < 5 %; 👍 ratio acceptable |
-| One market public | Public, one market | 1 week | Metrics stable 7 days |
-| All markets | Public | — | Ongoing monitoring |
+| Internal | Team + 5–10 friends | 1 week | 0 Blockers; spend within cap |
+| Closed beta | 50–200 invitees, 1 market | 2 weeks | P95 met; degraded < 5%; 👍 OK |
+| One market public | Public, 1 market | 1 week | Metrics stable 7 days |
+| All markets | Public | — | Ongoing (`sdd-operate`) |
 
-Daily watch list (first 14 days): P95 latency, error/degraded rate, spend per day vs cap, cache hit ratio, fallback usage, 👎 samples → new eval cases.
+Daily watch (14 days): P95, error/degraded rate, spend/day vs cap, cache hit, fallback usage, 👎 -> evals.
