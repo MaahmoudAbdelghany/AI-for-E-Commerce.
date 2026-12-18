@@ -1,47 +1,43 @@
 # Phase Overview: Phase N — <Phase Title>
 
-- **Phase branch**: `phase/<N>-<slug>`
-- **Roadmap section**: `spec/roadmap.md` → Phase N
-- **Execution mode**: Phase mode (6 steps, 4 stops)
-- **Status**: Draft → Approved (STOP 1: spec review) → Implementing → Built (STOP 2) → Validated (STOP 3) → Merged (Step 6)
-- **Sensitive areas touched**: <PROFILE sensitive paths touched by this phase, or "none">
+- **Branch**: `phase/<N>-<slug>` · **Roadmap**: `spec/roadmap.md` -> Phase N
+- **Risk tier & Canary Wallet**: `<Standard/Critical/Lightweight>` · `<$0.50>`
+- **Status**: Draft -> Approved (STOP 1: spec review) -> Implementing -> Built (STOP 2) -> Validated (STOP 3) -> Merged (STOP 4)
+- **Sensitive areas**: `<PROFILE paths, or "none">`
 
----
+## 1. Goal & Business Metric Target
+Mission goal, user value, and measurable metric target for STOP 4.
 
-## 1. Phase Goal & Why
-Which mission goal this phase serves and what it delivers for users once complete.
-
-## 2. Features in This Phase
+## 2. Features & Shared Architecture
 | Order | Roadmap ID | Folder | Size | Status | Depends on |
 |:---|:---|:---|:---|:---|:---|
-| 1 | Feature N.1 | `spec/features/feature-…/` | S/M | ✅ Done / ⏳ Spec ready / 🆕 New | — |
+| 1 | Feature N.1 | `spec/features/feature-.../` | S/M | Done/Ready/New | - |
 
-Merge/split decisions made during the interview: …
-
-## 3. Shared Decisions (apply to all features)
-| # | Decision | Source (human answer / tech.md / ADR / agent default) | Rationale |
+| # | Shared Decision | Source | Rationale |
 |:---|:---|:---|:---|
-| P1 | … | … | … |
+| P1 | ... | ... | ... |
 
-## 4. Cross-Feature Architecture & Data Flow
-How the features connect (Mermaid welcome), shared modules, interfaces between features, and the `tech.md` invariants that apply phase-wide.
+Cross-feature data flow (Mermaid welcome) and phase-wide `spec/tech.md` `INV-XX` invariants.
 
-## 5. Phase-Level Integration Validation (run in Step 5)
-- [ ] PI.1 — <end-to-end scenario across features> → <expected>
-- [ ] PI.2 — Full suite: `<profile: Full test suite>`
-- [ ] PI.3 — Lint / type / build: `<profile commands>`
-- [ ] PI.4 — Extra gates if applicable: `<profile: Extra gates>`
+## 3. STOP 2: Live Demo & Sensitive-Area Diff Sample
+- **Stakeholder Live Demo**: `<live scenario>` -> `<observed outcome>`
+- **Sensitive-Area Human Diff Sample**: `<paths, or "none">` (`<status>`)
 
-| Check | Command | Result | Date |
-|:---|:---|:---|:---|
+## 4. STOP 3: Validation & Phase Mini-Launch-Gate
+- [ ] PI.1 — Cross-feature E2E + live canary (Canary Wallet) -> `<expected>`
+- [ ] PI.2 — Full suite + Invariant Fitness (`INV-XX`) + Mutation Test (Critical/Sensitive)
+- [ ] PI.3 — Lint/type/build + CI Arbiter pass on SHA `<sha>`
+- [ ] **Phase Mini-Launch-Gate (5 lenses on phase diff)**: Security/Privacy · Arch/INV · Spec Drift · Cost/Spend · Reliability/Grounding -> `<Pass/Fixed>`
 
-## 6. Risks & Stop Conditions
-| Risk | Mitigation |
-|:---|:---|
-
-Stop and ask the human if: a feature stays red after 2 fix attempts, or a fix needs a change to intent, scope, or a `tech.md` invariant.
-
-## 7. Execution Log (filled by the orchestrator)
-| Feature | Subagent result | Validation | Local commit | Notes |
+| Check | Command | SHA | Result | Date |
 |:---|:---|:---|:---|:---|
 
+## 5. STOP 4: Business Metric & Early Internal Launch
+- **Business metric**: `<baseline vs result / Kill-Pivot check>`
+- **Early Internal Launch**: `<Triggered (1st value phase) / Not yet / Live>`
+
+## 6. Risks, Stop Conditions & Execution Log
+Stop on two-strike failure or spec/invariant conflict.
+
+| Feature | Subagent | Validation | Local commit | Notes |
+|:---|:---|:---|:---|:---|

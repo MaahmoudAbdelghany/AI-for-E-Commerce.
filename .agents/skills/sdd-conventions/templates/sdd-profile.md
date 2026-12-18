@@ -1,59 +1,44 @@
 # SDD Project Profile — <Project Name>
 
-> Project-specific settings read by every global `sdd-*` skill. Part of the constitution: change it via `sdd-replan`.
-> Values marked `(discovered)` were inferred from the repo; values marked `(confirmed)` were confirmed by the human.
+> Project-specific settings read by every `sdd-*` skill (CONV §0). Change via `sdd-replan`. Mark inferred `(discovered)` vs `(confirmed)`.
+
+## Risk Tier & Rigor Controls (CONV §0, §6)
+- **Risk tier**: `<Lightweight | Standard | Critical>` *(active triggers: `<list>`)*
+- **Deferral cap**: `<10 (Standard) | 5 (Critical) | 20 (Lightweight)>`
+- **Phase canary wallet**: `<$0.50>` *(live smoke/eval cap per phase)*
 
 ## Commands
 | Purpose | Command |
 |:---|:---|
-| Install / sync deps | `<e.g. npm ci · uv sync --all-extras --dev · poetry install>` |
-| Full test suite | `<e.g. npm test · uv run pytest -v>` |
-| Targeted tests | `<e.g. npx vitest run <file> · uv run pytest <file> -v>` |
-| Lint | `<e.g. npm run lint · uv run ruff check .>` |
-| Format check | `<command or "not configured">` |
-| Type check | `<e.g. npx tsc --noEmit · mypy · "not configured">` |
-| Build | `<e.g. npm run build · "not applicable">` |
-| Run app (manual checks) | `<e.g. npm run dev → http://localhost:3000>` |
-| Extra gates (evals, e2e, security scans) | `<command + when it applies>` |
+| Install / sync deps | `<uv sync --all-extras --dev / npm ci>` |
+| Full test suite | `<uv run pytest -v / npm test>` |
+| Targeted tests | `<uv run pytest <file> -v>` |
+| Lint / Format | `<uv run ruff check . / format cmd>` |
+| Type check / Build | `<uv run mypy . / npm run build / not configured>` |
+| Run app (manual) | `<npm run dev -> http://localhost:3000>` |
+| Extra gates (evals, e2e, CVE) | `<command + when it applies>` |
 
-## Main Branch & Remote
-- Main branch: `<main | master>`
-- Remote: `<origin URL or "none">`
-- Merge style: `<PR preferred | merge --no-ff>`
+## Independent Verification (CONV §7)
+- **CI workflow / arbiter**: `<workflow file or parity command>`
+- **Invariant fitness tests (`INV-XX`)**: `<command mapping tech.md invariants to tests>`
+- **Mutation test (Sensitive Areas)**: `<command — recommended Standard, mandatory Critical>`
+- **Cross-family model reviewer**: `<model/provider for Security/Cost/Arch lenses, or "none">`
 
-## Execution Mode
-- Default: `phase` | `feature`
+## Git, Mode & Sensitive Areas
+- Main branch: `<main | master>` · Remote: `<origin URL | none>` · Merge: `<PR | merge --no-ff>`
+- Default mode: `phase` | `feature` · Feature pattern: `spec/features/feature-<phase><nn>-<slug>/`
+- **Sensitive areas** *(phase mode; STOP 2 human diff sample; Mutation Testing; hard launch-review checks)*: `<categories & paths, e.g. src/auth/**, spend_guard.py>`
 
-## Sensitive Areas (stay in phase mode; flagged with a warning in the architecture explanation and build summary; checked hard in launch-review)
-- `<e.g. auth / payments / DB schema & migrations / PII / booking writes / state machine>`
-- Paths: `<e.g. src/auth/**, prisma/schema.prisma>`
+## Review Lenses & Key Invariants
+- Lenses: `1. Security & privacy` · `2. Architecture & INV-XX` · `3. Spec drift` · `4. Test quality` · `5. Cost & reliability`
+- Key invariants (`spec/tech.md`): `<INV-01 ... · INV-02 ...>`
 
-## Deep Review Lenses
-Used only when `sdd-review` runs (explicit request or feature mode). Four parallel read-only subagents (adapt to the project):
-1. `<Security & privacy — e.g. OWASP, secrets, PII handling>`
-2. `<Architecture & tech.md invariants>`
-3. `Spec drift (requirements ↔ validation ↔ code ↔ roadmap ↔ docs)`
-4. `Test quality (fabricated/over-mocked tests, missing edge cases)`
+## Language & Changelog
+- Artifact language: `English` · Conversation: `<e.g. Arabic (RTL)>` · Approval words: `approved, go ahead, proceed, <local>`
+- Changelog: `CHANGELOG.md` · Audience: `<stakeholders>` · Product: `<name>`
 
-## Key Invariants to Check in Review
-- `<e.g. all config via src/config.ts · p95 latency < 300ms · no direct DB access from UI>` (mirror of the most critical `spec/tech.md` rules)
-
-## Feature Folder Pattern
-- `spec/features/feature-<phase><nn>-<slug>/` `<or custom>`
-
-## Language
-- Artifact language (specs, code, commits, changelog): `English`
-- Conversation language (messages to the human): `<e.g. Egyptian Arabic, right-to-left>`
-- Approval words: `approved, go ahead, proceed, <local equivalents>`
-
-## Changelog
-- File: `CHANGELOG.md` · Audience: `<stakeholders>` · Title line: `<product name>`
-
-## Launch Review (read by `launch-review`)
-- Target markets: `<e.g. EG, SA, AE>`
-- Supported languages / dialects: `<e.g. Egyptian Arabic, Gulf Arabic, MSA, English>`
-- Applicable data-protection laws: `<e.g. GDPR · local PDPL per market>` *(not legal advice)*
-- Failure-drill targets (dependencies to break): `<e.g. primary LLM, fallback LLM, search provider, Redis, PostgreSQL>`
-- Scenario examples (input → expected):
-  - `<request in market language>` → `<expected result>`
-
+## Launch Review & Post-Launch Ops (`launch-review`, `sdd-operate`)
+- Target markets: `<EG, SA, AE>` · Dialects: `<Arabic, English>` · Laws: `<GDPR, PDPL>` *(not legal advice)*
+- Failure-drill targets: `<primary LLM, fallback LLM, search provider, DB, cache>`
+- Scenario examples: `<input in market language> -> <expected result>`
+- **Post-launch ops (`sdd-operate`)**: Weekly schedule (`<day/cron>`), telemetry & feedback sources (`<logs, cost ledger, feedback>`).

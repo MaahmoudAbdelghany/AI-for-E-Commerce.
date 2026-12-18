@@ -1,20 +1,19 @@
 ---
 name: sdd-research-backlog
-description: Captures an idea, research question, tech-debt item, or risk that comes up mid-work in any project, without changing the current scope or the roadmap. Use when the user says "research X", "note this for later", "add to backlog", or "what if we used Y instead", or when sdd-implement or sdd-review finds out-of-scope work. Writes spec/backlog/<date>-<slug>.md and indexes it, so sdd-replan can schedule it later.
+description: Captures out-of-scope ideas, research, or enhancements into spec/backlog/ for sdd-replan Mode B without altering current scope. Distinct from spec/deferrals.md (Minor defects).
 ---
 
-# sdd-research-backlog — Keep Ideas, Don't Derail the Work
+# sdd-research-backlog — Keep Ideas, Don't Derail Work
 
-Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV).
+Rules: `.agents/skills/sdd-conventions/SKILL.md` (`CONV §2, §6`).
+
+## Backlog vs Deferrals (`CONV §6`)
+- **`spec/backlog/`**: out-of-scope ideas, research, enhancements, non-defect tech debt (uncommitted).
+- **`spec/deferrals.md`**: strictly human-approved non-floor `Minor` defects with `Owner` & `Expiry` (never logged here; never bypasses Zero-Deferral Floor).
 
 ## Steps
-1. **Stay in scope**: don't touch application code, the roadmap, or the current spec.
-2. Research (if needed): explore the code, docs, and web with the human; 1–4 questions, each with a recommended answer. Record which recommendations were accepted, changed, or rejected. A changed mind is valuable context.
-3. Write `spec/backlog/<YYYY-MM-DD>-<kebab-slug>.md` from `sdd-conventions/templates/backlog-item.md`.
-4. Add a row to `spec/backlog/README.md` (create it if missing): `| Date | Item | Type | Status | Raised during |`.
-5. Commit with the current work when convenient (`docs(backlog): …`). This is safe on any branch because it changes no intent.
-6. Tell the human where it was saved. Scheduling happens via `sdd-replan` mode B (links the file from the roadmap, Status → Scheduled).
-
-## Rules
-The backlog isn't the roadmap: nothing here is committed work. One file per topic; update the existing file rather than duplicating it.
-
+1. **Stay in scope**: never edit app code, `spec/roadmap.md`, or active feature specs.
+2. **Explore**: check code/docs/web; ask 1-4 questions (recommended first) and record decisions.
+3. **Write**: create/update `spec/backlog/<YYYY-MM-DD>-<slug>.md` via `sdd-conventions/templates/backlog-item.md`.
+4. **Index**: update `spec/backlog/README.md` (`| Date | Item | Type | Status | Raised during |`).
+5. **Commit**: `docs(backlog): <summary>`; report path. Schedule via `sdd-replan` Mode B (`Status: Scheduled`).

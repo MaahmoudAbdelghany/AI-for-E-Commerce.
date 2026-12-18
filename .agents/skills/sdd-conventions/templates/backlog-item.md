@@ -1,23 +1,20 @@
 # Backlog: <Topic Title>
 
-- **Date**: YYYY-MM-DD
-- **Raised during**: Feature X.Y (`phase/<N>-<slug>`) | replan | ad-hoc
-- **Status**: Open | Scheduled (→ Feature X.Y in roadmap) | Rejected (reason)
+> Out-of-scope idea, research question, or future work (`spec/backlog/`). Human-approved `Minor` defects belong in `spec/deferrals.md`, never here.
+
+- **Date**: YYYY-MM-DD · **Raised during**: Feature X.Y (`phase/<N>-<slug>`) | replan | ad-hoc
+- **Status**: Open | Scheduled (→ Feature X.Y in roadmap) | Rejected (`<reason>`)
 - **Type**: Research | Idea | Tech debt | Risk
 
 ## Question / Idea
-What prompted this and what we want to know or do.
+What prompted this and what we want to explore.
 
 ## Context
-Relevant files, specs, constraints (`spec/tech.md` invariants, ADRs).
+Relevant files, specs, `spec/tech.md` `INV-XX` invariants, ADRs.
 
-## Findings
-Options explored, evidence, links, benchmarks.
-
-## Recommendations
+## Findings & Recommendations
 | # | Recommendation | Human decision (accepted / changed / rejected) |
 |:---|:---|:---|
 
 ## Next Step
-What would scheduling this on the roadmap look like (size estimate, phase).
-
+Estimated size and phase if scheduled via `sdd-replan` Mode B.

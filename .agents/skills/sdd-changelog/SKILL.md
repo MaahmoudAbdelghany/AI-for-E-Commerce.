@@ -1,36 +1,30 @@
 ---
 name: sdd-changelog
-description: Updates CHANGELOG.md in plain, stakeholder-friendly language for any project after a feature is approved (called by sdd-review in feature mode) or at phase completion (called by sdd-phase Step 6 / sdd-replan mode D). Use when the user says "update the changelog" or "write release notes". Reads the feature spec, any review, and the diff, never chat memory.
+description: Updates CHANGELOG.md in plain stakeholder language after feature approval or phase completion (sdd-phase Step 6 / sdd-replan Mode D), reading specs, logs, and git diff.
 ---
 
 # sdd-changelog — Talk to Stakeholders
 
-Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE "Changelog", "Language").
+Rules: `.agents/skills/sdd-conventions/SKILL.md` (`CONV`) + `spec/sdd-profile.md` (Language & Changelog).
 
 ## File & Format
-PROFILE changelog file (default `CHANGELOG.md` at the repo root), in [Keep a Changelog](https://keepachangelog.com) style, in the artifact language. Create it if missing:
+PROFILE changelog (default `CHANGELOG.md`) in [Keep a Changelog](https://keepachangelog.com) format, artifact language. Create if missing:
 ```markdown
 # Changelog
-All notable changes to <product>. Format: Keep a Changelog. Features reference spec/roadmap.md.
+Notable changes to <product> (see spec/roadmap.md).
 
 ## [Unreleased]
 ### Phase N — <title>
 #### Added
-- **Feature N.M — <title>**: <user impact in plain words> ([spec](spec/features/<folder>/plan.md))
-#### Changed
-#### Fixed
-#### Security
+- **Feature N.M — <title>**: <user impact> ([spec](spec/features/<folder>/plan.md))
+#### Changed / Fixed / Security
 ```
 
-## Per Feature
-1. Read `plan.md` Objective, `requirements.md`, `review.md` if it exists (phase mode: the overview Execution Log and §5 results), and `git diff --stat`.
-2. Add 1–3 bullets under `[Unreleased]` → the phase → the right category.
-3. Plain language: **user impact first**, then an optional short technical note. No secrets, personal data, or internal URLs.
-4. Link the spec folder. The change goes into the same commit as the feature (feature mode) or the changelog commit (phase mode).
-
-## Phase Summary
-2–4 sentences under the phase heading: what it delivered, plus known limitations. On release, move `[Unreleased]` content to `## [x.y.z] - YYYY-MM-DD`.
+## Steps
+1. Read `plan.md` Objective, `requirements.md`, `review.md` if any (`phase-overview.md` Log & §5 in phase mode), and `git diff --stat`.
+2. Add 1-3 bullets under `[Unreleased]` -> Phase -> category (**user impact first**, short tech note; zero secrets/PII/internal URLs) + spec link.
+3. Commit with feature (feature mode) or changelog commit (phase mode).
+4. **Phase summary**: 2-4 sentences under phase heading (value + limits). On release, move `[Unreleased]` to `## [x.y.z] - YYYY-MM-DD`.
 
 ## Self-Check
-Understandable by a non-developer · matches what was built (the review), not what was planned · no duplicates.
-
+Non-developer readable · matches verified build/diff · no duplicates.
