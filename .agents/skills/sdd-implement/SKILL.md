@@ -1,52 +1,42 @@
 ---
 name: sdd-implement
-description: Implements an approved feature spec in Spec-Driven Development for any project. Used in feature mode after Gate 1 ("implement", "go ahead", or the approval word on a feature spec, or "implement group N of Feature X.Y"), and by the sdd-phase orchestrator inside each fresh per-feature subagent (no commit, no review, report back). Re-reads the spec from disk, implements execution group by execution group, resolves every real failure via problem-solving (100% including Minors, zero technical deferrals), keeps spec and code in sync, runs sdd-validation execute mode (and in feature mode, sdd-review), and reports structured Problems Solved evidence.
+description: Implements an approved feature spec in SDD (feature mode after Gate 1, or sdd-phase subagent with no commit/review). Reads specs from disk, builds by group, resolves failures via problem-solving under CONV §6 Risk-Based Rigor, syncs specs, runs sdd-validation Mode B, and reports Problems Solved.
 ---
 
 # sdd-implement — Build From the Spec
 
-Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV) + `spec/sdd-profile.md` (PROFILE).
+Rules: `.agents/skills/sdd-conventions/SKILL.md` (CONV §0–§9) + `spec/sdd-profile.md` (PROFILE).
 
 ## Preconditions (stop if any fail)
-- The feature spec exists and was explicitly approved (feature-mode Gate 1, or phase-mode STOP 1 architecture review).
-- The correct `phase/<N>-<slug>` branch is checked out.
-- The working tree contains only expected changes.
+- Feature spec approved (feature-mode Gate 1, or phase-mode STOP 1 spec review).
+- Branch `phase/<N>-<slug>` checked out; working tree has only expected changes.
 
 ## Step 1 — Load From Disk
-The feature's `plan.md`, `requirements.md`, `validation.md`; `spec/tech.md` invariants; PROFILE (commands, key invariants); the source files listed in "Expected Files". The spec is the contract, not the conversation.
+Read `plan.md`, `requirements.md`, `validation.md`, `spec/tech.md` invariants, `spec/architecture.md` (and `spec/system-design.md` strictly optional if present), PROFILE (commands, Sensitive Areas, invariants), and "Expected Files". The spec is the contract.
 
 ## Step 2 — Implement by Execution Group
-For each group, in order (or only the groups the human named):
-1. Implement only what the group and the requirements ask. **No scope creep**; extra ideas go to `sdd-research-backlog`.
-2. Respect every constraint, `tech.md` invariant, and PROFILE "Key Invariants" item.
-3. Write the tests that `validation.md` lists for the group. They must exercise real behaviour (see `sdd-validation` Rule 1).
-4. Run the targeted tests (PROFILE) and resolve any real failure or finding before moving on (failing test, eval, lint, typecheck, build, runtime, integration, or contract error):
-   - Apply the **`problem-solving`** signal-to-noise bar: log every real verified failure/finding; exclude trivial mid-draft typing typos fixed before running any check.
-   - Resolve via **`problem-solving`**: diagnose the proven root cause, fix **100%** of real findings (including **Minors**; zero technical deferrals), re-run all applicable **`sdd-validation`** tiers + Strict Rules, and keep spec (`plan.md`, `requirements.md`, `validation.md`) synced with code (Step 3).
-5. Preserve existing comments and docstrings you didn't intentionally change.
+For each group in order (or human-named groups):
+1. Stay in group/requirements (**no scope creep**; ideas → `sdd-research-backlog`).
+2. Enforce `tech.md` invariants, `architecture.md` boundaries, and PROFILE invariants.
+3. Write real-behaviour tests per `validation.md` (`sdd-validation` Rule 1).
+4. Run targeted tests (PROFILE); resolve real failures before advancing:
+   - Apply `problem-solving` signal-to-noise bar (skip mid-draft typos fixed before any check).
+   - Resolve via `problem-solving` + `sdd-validation` (Mode B + Strict Rules) under **Risk-Based Rigor (CONV §6)**: fix 100% of Zero-Deferral Floor & Majors in-stage; fix Minors unless human-approved in `spec/deferrals.md` (never self-defer). Sync specs (CONV §2).
+5. Keep unrelated comments/docstrings. For PROFILE "Sensitive Areas", go one group at a time.
 
-For PROFILE "Sensitive Areas", prefer one group at a time with a short report between groups.
+## Step 3 — Spec Sync (CONV §2) & Step 4 — Validate
+- Small in-scope edits (paths, helpers) → update spec files and report. Intent/scope/`tech.md` invariant change → **stop** and propose spec edit.
+- Run `sdd-validation` **Mode B (Execute)**; resolve any `❌` via `problem-solving` (CONV §6), re-run affected tiers + Strict Rules, sync specs.
+- **Feature mode** → `sdd-review` (Gate 2). **Phase subagent** → skip review; return Step 5. Red x2 (two-strike rule) or intent/invariant change → STOP and report.
 
-## Step 3 — Keep Spec and Code in Sync
-- Small, obvious spec corrections (paths, helpers within scope) → update the spec files and list the change in the report.
-- A change to intent, scope, or an invariant → stop, explain, propose the spec change, and wait.
-Never leave code that the spec doesn't describe, or spec items that were silently skipped.
-
-## Step 4 — Validate (and Review)
-1. Run `sdd-validation` **execute mode**. Whenever any check fails or exposes a real finding (applying the `problem-solving` signal-to-noise bar), resolve it via **`problem-solving`**: diagnose the proven root cause, fix **100%** of real findings (including **Minors**; zero technical deferrals), re-run all applicable **`sdd-validation`** tiers + Strict Rules, and keep `plan.md`, `requirements.md`, and `validation.md` synced with code.
-2. **Feature mode** → `sdd-review` (ends at Gate 2).
-   **Phase-mode subagent** → no review; return the Step 5 report (including a 2–4 line "what and why" summary and the structured **`Problems Solved`** section) to the orchestrator. If still red after 2 fix attempts (two-strike rule), or an intent/scope/invariant change is needed, stop and report.
-
-## Step 5 — Report (conversation language; or structured return to `sdd-phase`)
-Include:
-- What was done per group and why (R-IDs), files changed, validation evidence, spec changes, and the manual checks the human must run (exact commands).
-- **`Problems Solved`** (mandatory in every per-feature subagent return to `sdd-phase` and every feature-mode report, applying the `problem-solving` signal-to-noise bar):
-  - If `>= 1` real verified failure/finding occurred, include one structured entry per real root-cause cluster:
-    1. **Symptom & location:** plain symptom + `file:line`.
-    2. **Proven root cause & evidence:** root cause backed by exact failing command, log, or reproduction output.
-    3. **Atomic micro-steps (before/after):** reproducing step, focused before/after edits, and why.
-    4. **Validation evidence (`sdd-validation`):** every applicable tier executed (plus a one-line technical justification for any `Not Applicable` tier) and passing output evidence.
-    5. **Lesson learned:** 1–2 practical lines to prevent recurrence.
-  - If no real verified failure/finding occurred, state explicitly: `None (0 real problems)`.
-- No commit, push, or roadmap tick here.
-
+## Step 5 — Report (conversation language; or return to `sdd-phase`)
+- Group summary (R-IDs), files changed, validation evidence, spec edits, manual-check commands.
+- **`Problems Solved`** (mandatory, filtered by `problem-solving` signal-to-noise bar):
+  - If `>= 1` real problem occurred, per root-cause cluster:
+    1. **Symptom & location:** symptom + `file:line`.
+    2. **Proven root cause & evidence:** exact failing command/log/repro output.
+    3. **Atomic micro-steps (before/after):** repro step, focused edits, why.
+    4. **Validation (`sdd-validation`):** executed tiers (+ 1-line technical reason for any `Not Applicable`) + passing output.
+    5. **Lesson learned:** 1–2 practical lines.
+  - Else: `None (0 real problems)`.
+- Never commit, push, or tick `spec/roadmap.md`.
