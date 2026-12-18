@@ -1,36 +1,24 @@
-# War Room for the Constitution (optional Step 3.5)
+# War Room for the Constitution (Step 3.5)
 
-Uses the `devils-advocate` skill (`.agents/skills/devils-advocate/SKILL.md`, or the global copy) to stress-test the **drafted** constitution before the self-check and human review.
+Uses `devils-advocate` (`.agents/skills/devils-advocate/SKILL.md`) to stress-test the drafted constitution before Step 4 and STOP 1.
 
-## When to offer it
-Always ask at the end of Step 3 (one `ask_question` call, recommended answer first). Base the recommendation on size and risk:
-- **Recommend running** when any of these hold: money, payments, PII, or health data; LLM/agent features with real cost per call; multi-service or cloud deployment; external client or paid project; more than ~3 roadmap phases.
-- **Recommend skipping** for small internal tools, throwaway prototypes, or pure refresh with minimal drift.
-- The human may also choose only some of the sessions.
+## Mandatory vs Optional Policy
+- **`Standard` / `Critical` tiers**: **Session 1 is MANDATORY** to challenge the Business Viability Gate (third-party/marketplace ToS, monetization/unit economics, market data-protection feasibility, Kill/Pivot Criteria). Ask once (`ask_question`) whether to also run Sessions 2 & 3 (recommended).
+- **`Lightweight` tier**: ask once whether to run or skip (recommended skip for throwaway prototypes/tiny internal scripts).
 
-## The three sessions (one per turn, 🛑 stop after each)
-Run them in this order, because later sessions depend on earlier decisions:
-
-| # | Session | Files under debate | Must challenge |
+## Sessions (one per turn, stop after each)
+| # | Session | Files | Must Challenge |
 |:---|:---|:---|:---|
-| 1 | Mission & Scope | `spec/mission.md` | Is the problem real and worth solving? Target users, scope in/out, MVP size, success metrics that are measurable, tone. |
-| 2 | Tech, Architecture & Invariants | `spec/tech.md`, `spec/architecture.md` (if any), invariants and sensitive areas in `spec/sdd-profile.md` | Stack choice vs constraints (budget, hosting, team skill, market), cost per request, failure modes, security/privacy, whether every invariant is concrete and testable, missing sensitive areas. |
-| 3 | Roadmap | `spec/roadmap.md` | Phase order and dependencies, feature size, risky work placed too late, the first feature being small enough, MVP reached as early as possible. |
+| 1 | Mission, Scope & Existential Risk *(mandatory Standard/Critical)* | `spec/mission.md` | Real pain, measurable hypothesis, ToS traps, unit economics, data-protection feasibility (`Go / Pivot / Stop`), Kill/Pivot Criteria, MVP scope. |
+| 2 | Tech, Architecture & Invariants | `spec/tech.md`, `spec/architecture.md`, `spec/sdd-profile.md` | Budget/scale fit, cost/request, fallback modes, security/privacy, testable `INV-XX` fitness mappings, Sensitive Areas. |
+| 3 | Roadmap & Walking Skeleton | `spec/roadmap.md` | Phase 0 Live Walking Skeleton scope/Canary Wallet, phase order, risky work front-loaded, earliest value. |
 
-## How to run a session
-1. Read the drafted files from disk (never from chat memory) plus the human's interview answers.
-2. Fill the skill's **Goal/Problem** with: the session topic, the drafted decisions, the constraints, and the non-negotiables.
-3. Run the full deliberation as `devils-advocate` defines it (Expert summoned first, Architect pitches the draft, at least one fatal flaw from the Devil's Advocate and the Clueless User, mandatory evolution, then the Maestro).
-4. The Maestro's final answer must contain: final decision, rejected alternatives and why, fatal flaws found and how they were resolved, risks accepted, and **concrete proposed edits** per file.
+## Execution & Outputs
+1. Read drafted files from disk + interview answers; pass drafted decisions and constraints as `devils-advocate` Goal/Problem.
+2. Run full deliberation (Expert -> Architect -> Devil's Advocate & Clueless User fatal flaws -> Evolution -> Maestro).
+3. Maestro outputs decision, rejected alternatives, fatal flaws resolved, accepted risks, and **concrete proposed edits** per file.
+4. Save `spec/decisions/NNNN-constitution-<slug>.md` (**Context · Decision · Rejected alternatives · Fatal flaws resolved · Accepted risks · Proposed edits · Status**) + `...-transcript.md`.
 
-## Outputs (saved to disk)
-Use the next free 4-digit number in `spec/decisions/` (create the folder if missing):
-- `spec/decisions/NNNN-constitution-<session-slug>.md` — decision record:
-  - **Context** · **Decision** · **Rejected alternatives (and why)** · **Fatal flaws resolved** · **Accepted trade-offs / risks** · **Proposed edits** (file → change) · **Status**: Proposed / Accepted / Rejected
-- `spec/decisions/NNNN-constitution-<session-slug>-transcript.md` — the full war-room dialogue.
-
-## Applying the result
-- **Never edit the constitution files automatically.** Present the proposed edits (file by file) and stop.
-- Apply only after the human's approval word; then set the decision record status to **Accepted** (or **Rejected** / partially accepted with a note).
-- Keep all constitution files consistent after applying edits.
-- The war room is advice, not truth: verify any version, library, price, or limit it mentions before writing it into `tech.md`.
+## Applying Results
+- **Never auto-edit constitution files.** Present file-by-file edits and stop; apply only on human approval, then mark record `Accepted` (or `Rejected`).
+- Verify any version, pricing, or quota mentioned before writing it into `spec/tech.md`.

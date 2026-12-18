@@ -1,106 +1,56 @@
 ---
 name: explaining-phase-concepts
 description: >-
-  Extracts and explains the most important programming concepts and AI topics
-  for the ENTIRE project (at project start in sdd-constitution or after all
-  phases in sdd-project-wrapup) or for one or more specific roadmap phases
-  (from spec/roadmap.md) in simplified Arabic (RTL). For every concept, it
-  strictly follows 4 ordered steps: (1) what the concept is, explained simply
-  with an illustrative example, (2) why we use it and when we use it, (3) a
-  concise summary, and (4) key takeaways/lessons learned. Use at project start,
-  at project wrap-up before launch-review, or whenever the user asks for
-  programming concepts, AI topics, or lessons learned.
+  Extracts and explains programming concepts and AI topics for the ENTIRE project
+  (kickoff in sdd-constitution or wrap-up in sdd-project-wrapup) or specific
+  phases (spec/roadmap.md) in simplified Arabic (RTL). Strictly follows 4 ordered
+  steps per concept: what + example, why/when, summary, lessons learned.
 ---
 
-# Explaining Project & Phase Programming Concepts & AI Topics (Simplified Arabic Guide)
+# Explaining Programming Concepts & AI Topics (Simplified Arabic)
 
-Use this skill whenever extracting and teaching the **most important programming concepts** and **most important AI topics** for:
-- **The entire project at kickoff** (`sdd-constitution` Step 6 — core concepts the project is built on before Phase 1),
-- **The entire implemented project across all phases** (`sdd-project-wrapup` Step 2 — right before `launch-review`), or
-- **One or more specific phases** on explicit user request (on-demand single-phase mode).
-
----
+Follow `.agents/skills/sdd-conventions/SKILL.md` (CONV §2, §8). Teach real **Programming Concepts** and **AI Topics** in plain Arabic (`RTL`) across three modes:
 
 ## Execution Modes
 
-### Mode A — Project-Start Mode (`sdd-constitution` Step 6 — Whole Project, Foundational Concepts)
-- **Grounded in:** `spec/mission.md`, `spec/tech.md`, `spec/architecture.md`, and `spec/roadmap.md` (plus existing files in brownfield projects).
-- **What to extract:** All foundational **Programming Concepts** (architectural patterns, stack paradigms, data/concurrency/API/testing/reliability patterns the project depends on) and all foundational **AI Topics & Concepts** (LLM patterns, prompting/grounding, retrieval/search, ranking/scoring, guardrails, evaluation, observability, cost/latency controls planned in the project).
-- **Grounding rule:** Tie every concept's illustrative example directly to how *this project* plans to use it (referencing `spec/tech.md`, `spec/architecture.md`, and the relevant roadmap phase). Never invent unrelated textbook filler.
-- **Delivery:** Deliver as an **Artifact** in the Artifacts tab **AND** save a permanent copy to `spec/guides/project-kickoff-concepts.md`.
+1. **Mode A — Project-Start (`sdd-constitution` kickoff — Foundational):**
+   - **Grounded in:** `spec/mission.md`, `spec/tech.md`, `spec/architecture.md`, `spec/roadmap.md` (plus brownfield code).
+   - **Extract:** Core programming patterns (stack, data, concurrency, API, tests, reliability) and AI topics (LLM patterns, prompting/grounding, retrieval/ranking, guardrails, evals, cost/latency). Tie examples to *this* project.
+   - **Delivery:** **Artifact** + `spec/guides/project-kickoff-concepts.md`.
 
-### Mode B — Project-End Mode (`sdd-project-wrapup` Step 2 — Whole Project, All Phases Implemented)
-- **Grounded in:** The **entire real implemented codebase on disk**, `spec/roadmap.md`, `spec/tech.md`, `spec/architecture.md`, and `spec/guides/project-final-architecture.md` (if present).
-- **What to extract:** Every high-value **Programming Concept** and **AI Topic/Concept** actually implemented across **all roadmap phases**. Group clearly so there are no duplicate concepts across phases, mention which phase(s) use each concept, and link every practical example to its real file(s) on disk (`[filename](file:///...)`).
-- **Delivery:** Deliver as an **Artifact** in the Artifacts tab **AND** save a permanent copy to `spec/guides/project-final-concepts.md`.
+2. **Mode B — Project-End (`sdd-project-wrapup` Step 2 — All Phases):**
+   - **Grounded in:** Full codebase, `spec/roadmap.md`, `spec/tech.md`, `spec/architecture.md`, `spec/guides/project-final-architecture.md` (if present).
+   - **Extract:** Key Programming & AI concepts across all phases (no duplicates; note phase(s); link real files `[filename](file:///...)`).
+   - **Delivery:** **Artifact** + `spec/guides/project-final-concepts.md`.
 
-### Mode C — Single-Phase Mode (On-Demand)
-- Runs whenever the user explicitly asks to learn the programming concepts and AI topics for a specific phase (or subset of phases) in `spec/roadmap.md`.
-- Inspect the actual source files belonging to that phase on disk (or planned specs if unimplemented), extract only real concepts practiced in that phase, and deliver as an **Artifact** (save under `spec/guides/` only if asked).
+3. **Mode C — Single-Phase (On-Demand):**
+   - **Grounded in:** Specific phase(s) in `spec/roadmap.md` and real files (or planned specs).
+   - **Delivery:** **Artifact** (`spec/guides/` only if asked).
 
-*Note on non-LLM modules/phases (e.g., deterministic ranking, security, performance, or UI):* Extract the intelligent-systems math (such as Bayesian smoothing, min-max normalization, heuristic filtering), AI-ops/reliability concepts (rate limiting, spend caps, streaming/SSE, caching, circuit breakers), or AI-UX patterns (conversational state handling, explainable AI score reasons, graceful AI fallback states) present in the system, while honestly noting how they connect to the broader AI system.
+*Non-LLM modules:* Extract intelligent-systems math (Bayesian smoothing, normalization, heuristics), AI-ops (rate limits, spend caps, streaming/SSE, caching, circuit breakers), or AI-UX (state, explainable scores, fallbacks) and link to the AI system.
 
 ---
 
 ## Mandatory Ordered Structure
 
-Divide the explanation into **two major parts**:
-1. **أولاً: أهم المفاهيم البرمجية (Programming Concepts)**
-2. **ثانياً: أهم مواضيع ومفاهيم الذكاء الاصطناعي (AI Topics & Concepts)**
+Divide into: **أولاً: أهم المفاهيم البرمجية (Programming Concepts)** and **ثانياً: أهم مواضيع ومفاهيم الذكاء الاصطناعي (AI Topics & Concepts)**.
 
-Inside **Part 1 (Programming Concepts)**, go through **each extracted programming concept** one by one and **strictly follow this exact 4-step order** for every single concept:
+For **EVERY** concept in **BOTH** parts, follow this exact **4-step order**:
 
 1. **ما هو المفهوم وشرحه بطريقة مبسطة مع مثال للتوضيح:**
-   - **تعريف المفهوم وشرحه ببساطة:** Explain clearly **what** this programming concept is (`إيه هو المفهوم`) in plain, beginner-friendly Arabic without heavy jargon.
-   - **مثال مبسط للتوضيح:** Give a dedicated, crystal-clear illustrative example (everyday analogy + simple practical/code example) to make the idea effortless to grasp, and link where it appears in the project (`[filename](file:///...)` when implemented, or the target phase/spec when planned).
+   - **تعريف المفهوم وشرحه ببساطة:** Plain Arabic (`إيه هو المفهوم`) without heavy jargon.
+   - **مثال مبسط للتوضيح:** Everyday analogy + practical/code example grounded in this project (`[filename](file:///...)` or planned phase/spec).
 2. **لماذا نستخدم هذا المفهوم ومتى نستخدمه؟**
-   - **سبب الاستخدام (ليه بنستخدمه؟):** Explain clearly why we use this concept, what benefit it gives us, and what problem happens without it.
-   - **توقيت الاستخدام (إمتى بنستخدمه؟):** Specify the exact situations and engineering scenarios where we should use this concept.
-3. **الملخص:**
-   - Provide a concise, memorable 2–3 line summary of this programming concept for quick revision.
-4. **الدروس المستفادة من هذا المفهوم:**
-   - List clear, practical lessons learned and takeaways (2–4 bullet points) from this programming concept.
+   - **سبب الاستخدام (ليه بنستخدمه؟):** Benefits (accuracy, cost/latency, reliability, maintainability) and failure without it.
+   - **توقيت الاستخدام (إمتى بنستخدمه؟):** Exact engineering scenarios for using it.
+3. **الملخص:** Concise 2–3 line revision summary.
+4. **الدروس المستفادة من هذا المفهوم:** 2–4 actionable engineering takeaways.
 
 ---
 
-Inside **Part 2 (AI Topics & Concepts)**, go through **each extracted AI topic/concept** one by one and **strictly follow the exact same 4-step order** for every single concept:
+## Arabic RTL Rules (CONV §8) & Self-Check
 
-1. **ما هو المفهوم وشرحه بطريقة مبسطة مع مثال للتوضيح:**
-   - **تعريف المفهوم وشرحه ببساطة:** Explain clearly **what** this AI topic or concept is (`إيه هو المفهوم`) in simple, easy-to-understand Arabic.
-   - **مثال مبسط للتوضيح:** Provide a dedicated, simple illustrative example so the concept clicks immediately, and show how this project applies (or plans to apply) it, with clickable file links when implemented.
-2. **لماذا نستخدم هذا المفهوم ومتى نستخدمه؟**
-   - **سبب الاستخدام (ليه بنستخدمه؟):** Explain why we use this AI concept (e.g., improving accuracy, lowering token cost, reducing latency, preventing hallucinations, or increasing user trust).
-   - **توقيت الاستخدام (إمتى بنستخدمه؟):** Specify when an AI engineer should use this concept in real-world AI systems.
-3. **الملخص:**
-   - Provide a concise, memorable 2–3 line summary of this AI concept.
-4. **الدروس المستفادة من هذا المفهوم:**
-   - List actionable lessons learned and engineering takeaways (2–4 bullet points) from this AI concept.
-
----
-
-## Strict Arabic & Right-to-Left (`RTL`) Formatting Rules
-
-1. **Enforce `RTL` Direction Cleanly**:
-   - Wrap Arabic prose sections inside `<div dir="rtl">...</div>`.
-   - Keep any fenced code blocks or `mermaid` diagrams **outside** `<div dir="rtl">` (close `</div>` before the code block and reopen `<div dir="rtl">` right after) so code renders cleanly `LTR`.
-2. **Start Every Line with an Arabic Word**:
-   - Every heading (`#`, `##`, `###`, `####`), paragraph, numbered item, and bullet point **must start with an Arabic word**.
-   - Example: write `### المفهوم الأول: نمط الواجهات البديلة `Adapter Pattern`` rather than starting the heading with English.
-3. **Prevent English-Arabic Interleaving**:
-   - Write in smooth, natural Arabic and avoid scattering unnecessary English words in the middle of sentences.
-   - When an English technical term, class name, library, or file name is needed, isolate it inside inline backticks (`` `...` ``) and precede it with an Arabic descriptor (`مفهوم`, `نمط`, `مبدأ`, `مكتبة`, `ملف`, `تقنية`).
-   - Never place two separate un-isolated English phrases in the same Arabic clause without clear Arabic words separating them.
-
----
-
-## Output Delivery & Self-Check
-
-- **Artifact + Repo Copy**:
-  - In **Project-Start Mode** (`sdd-constitution` Step 6): deliver as an **Artifact** AND save to `spec/guides/project-kickoff-concepts.md`.
-  - In **Project-End Mode** (`sdd-project-wrapup` Step 2): deliver as an **Artifact** AND save to `spec/guides/project-final-concepts.md`.
-  - In **Single-Phase Mode** (on-demand): deliver as an **Artifact** (unless the user explicitly asks for the full answer directly in chat).
-  - Always provide a brief Arabic pointer in chat linking the artifact and saved file.
-- **Self-Check Before Finishing**:
-  - Did you extract both **Programming Concepts** and **AI Topics** grounded in the real project specs/code?
-  - Does **every single programming concept** and **every single AI concept** strictly follow the exact 4-step order: **(1) ما هو المفهوم وشرحه بطريقة مبسطة مع مثال للتوضيح**, **(2) لماذا نستخدم هذا المفهوم ومتى نستخدمه؟**, **(3) الملخص**, and **(4) الدروس المستفادة من هذا المفهوم**?
-  - Does every heading, paragraph, and bullet start with an Arabic word with clean `RTL` formatting?
+- **RTL Isolation:** Wrap Arabic prose in `<div dir="rtl">...</div>`; place code/`mermaid` fences **outside**.
+- **Arabic Start:** Every heading, paragraph, numbered item, and bullet starts with an Arabic word (e.g., `### المفهوم الأول: نمط \`Adapter\``).
+- **No Interleaving:** Put English names/paths in backticks preceded by an Arabic descriptor (`مفهوم`, `نمط`, `مبدأ`, `مكتبة`, `ملف`, `تقنية`); never two un-isolated English phrases in one Arabic clause.
+- **Self-Check:** Deliver Artifact + repo file + brief Arabic pointer; verify both parts grounded in real specs/code, exact 4-step order per concept, and CONV §8 RTL compliance.

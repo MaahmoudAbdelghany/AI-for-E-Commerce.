@@ -1,153 +1,83 @@
 ---
 name: sdd-conventions
-description: Shared reference for every sdd-* Spec-Driven Development skill. Covers the lifecycle, execution modes (6-step phase mode with 4 human stops, optional feature mode, project kickoff guides in sdd-constitution, project wrap-up guides in sdd-project-wrapup, and final launch review), sources of truth, feature numbering, git branching, human-in-the-loop gates, the clean-slate checklist, the right level of spec detail, and the per-project profile (spec/sdd-profile.md). Read it whenever another sdd-* skill tells you to, or when the user asks how the SDD workflow works.
+description: Shared SDD conventions (CONV §0-§9): profile & risk tiers, lifecycle, sources of truth, folders, git, gates, Risk-Based Rigor & deferrals, verification, Arabic RTL, and clean-slate rules.
 ---
 
-# SDD Conventions (generic, project-agnostic)
+# SDD Conventions
 
-> Every `sdd-*` skill follows these rules. Anything **project-specific** (commands, sensitive areas, review lenses, numbering, language) lives in the project's **`spec/sdd-profile.md`**, never in the skills.
-> Templates: `.agents/skills/sdd-conventions/templates/`.
+> Single source of truth for `sdd-*` skills. Project settings: `spec/sdd-profile.md` (PROFILE). Templates: `.agents/skills/sdd-conventions/templates/`.
 
----
+## 0. Profile & Objective Risk Tiers (`CONV §0`)
+Read `spec/sdd-profile.md` first. If missing, discover from repo configs/CI/tests, draft from [`templates/sdd-profile.md`](templates/sdd-profile.md), confirm uncertain values, save (`sdd-constitution` creates it). Edit via `sdd-replan` (Mode C/E).
+- **Risk Tiers** (auto-triggered; never downgraded subjectively):
+  - **Critical**: payments/money movement, healthcare/regulated data, multi-tenant high-security, or public high-scale SLA.
+  - **Standard** *(floor)*: ANY of per-call LLM/API cost, external users/clients, PII, cloud deployment, or `> 2` phases.
+  - **Lightweight**: ONLY internal tools/prototypes/offline scripts with none of those triggers.
 
-## 0. Project Profile — read it first
-Every `sdd-*` skill starts by reading `spec/sdd-profile.md` in the current project.
-- **Missing?** Discover the values from the repo (manifests such as `pyproject.toml`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`; lockfiles; CI workflows; `README`; test folders), draft the profile from [`templates/sdd-profile.md`](templates/sdd-profile.md), confirm the uncertain values with the human, and save it. `sdd-constitution` does this as part of its run.
-- The profile is part of the constitution: change it through `sdd-replan` (mode C or E).
-- If a skill below says "`<profile: X>`", use the value of section X of the profile.
-
----
-
-## 1. Lifecycle & Execution Modes
-
-| Mode | Default? | Skills | Gates |
-|:---|:---|:---|:---|
-| **Constitution & Kickoff** | Once, at project start | `sdd-constitution` → `explaining-phase-architecture` + `explaining-phase-concepts` | STOP 1 (constitution review) → STOP 2 (kickoff architecture & core concepts) |
-| **Phase mode** | ✅ (unless the profile says otherwise) | `sdd-phase` (orchestrates the others) | 4 stops: spec review → build summary → phase validation → phase closed |
-| **Feature mode** | Only when the human explicitly asks | `sdd-feature-spec` → `sdd-implement` → `sdd-validation` → `sdd-review` | Gates 1–3 |
-| **Project wrap-up** | Once, after all roadmap phases are done and before launch review | `sdd-project-wrapup` → `explaining-phase-architecture` + `explaining-phase-concepts` | STOP 1 (full architecture) → STOP 2 (full programming & AI concepts) |
-| **Launch review** | Once, after project wrap-up | `launch-review` | Go / No-Go |
+## 1. Lifecycle & Execution Modes (`CONV §1`)
+| Mode | Skills & Gates |
+|:---|:---|
+| **Constitution & Viability** | `sdd-constitution` (+ `devils-advocate`, kickoff guides): Business Viability Gate + STOP 1 -> STOP 2 |
+| **Phase 0: Walking Skeleton** | `sdd-phase` *(mandatory `Standard`/`Critical`)*: thin live slice (primary LLM + data/search, Canary Wallet) |
+| **Phase Mode** *(default)* | `sdd-phase` (`sdd-implement`, `sdd-validation`, `problem-solving`, `sdd-changelog`): STOP 1-4 |
+| **Feature Mode** *(on request)* | `sdd-feature-spec` -> `sdd-implement` <-> `problem-solving`/`sdd-validation` -> `sdd-review` (Gates 1-3; non-Sensitive) |
+| **Wrap-up & Launch** | `sdd-project-wrapup` (STOP 1-2, or postponed Stage 0) -> `launch-review` (Confirmation Gate 0-5) <-> `problem-solving` |
+| **Post-Launch Ops** | `sdd-operate` (weekly report + drift/cost check) -> `sdd-replan` (Mode B/C) |
 
 ```mermaid
 flowchart LR
-    C["sdd-constitution<br/>mission / tech / architecture / roadmap / profile"] -->|"step 6 (project start)"| KA["explaining-phase-architecture<br/>+ explaining-phase-concepts"]
-    KA --> P["sdd-phase<br/>(default, per phase)"]
-    P -->|"step 3, per feature, fresh subagent"| I["sdd-implement"] --> V["sdd-validation"]
-    P -->|"step 6"| CL["sdd-changelog"]
-    P --> RP["sdd-replan"] --> P
-    P -->|"all phases done"| W["sdd-project-wrapup<br/>(full architecture + all concepts)"]
-    W -->|"step 1"| AR["explaining-phase-architecture"]
-    W -->|"step 2"| CO["explaining-phase-concepts"]
-    W -->|"before launch"| LR["launch-review"]
-    C -.->|"on request"| F["sdd-feature-spec"] -.-> I
-    I -.->|"feature mode only"| R["sdd-review"]
+    C["Constitution + Viability"] -->|Std/Crit| P0["Phase 0 Skeleton"] --> P["sdd-phase + Mini-Gate"]
+    C -->|Light| P
+    P -->|1st value| EIL["Early Internal Launch"]
+    P <-->|replan/kill| RP["sdd-replan"]
+    P --> W["sdd-project-wrapup"] --> LR["launch-review Confirmation Gate"]
+    P -.->|postponed S0| LR
+    LR -->|GO| OP["sdd-operate"] -->|drift/metric| RP
 ```
 
-| Skill | Use when |
-|:---|:---|
-| `sdd-constitution` | Creating/regenerating `spec/mission.md`, `spec/tech.md`, `spec/architecture.md`, `spec/roadmap.md`, `spec/sdd-profile.md` (greenfield or brownfield) + kickoff architecture & core concepts guides |
-| `sdd-phase` | **Default**: a whole roadmap phase in 6 steps with 4 human stops (spec → build → validate → merge) |
-| `sdd-project-wrapup` | After all roadmap phases are merged and **before `launch-review`**: full-project architecture guide (Step 1) + full-project programming & AI concepts guide (Step 2) |
-| `explaining-phase-architecture` | `sdd-constitution` Step 6 (project start), `sdd-project-wrapup` Step 1 (full project), or on-demand when the human asks to explain a specific phase's architecture, folders, and files |
-| `explaining-phase-concepts` | `sdd-constitution` Step 6 (project start), `sdd-project-wrapup` Step 2 (full project), or on-demand when the human asks for a specific phase's programming / AI concepts |
-| `sdd-feature-spec` | A single feature, only on explicit request |
-| `sdd-implement` | Spec approved → write code (directly, or as a per-feature subagent of `sdd-phase`) |
-| `sdd-validation` | Write `validation.md` (spec mode) or run it (execute mode) |
-| `sdd-review` | Optional: 5-question review / deep review, only on explicit request or in feature mode |
-| `sdd-changelog` | Stakeholder-friendly `CHANGELOG.md` updates |
-| `sdd-replan` | Between features/phases, change of direction, constitution/process updates |
-| `sdd-research-backlog` | Park an idea/research without derailing the current scope |
-| `launch-review` | After all phases and `sdd-project-wrapup`: pre-launch readiness review and Go / No-Go |
+## 2. Sources of Truth & No-Drift Rule (`CONV §2`)
+- **Canonical `spec/`**: `mission.md`, `tech.md`, `architecture.md` (mandatory; owns NFRs & gap list), `roadmap.md`, `sdd-profile.md`, `deferrals.md` (created on 1st human-approved deferral), `backlog/README.md`, `ops/YYYY-WW-ops-report.md`. `spec/system-design.md` is strictly optional if present, never required.
+- Other dirs: `adr/`, `decisions/`, `features/`, `phases/`, `guides/`, `launch-reviews/`. `spec/archive/` is historical (never read/update).
+- **Stateless & No-Drift**: re-read specs from disk every run. Spec edits precede code in the same step; update refs on moves/renames.
 
----
+## 3. Identity, Folders & Walkthrough Cadence (`CONV §3`)
+- **Folders**: `Feature <phase>.<n>` in `<profile: Feature Folder Pattern>` (default `spec/features/feature-<phase><nn>-<slug>/`: `plan.md`, `requirements.md`, `validation.md`, optional `review.md`). Phase: `spec/phases/phase-<N>-<slug>/phase-overview.md`. Guides: `spec/guides/project-{kickoff,final}-{architecture,concepts}.md`.
+- **Walkthrough Cadence**: at most **ONE** optional Arabic RTL walkthrough per phase (`spec/phases/phase-<N>-<slug>/walkthrough-ar.md` at STOP 3) and **ONE** per `launch-review` (`spec/launch-reviews/<dir>/evidence/walkthrough-ar.md`), Artifact + repo file + chat link, **only when `>= 1` real problem solved AND tier != `Lightweight`**; skip on `0` problems.
 
-## 2. Sources of Truth
-- **`spec/` is the single source of truth** for intent: `mission.md`, `tech.md`, `architecture.md`, `roadmap.md`, `sdd-profile.md`, `adr/`, `security/`, plus `features/`, `phases/`, `guides/`, `backlog/`.
-- `spec/archive/` is historical: never read it for decisions, never update it.
-- Agents are stateless: re-read spec files from disk at the start of every skill. Never rely on memory of an earlier conversation.
-- **No-drift rule**: every human-requested change goes into the **spec first**, then the code, in the same step. Never change code alone. Never rename or move files without updating every spec/README reference.
+## 4. Git Strategy (`CONV §4`)
+- Branches from main (or RC for `launch-fix/`): `phase/<N>-<slug>`, `replan/<topic>`, `launch-fix/<version>`.
+- Commits: `feat(<scope>): implement Feature X.Y <title>`; `docs(spec): ...`; launch-review `fix(<scope>): ... (<IDs>)` (1-5 layer/language-homogeneous issues).
+- **Never push, merge, or tag without explicit approval.** Never force-push, commit secrets/PII, or stash/discard human work. Clean tree first.
 
----
+## 5. Human-in-the-Loop Gates (`CONV §5`)
+- **Phase mode (`sdd-phase`)**:
+  - **STOP 1 — Spec Review**: interview + `phase-overview.md` + feature specs (+ sensitive-area warning).
+  - **STOP 2 — Build Summary**: local commits + what/why + **Live Demo** + **Human Diff Sample on Sensitive Areas**.
+  - **STOP 3 — Phase Validation**: integration validation + **Phase Mini-Launch-Gate** (5 lenses on phase diff + live canary) + `walkthrough-ar.md` (if `>= 1` problem & non-Lightweight).
+  - **STOP 4 — Phase Closed**: changelog + push + merge + **Business Metric Check** + **Early Internal Launch** (after 1st value phase) + retrospective.
+  - *Unplanned*: two-strike rule or spec/invariant conflict.
+- **Other**: Feature (Gates 1-3); Constitution (STOP 1 -> STOP 2); Wrap-up (STOP 1 -> STOP 2); `launch-review` (Stages 0-5 Confirmation Gate). Approval words: `<profile: Approval Words>` (default `approved, go ahead, proceed` + local equivalents). Never skip a gate.
 
-## 3. Identity & Folders
-- Roadmap ID: `Feature <phase>.<n>`.
-- Feature folder: `<profile: Feature Folder Pattern>`, default `spec/features/feature-<phase><nn>-<kebab-slug>/` (two-digit `<nn>`). On a collision with an existing folder, take the next free number. `plan.md` must always state `Roadmap ID: Feature X.Y`.
-- Feature folder files: `plan.md`, `requirements.md`, `validation.md`. Optional: `review.md`, and a summary in the human's language (`summary_<lang>.md`).
-- Phase folder (phase mode): `spec/phases/phase-<N>-<kebab-slug>/` containing `phase-overview.md` (with validation results in §5 and the Execution Log). `phase-review.md` only if the human asked for a review.
-- Project learning guides: `spec/guides/` (`project-kickoff-architecture.md`, `project-kickoff-concepts.md` from `sdd-constitution` Step 6; `project-final-architecture.md`, `project-final-concepts.md` from `sdd-project-wrapup`). Every guide is delivered both as an Artifact and saved permanently here.
+## 6. Risk-Based Rigor & Automated Deferral Register (`CONV §6`)
+- **Unified Finding Status Enum**: `Open (imported) · Open · Fixed · Deferred (human-approved) · Legal/Commercial Track [H] · Invalid`.
+- **Zero-Deferral Floor (100% Mandatory In-Stage — NEVER deferrable)**:
+  1. Any `Blocker`; 2. Security/Privacy/PII/Secret leakage (any severity); 3. Exploitable/High/Critical CVE; 4. Unbounded Cost/Spend-Control defect; 5. AI Hallucination/Grounding violation; 6. HTTP 500 on dependency outage or Failing CI/Quality Gate; 7. All 4 points of Technical & Beta-Disclosure Legal Floor (`§5A`).
+- **Controlled Deferral Register (`spec/deferrals.md`)**: non-floor `Minor` items ONLY (human-approved only; agents never self-defer) with status `Deferred (human-approved)`. Columns: `ID | Severity | Category | Reason | Owner | Expiry (YYYY-MM-DD) | Approved By`. Enforced via:
+  `uv run --no-project python .agents/skills/sdd-conventions/scripts/check_skills_consistency.py --deferrals spec/deferrals.md --cap <N>` (defaults: `Standard=10, Critical=5, Lightweight=20`; fails if open `> cap`, `Expiry < today`, or non-Minor/floor category).
+- **`Legal/Commercial Track [H]` (`§5B`)**: external Local Legal Counsel & Commercial Vendor/Affiliate Terms sign-off (existential check upfront in Constitution/Phase 0; report §5; non-blocking Closed Beta, blocker Public).
 
----
+## 7. Independent Verification Signals (`CONV §7`)
+- **CI as Arbiter** on exact same SHA before STOP 3 / Stage 5 GO.
+- **Executable Architecture Fitness Tests**: map every `tech.md` `INV-XX` to an automated test.
+- **Mutation Testing** on Sensitive Areas (recommended `Standard`, mandatory `Critical`).
+- **Cross-Family Model Reviewer** for Security/Cost/Arch lenses when configured.
+- **Human Diff Sample** on Sensitive Areas + **Stakeholder Live Demo** at STOP 2.
 
-## 4. Git Strategy (override only via the profile)
-| Work type | Branch | From | Merged to the main branch |
-|:---|:---|:---|:---|
-| Roadmap phase | `phase/<N>-<kebab-slug>` | latest main branch | In `sdd-phase` Step 6, after validation (STOP 3) is approved |
-| Constitution / roadmap / process change | `replan/<kebab-topic>` | latest main branch | After the replan is approved |
+## 8. Language, Arabic RTL & Detail (`CONV §8`)
+- Artifacts: `<profile: Artifact Language>` (English); chat: `<profile: Conversation Language>`.
+- **Arabic RTL**: wrap Arabic prose in `<div dir="rtl">...</div>`; fences outside; every heading/paragraph/list item starts with Arabic word; English terms in backticks + Arabic descriptor.
+- **Detail**: goals, flows, invariants, trade-offs — never variable names/line instructions; testable requirements.
 
-- One commit per feature (Conventional Commits: `feat(<scope>): implement Feature X.Y <title>`). Spec commits may be separate (`docs(spec): …`).
-  - Feature mode: commit after Gate 2.
-  - Phase mode: **local** commit once the feature is validated and the orchestrator has verified it. Changes requested at later stops, and fixes from phase validation, become additional `fix(...)` commits; no history rewriting.
-- **Push only in feature-mode Gate 2 or phase-mode Step 6.** Never force-push. Never commit secrets or `.env` files.
-- A roadmap checkbox tick may ride on the feature commit. Anything bigger goes to a `replan/` branch.
-- Before creating or switching branches: the working tree must be clean, or the human decides what happens to uncommitted work. Never stash or discard human work silently.
-- No git repo or no remote? Report it and skip the git steps that need them; don't initialise anything without asking.
-
----
-
-## 5. Human-in-the-Loop Gates
-**Feature mode**
-
-| Gate | Agent stops after… | Unlocks |
-|:---|:---|:---|
-| Gate 1 | `plan.md`, `requirements.md`, `validation.md` written | implement |
-| Gate 2 | implementation + validation run + review report | commit & push |
-| Gate 3 | commit + push + changelog, with a quick roadmap check | next feature |
-
-**Phase mode** (`sdd-phase`; 6 steps, 4 human stops, one step per turn)
-
-| Stop | Agent stops after… | Unlocks |
-|:---|:---|:---|
-| STOP 1 — Spec review | interview + `phase-overview.md` + all feature specs (+ sensitive-area warning if any) | build the whole phase |
-| STOP 2 — Build summary | all features built and committed locally + short what/why summary in chat | phase validation |
-| STOP 3 — Validation | phase integration validation run, fixed, recorded + short results | changelog, push, merge |
-| STOP 4 — Phase closed | changelog + push + merge + short retrospective | next phase (or `sdd-project-wrapup` after the last phase) |
-| Unplanned stop | a feature stays red after 2 fix attempts, or a fix needs a change to intent, scope, or a `tech.md` invariant | human decision, then resume |
-
-**Project start & wrap-up learning gates**
-- **`sdd-constitution`**: STOP 1 (constitution review, including mandatory `spec/architecture.md`) → STOP 2 (kickoff architecture & core project concepts guides saved as Artifacts + `spec/guides/`).
-- **`sdd-project-wrapup`** (after all roadmap phases, before `launch-review`): STOP 1 (full project architecture across all phases via `explaining-phase-architecture`) → STOP 2 (full project programming & AI concepts across all phases via `explaining-phase-concepts`) → `launch-review`.
-
-No deep review inside phase mode. The project runs `sdd-project-wrapup` and then `launch-review` once all phases are done.
-
-- Approval words: `<profile: Approval Words>` (default: `approved`, `go ahead`, `proceed`, plus their equivalents in the human's language).
-- Anything else (questions, "looks good but…", requested changes) is **not** approval: apply changes (spec first), re-present, wait.
-- Never skip a gate.
-
----
-
-## 6. Language
-- Skills, spec files, code, and commits: `<profile: Artifact Language>` (default English).
-- Messages to the human: `<profile: Conversation Language>` (default: the language the human writes in). Technical terms, paths, and code stay as-is.
-
----
-
-## 7. Clean-Slate Checklist (start of every feature or phase)
-1. The working tree is clean (or the human decided what to do).
-2. The previous feature/phase is committed (and pushed if approved).
-3. The right branch is checked out (current `phase/…`, or a new one from the main branch).
-4. The next roadmap item still makes sense (quick replan check).
-5. Recommend a **fresh conversation / cleared context**, so that the spec, not chat memory, carries intent.
-
----
-
-## 8. Right Level of Detail
-Treat the agent as a highly capable pair programmer.
-- **Write**: goals, why, scope/exclusions, user flows, constraints, `tech.md` invariants, success criteria, decisions and trade-offs.
-- **Don't write**: variable names, trivial internal structure, line-level instructions.
-- Every requirement is testable and traced to a validation check.
-
----
-
-## 9. Commands
-Never hard-code or guess commands. Use `<profile: Commands>` and verify they still exist in the repo before relying on them. A missing capability (e.g. no type checker) means that tier is `Not Applicable` with a justification, until it is added via `sdd-replan`.
-
+## 9. Clean-Slate & Real Commands (`CONV §9`)
+- **Clean slate**: clean tree, prior work committed, right branch, quick replan check, fresh chat recommended.
+- **Real commands**: never guess; verify `<profile: Commands>` exist; missing -> `Not Applicable` + justification.

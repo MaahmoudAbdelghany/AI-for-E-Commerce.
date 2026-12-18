@@ -1,138 +1,52 @@
 ---
 name: launch-review
-description: Pre-launch readiness review for any project before it goes live for real users (production, public beta, or closed beta). Use when the user says "review before launch", "launch review", "are we ready to go live", "go/no-go", "pre-production review", "مراجعة قبل الإطلاق", or "هل المشروع جاهز للإطلاق". Runs step by step with a human stop after every step and every sub-step (each lens, drill, probe): freezes a release candidate, runs automated gates, then reviews functionality, AI quality, security, failure handling, performance, cost, deployment, observability, and legal readiness. Collects evidence, classifies findings (Blocker / Major / Minor), updates the report after every stop, and ends at a Go / No-Go gate. Never deploys, tags, pushes, or spends live API money without explicit human approval.
+description: Pre-launch confirmation & readiness gate (closed beta, one-market public, or full public). Triggers: "review before launch", "launch review", "are we ready to go live", "go/no-go", "pre-production review", "مراجعة قبل الإطلاق", "هل المشروع جاهز للإطلاق". Stages 0-5 under CONV §6 Risk-Based Rigor on launch-fix/<version>.
 ---
 
-# launch-review: Step-by-Step Pre-Launch Review & Go/No-Go Gate
+# launch-review: Pre-Launch Confirmation & Readiness Gate
 
-> **Place in the SDD lifecycle:** runs once, after **all** roadmap phases are merged (`sdd-phase` Step 6) and **`sdd-project-wrapup`** (full project architecture & concepts guides) is complete. It replaces per-phase deep reviews, so check PROFILE "Sensitive Areas" with extra care.
+> **Role (CONV §1) & Rigor (CONV §6):** Confirmation gate after all phases (Mini-Launch-Gates + Early Internal Launch) & `sdd-project-wrapup` (or postponed at Stage 0); Stage 2 confirms `< 10` Majors. Zero-Deferral Floor = 100% in-stage (`§0`); non-floor Minors fix or enter `spec/deferrals.md` (`Deferred (human-approved)`) ONLY by human approval <= cap (`Standard=10`, `Critical=5`, `Lightweight=20`); `§5B` = `Legal/Commercial Track [H]`.
 
-**Inputs (read from disk, never from chat memory):** `spec/mission.md` (targets), `spec/tech.md` (invariants), `spec/sdd-profile.md` (PROFILE: commands, language, sensitive areas, and the **"Launch Review"** section with markets, languages, applicable laws, scenario examples, and failure-drill targets), `spec/system-design.md` (NFRs, gap list), `spec/architecture.md`, `spec/roadmap.md`, deployment runbook (e.g. `infra/**/RUNBOOK.md`), CI workflows, and `CHANGELOG.md`. Skip any that are missing, but name them in the report. If PROFILE has no "Launch Review" section, derive the values from `mission.md`, propose the section to the human at the Step 0 stop, and save it after approval.
+**Inputs:** `spec/mission.md`, `spec/tech.md`, `spec/architecture.md` (`system-design.md` opt.), `spec/roadmap.md`, `spec/sdd-profile.md`, `spec/deferrals.md`, runbook, CI, `CHANGELOG.md`, prior report.
+**Outputs:** `spec/launch-reviews/<YYYY-MM-DD>-<version>/launch-review.md` ([report](templates/launch-review-report.md)), `evidence/` (cards `issues/<ID>.md` for `[A!]`, `[H]`, 2-strike), **one** `walkthrough-ar.md` (+ Artifact) if `>=1` problem & tier != `Lightweight` (CONV §3), commits on `launch-fix/<version>`. Refs: [review-checklists.md](references/review-checklists.md) (`§0`–`§9`), [`problem-solving`](../problem-solving/SKILL.md), CONV §8 (RTL).
 
-**Output:** `spec/launch-reviews/<YYYY-MM-DD>-<rc-tag>/launch-review.md` built from [templates/launch-review-report.md](templates/launch-review-report.md), plus an `evidence/` folder (command logs, screenshots, metric exports).
+## Cycle, Status & Safety
+Stages `0`–`5` (`1A`–`1C`, `2-wave-<N>`, `3.1`–`3.5`, `4.1`–`4.4`, `5.1`–`5.2`) run via `problem-solving`: inspect -> re-verify `Open (imported)` (`Invalid` if non-repro) -> cluster (`>12` -> waves `<=10`) -> continuous `[A]` (repro, commits 1–5, `sdd-validation` L1, No-Drift) -> L2 gates + subagent arch diff + L3 in wallet -> commit report + `evidence/`, Stop D summary (+ next `[A+]` cost), **stop**. Pauses ONLY for `[A!]` (3–4 bundles), `[H]` (platform checklists + auto-verify), or two-strike.
+**Status:** `Open (imported)` · `Open` · `Fixed` · `Deferred (human-approved)` · `Legal/Commercial Track [H]` · `Invalid`.
+**Safety:** 1 stage/wave per turn. No unapproved deploy/push/merge/tag/secret rotation. Enforce **Live Test Wallet** (`LIVE_EVAL_MAX_COST_USD`, `$2` Beta / `$5` Public); stop before overage or **paid load tests** (staging only). No secret logs or fabricated evidence. Mandatory skip (`1A`/`1B`/`1C` w/ keys/`3.3`–`3.5`) = `⏭️ Not run` -> NO-GO. Out-of-tier Stage 4 = `N/A (Closed Beta scope)`.
 
-**Language:** follow PROFILE. Write the report in the artifact language. Talk to the human in the conversation language. For Arabic, follow the RTL rules: wrap in `<div dir="rtl">`, start every line with an Arabic word, and isolate English terms in backticks.
+## Stage 0: Scope, Matrix, Wallet & Preconditions — 🛑 stop
+1. `ask_question` (rec. first): **Launch type** (`Closed beta`/`Public (one market)`/`Full public`), **Mode** (`Full` w/ imports/`Re-check`), **Wallet** (`$2`/`$5`) & keys ready?, `sdd-project-wrapup` (done/postponed).
+2. Lock `§0` Matrix & `LIVE_EVAL_MAX_COST_USD`. Fix failing preconditions (`git status --short` clean, phases merged, starting RC tag, CI green) first.
+3. Branch `launch-fix/<version>` from RC, init report/imports, show plan & `1C` est. cost, **stop**.
 
-**Detailed checklists:** [references/review-checklists.md](references/review-checklists.md), which holds the per-step checks, scenario-script rules, failure drills, and the legal list.
+## Stage 1: Automated Gates & Dual Prelude (`1A` -> `1B` -> `1C`)
+- **`1A` Offline Gates `[A]`:** Batch PROFILE gates (lock, lint, format, types, tests, offline evals, build) -> `evidence/`. Fail = **Blocker**.
+- **`1B` Mini Guard `[A]` (before live calls):** Pass 4 `§0` checks: post-traceback redaction, session/user ID obfuscation, pricing (incl. thinking tokens & retries) + ledger fail-loud/alert, **negative-control eval discrimination** (fails on all-fail stub or `0` grounded). Fail = **Blocker**.
+- **`1C` Live Pulse `[A+]`:** Mandatory if keys ready (else Stage 3 start w/ rework warning). Call **every** LLM/search route on primary + fallback for grounded output, then **15–20 burst calls** for `429`/RPM/TPM. Pull adapter/quota fixes here.
 
----
+## Stage 2: Parallel Static Lenses & Waves `[A]`
+Run 5 read-only lenses in parallel on post-Stage-1 SHA (**Cross-Family Model Reviewer** CONV §7 on Security `2.1`, Cost `2.3`, Arch; `< 10` Majors expected): `2.1` Security (`§1`) · `2.2` AI Quality (`§2`) · `2.3` Reliability/Cost (`§3`) · `2.4` Ops (`§4`) · `2.5` Product/Legal (`§5A` floor vs `§5B` `Legal/Commercial Track [H]`). Cluster across lenses, map `architecture.md` gaps, run waves (`>12` -> `<=10`) + Stop D.
 
-## Step-by-Step Protocol (applies to every step and sub-step)
+## Stage 3: Live AI, Security Probes & Drills (`3.1`–`3.5`)
+*(Run `1C` first if deferred.)*
+- **`3.1` Script `[A]`:** 10–20 rows (`§6`: langs, multi-turn switch/negation, traps, OOS, bloat). **Stop** for approval.
+- **`3.2` Scenarios & UI `[A+]/[H]`:** Live across APIs; human runs `[H]` UI/RTL/mobile/links/disclosures.
+- **`3.3` Live AI & Prod-Parity `[A+]`:** Primary + fallback + 20-sample; prod-parity (prod templates, fallback timeouts, live L2), bounded `thinkingBudget`, JSON check *before* breaker success, multi-turn state. Hallucination = **Blocker**.
+- **`3.4` Security (`§6`) `[A+]`:** Direct/indirect injection, `Bidi/Cf`/oversized (input + provider output), URL/image allowlists, tenant isolation, PII non-logging across **every** entry point, `429`.
+- **`3.5` Drills (`§7`) `[A+]`:** Break 1 dep each (primary LLM, all LLMs, search, cache, DB — 500/fabricated = **Blocker**, > budget = **Major**), **compound cache-outage (0% hit)**, **retry-storm amplification**. Restore all.
 
-The human walks through the review with the agent **one small step at a time**. One unit of work per turn, then stop.
+## Stage 4: Staged Operational Readiness (`4.1`–`4.4`)
+Scoped by Launch Type (`§0`; out-of-tier = `N/A (Closed Beta scope)`): **`4.1` Perf/Load `[A+]/[H]`** (P50/P95; staging beta `10`–`20` RPS vs public/sale peak; approval for paid live load; fix broken harness) · **`4.2` Cost `[A]/[H]`** (unit cost, cache hit, monthly bill; app cap + ledger alert `[A]`, cloud/provider caps `[H]`; unbounded = **Blocker**) · **`4.3` Staging `[H]`** (runbook + auto-verify; improvisation = **Major**) · **`4.4` Observability (`§8`) `[H]/[A]`** (5 live 5-min questions + 1 live alert).
 
-1. **Units of work** are the numbered steps 0–12, and inside the big steps each sub-step listed below (e.g. `2.1`, `6.3`). Never run two units in one turn.
-2. **At every stop, reply briefly** in the conversation language with:
-   - **Done:** what was checked in this unit.
-   - **Result:** ✅ / ⚠️ / ❌ / ⏭️, with the key numbers.
-   - **New findings:** each with its severity (Blocker / Major / Minor) and a link to the evidence file.
-   - **Next:** two lines on what the next unit will do and why, what it needs from the human (a key, a staging URL, a manual check), and, for [A+] units, the **expected number of live calls and estimated cost**.
-3. **Update the report file after every unit** (scorecard row, findings table, evidence links), so the review can resume from disk in a fresh conversation.
-4. **Approval to move on** = an approval word (PROFILE). Questions or "looks good but…" are not approval: answer, adjust, stop again.
-5. **Spend approval:** approving the move to an [A+] unit also approves its live calls/spend, **only if** the previous stop stated the call count and estimated cost. If the real run would exceed that estimate, stop and ask again.
-6. **Skip:** if the human says "skip" (or the equivalent in their language), mark the unit ⏭️ Not run with the human's reason, and warn immediately if that skip will force a NO-GO under the Step 11 rules (any ⏭️ in Steps 1, 4, 5, or 6).
-7. **Resume:** at the start of a new conversation, read the latest report under `spec/launch-reviews/`, find the first unit without a result, summarize where the review stands, and stop for approval before continuing.
+## Stage 5: New RC, Final Regression, GO/NO-GO & Handoff (`5.1`–`5.2`)
+### `5.1` New RC, CI Arbiter, Deferral Gate & 🛑 GO/NO-GO
+1. Confirm **4-pt `§5A` Legal Floor** & tag local RC on `launch-fix/<version>` HEAD (after approval) if fixes occurred.
+2. **CI Arbiter (CONV §7) & Regression:** Green CI on RC SHA, offline gates, subagent diff arch/fitness check (`<start-RC>..HEAD`), live smoke in wallet.
+3. **Deferral Gate (CONV §6):** `uv run --no-project python .agents/skills/sdd-conventions/scripts/check_skills_consistency.py --deferrals spec/deferrals.md --cap <N>` -> exit `0`.
+4. **Walkthrough (CONV §3):** If `>= 1` problem & tier != `Lightweight`, write `evidence/walkthrough-ar.md` (+ Artifact) via `problem-solving` Step 5.
+5. **Verdict:** **GO** (0 open floor/Blocker/Major, Minors `Deferred (human-approved)` unexpired <= cap, `§5B` signed Public, green CI/regr., `[H]` ok) · **GO (closed beta only)** (same + `§5A` ok + `§5` holds only `§5B`/rare `[A!]`) · **NO-GO** (Blocker, open floor, over-cap/expired/unapproved deferral, unsigned `§5B` Public, `⏭️` in `1A`/`1B`/`1C` w/ keys/`3.3`–`3.5`, failing CI/regr.). Update `launch-review.md` (`§1`–`§9`), present, **stop**.
 
----
-
-## Safety Rules (non-negotiable)
-1. **No production actions.** Never deploy, tag, push, merge, rotate secrets, or change cloud resources without explicit human approval of that specific action.
-2. **No live spend without approval.** Live LLM/search calls, live evals, and load tests cost money and quota. Follow protocol item 5. Load tests target **staging only, never production**.
-3. **Never print, log, or copy secrets** into the report or evidence. Redact keys, tokens, and connection strings.
-4. **No fabricated evidence.** Every ✅ needs a real artifact (command output, screenshot, metric). If a check wasn't run, mark it ⏭️ Not run with the reason. Never mark it as passed.
-5. **Review only.** Don't fix code inside this skill. Findings go to the report. Fixes go through the normal workflow (`sdd-phase`, `sdd-replan`, or `sdd-research-backlog`).
-
-## Executor Tags
-Each check is tagged:
-- **[A] Agent:** the agent runs it now (static reading, offline commands).
-- **[A+] Agent with approval:** the agent runs it only after the human approves (live keys, staging, spend).
-- **[H] Human:** only the human can do it (cloud console, phone testing, legal sign-off). The agent prepares an exact checklist, then stops and records the human's result.
-
----
-
-## Optional War-Room Units (devils-advocate)
-Six optional [A] units use the `devils-advocate` skill to think adversarially: **0.W** launch type · **3.W** scenarios (before 3.1) · **5.W** attacks (before 5.1) · **8.W** cost (before Step 8) · **11.W** verdict, accepted risks, and soft-launch plan (before presenting the verdict) · **12.W** fix plan (NO-GO only). Each is its own unit with its own stop; offer it with a recommendation before that point. Skipping never affects the verdict. Output is recorded as **hypotheses** (`H-xx`), never as findings, until confirmed by real evidence; the dialogue goes to `evidence/war-room-<unit>.md`. Details: [references/war-room.md](references/war-room.md).
-
-## Step 0: Scope & Preconditions — 🛑 stop
-1. Ask (one `ask_question` call, recommended answer first):
-   - **Launch type:** closed beta, public in one market, or full public. This decides the Go thresholds in Step 11.
-   - **Review mode:** *Full* (all steps) or *Re-check* (only items that failed/were not run in the previous report under `spec/launch-reviews/`).
-2. Precondition checks **[A]**:
-   - `git status --short` is clean, there are no unmerged phase branches for in-scope work, and the roadmap shows the in-scope phases complete.
-   - A release-candidate tag exists on HEAD (e.g. `v0.1.0-rc1`). If not, **propose** one and create it only after approval.
-   - The last CI run on that commit is green (if the remote is reachable).
-3. Any precondition fails → **HALT**. Report what's open and stop. A release candidate can't be reviewed on a moving tree.
-4. Create the report folder and copy the template. Record the RC tag and commit SHA. **Every later check refers to this exact commit.**
-5. Show the list of units that will run (Re-check mode: only the open ones). Stop.
-
-## Step 1: Automated Quality Gates **[A]** — 🛑 stop
-Run every PROFILE command: dependency lock check, lint, format check, type check, full backend and frontend test suites, mandatory extra gates (e.g. golden evals), frontend build. Run independent commands in one batch. Save the logs to `evidence/`.
-- Any failure → record a **Blocker**. Static steps (2) may continue; [A+] steps may not run.
-- If a tool is missing locally (e.g. Docker), use the CI job result as evidence and say so.
-
-## Step 2: Static Review Lenses **[A]** — 🛑 stop after each lens
-One read-only subagent per lens, **one lens per unit**. Give it: the RC commit, `mission.md` targets, `tech.md` invariants, `system-design.md` gap list, and its lens checklist from the references. It returns `severity · area/file:line · finding · evidence · suggested fix`. Deduplicate against earlier findings and map to a `system-design.md` gap ID where one applies.
-- **2.1 Security & Privacy:** secrets in repo/history, identity and session handling, injection and guardrails, PII/payment handling, dependency audit, CORS/headers, IAM and network exposure in infra templates.
-- **2.2 AI Quality & Safety:** grounding/hallucination controls, scope guardrails, "never say" list, eval coverage (languages, dialects, traps), prompt/model versioning, fallback model eval coverage.
-- **2.3 Reliability, Performance & Cost:** timeouts vs latency budget, retries, circuit breakers, graceful degradation, caching, rate limits, quotas and spend caps, autoscaling config, estimated vs targeted unit cost.
-- **2.4 Operations & Release:** CI/CD, image immutability, health/readiness probes, runbook completeness (deploy, rollback, secret rotation, incident), observability (traces, dashboards, alerts), backups.
-- **2.5 Product, Legal & Docs:** privacy policy, terms, disclaimers, data-source/brand terms, cookie notice, user feedback channel, README/onboarding, changelog. Laws come from PROFILE "Launch Review".
-
-## Step 3: Functional Review (Real-User Scenarios) — 🛑 stop after each sub-step
-- **3.1 [A]** Build the scenario script (10–20 rows) from `mission.md` scope, the golden eval set, and PROFILE scenario examples, following the rules in the references. Show it to the human for edits.
-- **3.2 [A+]** Run the script against the app with live providers via the API; record request/response JSON and pass/fail per row.
-- **3.3 [H]** The human runs the UI-only checks (mobile, RTL/LTR, link clicks) from a checklist the agent prepares; record the results.
-
-## Step 4: AI Quality Review (Live Models) **[A+]** — 🛑 stop after each sub-step
-- **4.1** Golden/eval suite against the **real primary model**. Compare to `mission.md` thresholds.
-- **4.2** Same suite against the **real fallback model**.
-- **4.3** Sample 20 real outputs for language naturalness and unauthorized promises.
-Any hallucinated price/link/fact = **Blocker**.
-
-## Step 5: Security Probes **[A+]** — 🛑 stop after each probe
-On a local or staging instance; record requests and responses.
-- **5.1** Prompt-injection attempts (each supported language).
-- **5.2** Session/tenant isolation probe.
-- **5.3** Payment/PII input probe (blocked and not logged).
-- **5.4** Rate-limit probe.
-- **5.5** Oversized, bidi, and control-character input.
-
-## Step 6: Failure Drills **[A+]** — 🛑 stop after each drill
-Break **one** dependency per unit on a local or staging instance, following the drill table in the references and PROFILE drill targets: **6.1** primary LLM · **6.2** all LLMs · **6.3** search/catalog provider · **6.4** cache · **6.5** database. For each, record: HTTP status, user-visible message, fabricated data (must be none), and **time to response** against the latency budget. Any 500 or fabricated output = **Blocker**. Exceeding the latency budget = **Major**. Restore the dependency before stopping.
-
-## Step 7: Performance & Load — 🛑 stop after each sub-step
-- **7.1 [A+]** Latency: P50/P95 for cache hit and cache miss from traces or a 100-request sample, vs targets.
-- **7.2 [A+]/[H]** Load test (**staging only**, fake providers first, then a short capped live run if approved) at normal peak and sale peak from `system-design.md`. Record the first component to saturate (CPU, memory, provider 429s).
-
-## Step 8: Cost Review **[A]/[H]** — 🛑 stop
-Measured or estimated unit cost per uncached request vs target; cache hit ratio; projected monthly bill at target scale. Verify hard money guards: cloud budget alarms **[H]**, provider spend caps **[H]**, app-level quotas/spend cap **[A]**. An unbounded-cost path = **Blocker** for public launch.
-
-## Step 9: Staging Rehearsal **[H]** — 🛑 stop after each sub-step
-The agent prepares each checklist from the runbook; the human runs it and reports back. Any step needing improvisation = **Major** (fix the runbook).
-- **9.1** Local full-stack container run.
-- **9.2** Secrets set up and staging deploy.
-- **9.3** Scenario script against the staging URL.
-- **9.4** Timed rollback rehearsal.
-- **9.5** Secret-rotation rehearsal.
-
-## Step 10: Observability & Alerting **[H]/[A]** — 🛑 stop after each sub-step
-- **10.1** The human answers within 5 minutes using the tools only: traffic and P95 last hour; the full trace of one request ID; today's LLM spend; fallback usage today and why.
-- **10.2** Who gets alerted if the primary provider fails now: fire at least one alert and confirm it is received end to end.
-
-## Step 11: Verdict & 🛑 GO / NO-GO GATE
-1. Classify every finding:
-   | Severity | Meaning |
-   |:---|:---|
-   | **Blocker** | Security/privacy hole, legal exposure, data loss, fabricated output, unbounded cost, failing automated gate |
-   | **Major** | Visible quality or performance problem, NFR missed, runbook gap, untested fallback |
-   | **Minor** | Cosmetic, rare, documentation polish |
-2. Verdict rules:
-   - **GO:** 0 Blockers, 0 Majors open for the chosen launch type, and every [H] item confirmed.
-   - **GO (closed beta only):** 0 Blockers *except* those the human explicitly accepts as beta risks with compensating controls (invite-only, provider spend caps), each recorded with owner and deadline.
-   - **NO-GO:** any unaccepted Blocker, any ⏭️ Not-run item in Steps 1, 4, 5, or 6, or a failing automated gate.
-3. Fill in the report: scorecard per step, findings table, accepted risks, the verdict, and a **soft-launch plan** (internal → closed beta → one market → all) with the metrics to watch daily for 14 days.
-4. Present: the verdict, the Blockers/Majors list, accepted risks needing sign-off, [H] items still pending, and the proposed next actions. **Stop and wait.** Don't tag, deploy, or merge.
-
-## Step 12: After the Decision — 🛑 stop
-- **NO-GO:** convert each Blocker/Major into work: a phase or feature via `sdd-replan` mode B (then `sdd-phase`), or a backlog item via `sdd-research-backlog`. When fixed, rerun this skill in *Re-check* mode.
-- **GO:** with approval only, create the final release tag (e.g. `v0.1.0`), record the decision and approvers in the report, and add a release note via `sdd-changelog`. Deployment itself follows the runbook and is done or approved by the human.
+### `5.2` After Decision — 🛑 stop
+- **NO-GO:** fix via `problem-solving`, re-run *Re-check*.
+- **GO / GO (closed beta only):** with approval per action, merge `launch-fix/<version>`, push, tag, `sdd-changelog`, deploy per runbook, **hand off to `sdd-operate`** (CONV §1).

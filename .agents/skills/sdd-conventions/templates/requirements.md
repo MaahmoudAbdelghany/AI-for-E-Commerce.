@@ -1,21 +1,21 @@
 # Requirements: Feature X.Y — <Feature Title>
 
-> Decisions and behaviours, not implementation micro-details. Every requirement must be testable and map to at least one check in `validation.md`.
+> Behaviours and constraints, not micro-details. Every requirement must be testable and mapped in `validation.md`.
 
 ## 1. Functional Requirements
-| ID | Requirement | Validated by (validation.md check) |
+| ID | Requirement | Validated by (`validation.md`) |
 |:---|:---|:---|
 | R1 | The system must … | T1.1 |
 
 ## 2. Non-Functional Requirements
-| ID | Requirement (performance budget, security, privacy, cost, accessibility, i18n…) | Validated by |
+| ID | Requirement (performance, security, privacy, spend cap, grounding, i18n…) | Validated by |
 |:---|:---|:---|
-| NFR1 | … | … |
+| NFR1 | … | T3.2, T4.2 |
 
-## 3. Constraints (must NOT do / change)
-- C1: Must respect `spec/tech.md` invariant "<name>".
-- C2: Must not modify <module/behaviour> outside scope.
+## 3. Constraints (`spec/tech.md` Invariants & Boundaries)
+- **C1**: Must satisfy `spec/tech.md` `<INV-XX>` (and `spec/architecture.md` NFRs).
+- **C2**: Must not modify `<module/behaviour>` outside scope.
 
 ## 4. Dependencies & Assumptions
-- Depends on: Feature X.Y (done), external services, env vars (names only, never values).
-- Assumptions (flag clearly; each must be confirmed or accepted at the gate).
+- Depends on: Feature X.Y, external services, env var names only (never values).
+- Assumptions (confirmed or accepted at Gate 1 / STOP 1).
