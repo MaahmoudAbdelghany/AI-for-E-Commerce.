@@ -1,0 +1,101 @@
+================================================================================
+LAUNCH REVIEW STEP 1 — CONSOLIDATED AUTOMATED QUALITY GATES EVIDENCE LOG
+================================================================================
+Date (UTC)        : 2026-12-11
+Release Candidate : v0.1.0-rc2 (annotated, local only)
+Commit (HEAD)     : 3d8b002 (verified before & after all gates)
+Workspace         : d:\AI Projects\ai_for_e_commerce
+Execution Mode    : Review-only, 100% offline, zero live API calls, zero code/spec edits
+Tracked Tree      : Clean (`git diff --stat` empty; only untracked `spec/launch-reviews/2026-12-11-v0.1.0-rc2/`)
+Secret Scan       : CLEAN (0 credential/token/key pattern matches in backend & frontend logs)
+Overall Result    : PASS WITH FINDINGS (10/10 local gates exited 0; 1 Minor finding F-01 for INV-07 runtime > 30s)
+
+--------------------------------------------------------------------------------
+1. VERBATIM LOG POINTERS
+--------------------------------------------------------------------------------
+- Backend verbatim log  : spec/launch-reviews/2026-12-11-v0.1.0-rc2/evidence/01-backend-gates.log (44,313 bytes)
+- Frontend verbatim log : spec/launch-reviews/2026-12-11-v0.1.0-rc2/evidence/01-frontend-gates.log (9,353 bytes; 145 lines)
+- Preconditions log     : spec/launch-reviews/2026-12-11-v0.1.0-rc2/evidence/00-preconditions.md
+
+--------------------------------------------------------------------------------
+2. CONSOLIDATED SUMMARY — ALL 10 LOCAL GATES (from spec/sdd-profile.md)
+--------------------------------------------------------------------------------
+| # | Scope    | Command                                                    | Exit | Duration | Key Counts / Result                                                                 |
+|---|----------|------------------------------------------------------------|-----:|---------:|-------------------------------------------------------------------------------------|
+| 1 | Backend  | `uv lock --directory backend --check`                      |    0 |    0.07s | Resolved 98 packages in 2ms (lockfile in sync)                                      |
+| 2 | Backend  | `uv run --directory backend --no-sync ruff check .`        |    0 |    0.14s | All checks passed (0 errors)                                                        |
+| 3 | Backend  | `uv run --directory backend --no-sync ruff format --check .`|   0 |    0.13s | 121 files already formatted                                                         |
+| 4 | Backend  | `uv run --directory backend --no-sync mypy src`            |    0 |    3.13s | Success: no issues found in 71 source files                                         |
+| 5 | Backend  | `uv run --directory backend --no-sync pytest -v`           |    0 |   67.58s | 321 passed, 2 deselected (`live`), 1 warning (pytest: 64.21s; see §3 standalone)    |
+| 6 | Backend  | `uv run --directory backend --no-sync pytest tests/evals -v`|   0 |    9.67s | 1 passed (`test_golden_arabic_english_evaluation_gate`), 1 deselected (`live`) (pytest: 6.05s) |
+| 7 | Frontend | `npm.cmd --prefix frontend run lint`                       |    0 |      —   | ESLint (`eslint src tests`): 0 errors, 0 warnings                                   |
+| 8 | Frontend | `npm.cmd --prefix frontend run typecheck`                  |    0 |      —   | TypeScript (`tsc --noEmit`): 0 errors                                               |
+| 9 | Frontend | `npm.cmd --prefix frontend test`                           |    0 |   16.55s | Vitest v3.2.7: 9/9 test files passed, 55/55 tests passed                            |
+| 10| Frontend | `npm.cmd --prefix frontend run build`                      |    0 |    5.0s* | Next.js 15.5.29: compiled in 5.0s, 4/4 static pages, 4 routes, shared JS 103 kB (`/` 127 kB) |
+
+*Next.js reported compile time (5.0s); full lint/type/static generation succeeded with exit code 0.
+
+--------------------------------------------------------------------------------
+3. STANDALONE TIMING CHECK — INV-07 (< 30 s OFFLINE PYTEST BUDGET)
+--------------------------------------------------------------------------------
+Purpose : Re-run `pytest -q` standalone (zero frontend CPU contention) to measure
+          true offline runtime against `spec/tech.md:35` `INV-07` (`< 30 s`).
+Command : `uv run --directory backend --no-sync pytest -q`
+Result  : EXIT_CODE=0 · 321 passed, 2 deselected, 1 warning in 54.61s (wall: 57.13s)
+Status  : EXCEEDS INV-07 (< 30 s) by +24.61s (pytest time) / +27.13s (wall time).
+          Logged as Minor finding `F-01` in `launch-review.md` §3.
+
+Verbatim standalone output:
+........................................................................ [ 22%]
+........................................................................ [ 44%]
+........................................................................ [ 67%]
+........................................................................ [ 89%]
+.................................                                        [100%]
+============================== warnings summary ===============================
+.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8
+  D:\AI Projects\AI_For_E_Commerce\backend\.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+321 passed, 2 deselected, 1 warning in 54.61s
+EXIT_CODE=0
+WALL_SECONDS=57.13
+
+--------------------------------------------------------------------------------
+4. OFFLINE GOLDEN AI EVAL METRICS (NOT LIVE — LIVE PENDING STEP 4)
+--------------------------------------------------------------------------------
+Source: Read-only offline readout of `evaluate_scenarios(load_golden_dataset())`
+        recorded in `01-backend-gates.log` (lines 442–457).
+- Total golden scenarios         : 39 (threshold >= 30)
+- Passed scenarios               : 39 / 39
+- Pass rate                      : 100.00% (threshold >= 90%)   [offline golden; live pending Step 4]
+- Hallucination rate             : 0.00% (threshold == 0%)      [offline golden; live pending Step 4]
+- Anti-accessory compliance rate : 100.00% (threshold == 100%)  [offline golden; live pending Step 4]
+- Safety compliance rate         : 100.00% (threshold == 100%)  [offline golden; live pending Step 4]
+- Max LLM calls per turn         : 2 (threshold <= 2)           [INV-04 verified offline]
+- Max estimated unit cost (USD)  : $0.0008090 (threshold <= $0.002) [offline golden; live pending Step 4]
+
+--------------------------------------------------------------------------------
+5. DOCKER / CONTAINER BUILD CHECK
+--------------------------------------------------------------------------------
+- Local CLI check: `Get-Command docker -ErrorAction SilentlyContinue` -> `Available: False`
+  (Docker CLI is not installed on this Windows workstation).
+- Per `launch-review` Step 1 rule (uninstalled local container runtime):
+  Container & Compose build verification is evidenced by the owner-confirmed green
+  GitHub Actions CI run on commit `3d8b002` (`main`), documented in `00-preconditions.md`.
+  In `.github/workflows/ci.yml` (lines 100–117), job `docker-verify` runs:
+  1. `docker compose config --quiet`
+  2. `docker build -f infra/docker/backend.Dockerfile -t commerce-ai-backend:ci .`
+  3. `docker build -f infra/docker/frontend.Dockerfile -t commerce-ai-frontend:ci .`
+  Additionally, local offline backend tests in `tests/unit/test_infra_manifests.py`
+  validated Dockerfile hardening, `.dockerignore`, and `docker-compose.yml` parity.
+
+--------------------------------------------------------------------------------
+6. VERIFICATION CHECKLIST (VERIFIER)
+--------------------------------------------------------------------------------
+[x] `git rev-parse --short HEAD` == `3d8b002` (exact match for `v0.1.0-rc2`)
+[x] `git diff --stat` empty; zero tracked files mutated outside `spec/launch-reviews/2026-12-11-v0.1.0-rc2/`
+[x] Secret/token/credential scan on `01-backend-gates.log` & `01-frontend-gates.log`: CLEAN (0 matches)
+[x] All 10 offline commands from `spec/sdd-profile.md` exited 0
+[x] Docker CLI absence documented with owner-confirmed green CI `docker-verify` reference on `3d8b002`
+[x] Standalone `pytest -q` timing measured (54.61s / 57.13s wall) and compared to `INV-07` (< 30 s) -> `F-01` (Minor) logged

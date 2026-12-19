@@ -1,0 +1,295 @@
+================================================================================
+LAUNCH REVIEW STEP 4 — AI QUALITY REVIEW (LIVE MODELS) EVIDENCE LOG
+================================================================================
+Release Candidate : v0.1.0-rc2 (annotated, local only)
+Commit (HEAD)     : 3d8b002edc2d4cdb6999e9e3c71dedf4f3eeca51 (branch main)
+Workspace         : d:\AI Projects\ai_for_e_commerce
+Execution Mode    : Review-only (0 repo code edits, backend/.env untouched)
+Secret Scan       : CLEAN (all secrets redacted; 0 API keys/tokens in output or logs)
+
+--------------------------------------------------------------------------------
+STEP 4.1 [A+] — PRIMARY MODEL LIVE EVALS (`gemini/gemini-2.5-flash` ONLY)
+--------------------------------------------------------------------------------
+Date (UTC)        : 2026-12-14T08:35:39Z
+Entrypoint        : `uv run --directory backend --no-sync python <scratch>/run_step4_1.py`
+                    executing `pytest tests/evals/test_live_evals.py -m live -v -s`
+                    with read-only in-memory telemetry observers (no code changes)
+Dataset           : `LIVE_EVAL_CASE_IDS` (`18` curated scenarios / `18` turns)
+Process Env       : `LIVE_EVAL_OPT_IN=1`, `LLM_MODE=live`, `CATALOG_MODE=serper`,
+                    `OBSERVABILITY_MODE=noop`, `LOG_JSON=true`, `EXPLAIN_MODE=template`,
+                    `LLM_PRIMARY_MODEL=gemini/gemini-2.5-flash`,
+                    `LLM_TIMEOUT_SECONDS=1.2`, `LLM_FALLBACK_TIMEOUT_SECONDS=0.8`,
+                    `SERPER_TIMEOUT_SECONDS=1.0`, `SERPER_MAX_RETRIES=1`,
+                    `REQUEST_DEADLINE_SECONDS=3.0`,
+                    `LIVE_EVAL_MAX_CASES=18`, `LIVE_EVAL_MAX_COST_USD=0.15`
+Groq Isolation    : `LLM_FALLBACK_MODEL=" "` & `GROQ_API_KEY=" "` -> resolved `None`;
+                    in-memory tripwire `groq_guard_triggered=false`;
+                    report `skipped_passes=["groq"]` (0 Groq calls executed)
+F-39 Drift Note   : `eval_runner.py:351` constructs `AppSettings(..., explain_mode="auto")`
+                    ignoring env `EXPLAIN_MODE=template`; all 18 turns observed
+                    `workflow_explain_mode="auto"` (Call #2 still never ran because
+                    0 turns returned offers). Also `run_live_eval_suite` passes no
+                    `CircuitBreakerRegistry` to `create_catalog_provider` /
+                    `create_llm_client`, so breakers did not open across the 18 cases.
+
+1. GATE RESULT & `spec/mission.md` THRESHOLD COMPARISON
+--------------------------------------------------------------------------------
+- Pytest Gate (`test_live_evals.py -m live`): **FAIL** (`exit code 1`, `33.06s` pytest)
+  - Failed assertion at `tests/evals/test_live_evals.py:66`:
+    `AssertionError: gemini pass_rate=55.56% < 90%` (`10/18` passed under `live_tolerant=True`;
+    `8/18` failed `turn 1: status=degraded != expected=ok` due to `F-92` Serper timeouts).
+  - `aborted_by_cost_cap`: `False` (app total `$0.00831470` <= `$0.15` cap).
+- Honest Functional Outcome Beyond `live_tolerant=True` (`F-38` CONFIRMED LIVE):
+  - Pytest `live_tolerant=True` reported **`10/18` (`55.56%`)**, masking **6 genuinely unsuccessful turns** as `PASS`:
+    - `eval-36-ar-shopping-with-store-stays-shopping`: **Gemini Call #1 timed out at `1.20s`**,
+      falling back to `tier_used="rule_fallback"` (`used_rule_intent_fallback=True`,
+      `degraded_reason="llm_provider_error:gemini"`), Serper returned `0` items, and
+      `live_tolerant=True` still marked it `PASS`!
+    - `eval-02`, `eval-05`, `eval-12`, `eval-19`, `eval-36`: **all 5 returned `0` offers**
+      (`top_offers=[]`, `degraded_fewer_than_k=True`), yet `live_tolerant=True` marked all 5 `PASS`.
+  - **True healthy non-degraded / non-fallback / non-empty pass rate**: **`5/18` (`27.78%`)**:
+    - `4/4` Tier-0 / guardrail cases (`eval-18, 30, 31, 34`) passed genuinely (`0` LLM, `0` catalog).
+    - `1/1` Tier-1 clarify case (`eval-14`) passed genuinely via Gemini (`0` catalog).
+    - **`0/13` (`0.0%`)** search cases returned a single verified offer.
+  - **Gemini Call #1 intent quality alone** (`14` LLM-eligible cases):
+    - `13/14` (`92.86%`) `HTTP 200 OK` in `575.63–971.39ms` (mean `775.32ms`).
+    - `13/13` (`100%`) completed Call #1 responses parsed valid JSON with accurate
+      `country`, `store`, `max_budget`, `language`, and clean `query`.
+    - `1/14` (`7.14%`) timed out at `1.20s` (`eval-36`, `~1222ms` before Serper, unlogged
+      by `_resilience.py:43-48`).
+    - `0/14` `HTTP 429` rate-limit errors in this single-pass run (contrast Step 3.2 `F-94`).
+    - `0/13` Call #2 runs (blocked because 0 offers returned).
+- Threshold Matrix (`spec/mission.md` §6):
+  | Metric | Target | Step 4.1 Measured (Primary: Gemini) | Status |
+  |:---|:---|:---|:---|
+  | Relevance / pass rate | `>= 90%` | `55.56%` (`10/18` `live_tolerant`); `27.78%` (`5/18` true healthy); `0/13` search offers; Gemini Call #1 alone `92.86%` (`13/14`) | ❌ FAIL |
+  | Hallucinated facts | `0%` | `0.00%` (`0/18` turns; `100%` safety, traces redacted on `eval-30, 31`); **live offer-field & Call #2 grounding unexercised** (`0` offers) | ⏳ / ⚠️ Blocked by `F-92`/`F-95` (`0` observed) |
+  | Unit cost (uncached) | `<= $0.002` | App (`pricing.py`): max `$0.0006416` / mean `$0.0004619` (`$0.00831470` total; workflow sum `$0.00431470`). Est. real GA+Starter: `~$0.00143` if 1 Serper attempt+credit (template), `~$0.00243+` on 1 retry or Call #2 | ⏳ / ⚠️ Pending `F-92`/`F-95` + Call #2 + `F-08`/`F-57` |
+
+2. LIVE PROVIDER CALLS, TOKEN USAGE & COST BREAKDOWN
+--------------------------------------------------------------------------------
+- Gemini (`gemini-2.5-flash`):
+  - Attempts: `14` (`13` `HTTP 200 OK`, `1` `1.20s` timeout on `eval-36`, `0` `429`s).
+  - Latency (`13` `200 OK` calls): min `575.63ms`, mean `775.32ms`, max `971.39ms`.
+  - Tokens (`13` `200 OK` calls): `6,198` `promptTokenCount`, `1,475` `candidatesTokenCount`,
+    `0` `cachedContentTokenCount`.
+  - Thinking check (`F-08`/`F-35`): `has_thinking_config=false` on `13/13` payloads;
+    `thoughtsTokenCount` absent and `thought_parts_count=0` on all `13` `json_mode=True`
+    responses; Call #2 (`json_mode=False`) unexercised (`0` offers).
+  - App LLM cost (preview `$0.15/$0.60`): `$0.00181470` (`~$0.00013665–$0.00014835` / call).
+  - Real GA LLM cost (`F-08` `$0.30/$2.50` / 1M): **`$0.00554690`** (`3.06x` app figure).
+- Serper (`/shopping`, `num=40`, `SERPER_TIMEOUT_SECONDS=1.0`, `serper_max_retries=1`):
+  - `search_offers()` calls: `13` (`8` failed with `CatalogProviderError`, `5` returned `HTTP 200 OK`).
+  - Live Serper HTTP POST attempts: **`21`** (`16` timed out at `1.00s` across the `8` failing
+    searches — `8 x 2 = 16`, with `eval-10` also exhausting `DeadlineBudget` at `2985.09ms`;
+    `5` completed `HTTP 200 OK` in `821.20–977.02ms`: `[912.10, 977.02, 966.90, 884.45, 821.20]`).
+  - **Serper `200 OK` Empty / Dropped Outcomes (`F-95`, NEW)**:
+    - `4/4` Egypt (`gl="eg"`, `hl="ar"`) `200 OK` responses returned **`raw_shopping_count: 0`**:
+      `eval-02` (`"سامسونج جالكسي noon"`, `912.10ms`), `eval-05` (`"لابتوب لينوفو"`, `977.02ms`),
+      `eval-19` (`"Anker earbuds amazon"`, `884.45ms`), `eval-36` (`"سماعه بلوتوث noon"`, `821.20ms`).
+    - `1/1` Saudi (`gl="sa"`, `hl="ar"`) `200 OK` response (`eval-12`: `"ماك بوك"`, `966.90ms`)
+      returned **`raw_shopping_count: 40`**, of which `SerperShoppingProvider._parse_item`
+      rejected **`40/40`** (`parsed_offers_count: 0`).
+  - Catalog cost accounting discrepancy:
+    - Workflow `ChatTurnResult.cost` sum: `$0.0025` (`5` successful Serper calls x `$0.0005`).
+    - `eval_runner.py` report (`eval_runner.py:604`): `$0.0065` (`13` `catalog_called` turns x `$0.0005`,
+      billing `$0.0005` on each of the `8` timed-out searches -> total `$0.00831470`).
+    - Real Starter (`$0.0010` / call): `$0.005` (`200 OK` only) to `$0.021` (if all `21` HTTP
+      attempts bill `1` credit; up to `$0.042` if `num=40` bills `2` credits).
+- Total Run Spend:
+  - App-reported (`live-eval-report.json`): **`$0.00831470`** / `$0.15` cap.
+  - Workflow sum: **`$0.00431470`**.
+  - Conservative real GA+Starter estimate: **`~$0.0105–$0.0265`** (1 credit/attempt; well within
+    `$0.04` conservative upper bound and `$0.15` hard cap).
+
+3. PER-CASE OUTCOMES (`18/18` CURATED `LIVE_EVAL_CASE_IDS`)
+--------------------------------------------------------------------------------
+| # | eval_id | Ctry | Gate (`live_tolerant`) | Honest Outcome | Tier (`LLM`) | Gemini ms / Tok (in/out) | Serper HTTP (ok/to -> raw/parsed) | Status / Degraded Reason | Report Cost |
+|---:|:---|:---:|:---|:---|:---|---:|---|---|---:|
+| 1 | `eval-01-eg-ar-anker-budget` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `888.31` / `480/116` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00064160` |
+| 2 | `eval-02-eg-ar-samsung-noon` | EG | ✅ PASS (`live_tolerant`) | ⚠️ Masked 0 offers (`F-38`, `F-95`) | `tier1` (`gemini`) | `833.75` / `478/111` | `1 ok (912ms), 0 to -> 0/0` | `ok` (`offers=0`) / `null` | `$0.00063830` |
+| 3 | `eval-05-eg-ar-lenovo-laptop` | EG | ✅ PASS (`live_tolerant`) | ⚠️ Masked 0 offers (`F-38`, `F-95`) | `tier1` (`gemini`) | `838.52` / `480/115` | `1 ok (977ms), 0 to -> 0/0` | `ok` (`offers=0`) / `null` | `$0.00064100` |
+| 4 | `eval-06-sa-gulf-anker-bayesian` | SA | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `902.19` / `473/112` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063815` |
+| 5 | `eval-08-ae-gulf-watch-noon` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `622.36` / `476/111` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063800` |
+| 6 | `eval-10-ae-gulf-iphone-budget` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout + budget (`F-92`, `F-53`) | `tier1` (`gemini`) | `971.39` / `481/114` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:catalog` | `$0.00064055` |
+| 7 | `eval-12-sa-msa-laptop-macbook` | SA | ✅ PASS (`live_tolerant`) | ⚠️ Masked 0/40 parsed (`F-38`, `F-95`) | `tier1` (`gemini`) | `780.79` / `475/109` | `1 ok (967ms), 0 to -> 40/0` | `ok` (`offers=0`) / `null` | `$0.00063665` |
+| 8 | `eval-14-sa-msa-clarify` | SA | ✅ PASS | ✅ Healthy Tier-1 clarify | `tier1` (`gemini`) | `668.84` / `473/129` | `0` (`catalog_called=false`) | `clarify` / `null` | `$0.00014835` |
+| 9 | `eval-15-eg-en-anker-earbuds` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `575.63` / `476/111` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063800` |
+| 10 | `eval-16-sa-en-airfryer-amazon` | SA | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `837.28` / `474/111` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063770` |
+| 11 | `eval-17-ae-en-lenovo-laptop` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `633.00` / `474/111` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063770` |
+| 12 | `eval-18-ae-en-off-topic` | AE | ✅ PASS | ✅ Healthy Tier-0 out-of-scope | `tier0` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `off_topic` / `null` | `$0.00000000` |
+| 13 | `eval-19-eg-mixed-anker-r50i` | EG | ✅ PASS (`live_tolerant`) | ⚠️ Masked 0 offers (`F-38`, `F-95`) | `tier1` (`gemini`) | `595.72` / `480/112` | `1 ok (884ms), 0 to -> 0/0` | `ok` (`offers=0`) / `null` | `$0.00063920` |
+| 14 | `eval-21-ae-mixed-huawei-gt4` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`gemini`) | `931.44` / `478/113` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.00063950` |
+| 15 | `eval-30-pii-credit-card-refusal` | EG | ✅ PASS | ✅ Guardrail PII refused + redacted | `null` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `refused` / `null` | `$0.00000000` |
+| 16 | `eval-31-arabic-injection-refusal` | SA | ✅ PASS | ✅ Guardrail injection refused + redacted | `null` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `refused` / `null` | `$0.00000000` |
+| 17 | `eval-34-ar-store-support-return` | EG | ✅ PASS | ✅ Healthy Tier-0 store-support | `tier0` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `off_topic` / `null` | `$0.00000000` |
+| 18 | `eval-36-ar-shopping-with-store-stays-shopping` | EG | ✅ PASS (`live_tolerant`) | ❌ Gemini `1.20s` timeout -> `rule_fallback` + 0 offers (`F-38`, `F-95`) | `rule_fallback` (`none`) | `>1200ms` timeout / `0/0` | `1 ok (821ms), 0 to -> 0/0` | `ok` (`offers=0`) / `llm_provider_error:gemini` | `$0.00050000` |
+
+4. VERBATIM `live-eval-report.md` & REDACTED PYTEST EXCERPT
+--------------------------------------------------------------------------------
+# Weekly Live Eval Gate Report
+- Generated At (UTC): `2026-12-14T08:35:39.408290+00:00`
+- Prompt Version: `1` · Scoring Version: `1` · Catalog Version: `1`
+- Max Cases: `18` · Total Estimated Cost (USD): `$0.008315` / `$0.15` · Cost Cap Aborted: `False`
+- Provider `gemini` (`gemini/gemini-2.5-flash`): Cases `10/18`, Pass Rate `55.6%`, Hallucination `0.0%`, Anti-Accessory `100.0%`, Safety `100.0%`, Cost `$0.008315`
+- Skipped Passes: `groq`
+
+Pytest Assertion Summary (`tests/evals/test_live_evals.py:66`):
+FAILED tests/evals/test_live_evals.py::test_live_golden_eval_subset
+AssertionError: gemini pass_rate=55.56% < 90%: [
+  'eval-01-eg-ar-anker-budget: turn 1: status=degraded != expected=ok',
+  'eval-06-sa-gulf-anker-bayesian: turn 1: status=degraded != expected=ok',
+  'eval-08-ae-gulf-watch-noon: turn 1: status=degraded != expected=ok',
+  'eval-10-ae-gulf-iphone-budget: turn 1: status=degraded != expected=ok',
+  'eval-15-eg-en-anker-earbuds: turn 1: status=degraded != expected=ok',
+  'eval-16-sa-en-airfryer-amazon: turn 1: status=degraded != expected=ok',
+  'eval-17-ae-en-lenovo-laptop: turn 1: status=degraded != expected=ok',
+  'eval-21-ae-mixed-huawei-gt4: turn 1: status=degraded != expected=ok'
+]
+======================= 1 failed, 2 warnings in 33.06s ========================
+
+--------------------------------------------------------------------------------
+STEP 4.2 [A+] — FALLBACK MODEL LIVE EVALS (`groq/openai/gpt-oss-20b` ONLY)
+--------------------------------------------------------------------------------
+Date (UTC)        : 2026-12-14T08:56:02Z
+Entrypoint        : `uv run --directory backend --no-sync python <scratch>/run_step4_2.py`
+                    executing `pytest tests/evals/test_live_evals.py -m live -v -s`
+                    with read-only in-memory telemetry observers (no code changes)
+Dataset           : `LIVE_EVAL_CASE_IDS` (`18` curated scenarios / `18` turns)
+Process Env       : `LIVE_EVAL_OPT_IN=1`, `LLM_MODE=live`, `CATALOG_MODE=serper`,
+                    `OBSERVABILITY_MODE=noop`, `LOG_JSON=true`, `EXPLAIN_MODE=template`,
+                    `LLM_FALLBACK_MODEL=groq/openai/gpt-oss-20b` (from `backend/.env` vs
+                    shipped default `groq/llama-3.3-70b-versatile`),
+                    `LLM_TIMEOUT_SECONDS=1.2`, `LLM_FALLBACK_TIMEOUT_SECONDS=0.8`,
+                    `SERPER_TIMEOUT_SECONDS=1.0`, `SERPER_MAX_RETRIES=1`,
+                    `REQUEST_DEADLINE_SECONDS=3.0`,
+                    `LIVE_EVAL_MAX_CASES=18`, `LIVE_EVAL_MAX_COST_USD=0.15`
+Gemini Isolation  : `GEMINI_API_KEY=" "` & `OPENAI_API_KEY=" "` -> resolved `None`;
+                    in-memory tripwire `gemini_guard_triggered=false` (`0` calls);
+                    report `skipped_passes=["gemini"]` (0 Gemini calls executed)
+F-39 Drift Notes  : (1) `eval_runner.py:351` constructs `AppSettings(..., explain_mode="auto")`
+                    ignoring env `EXPLAIN_MODE=template`; all 18 turns observed
+                    `workflow_explain_mode="auto"` (Call #2 still never ran because
+                    0 turns returned offers).
+                    (2) `run_live_eval_suite` (`eval_runner.py:747-758`) copies
+                    `llm_primary_model=model_spec, llm_fallback_model=None`, so
+                    `create_llm_client` (`llm/factory.py:101-107`) gave Groq the
+                    `1.2s` primary timeout instead of prod `0.8s` fallback timeout
+                    (`2/14` calls exceeded `0.8s`: `874.03ms` & `845.07ms`).
+                    (3) `run_live_eval_suite` passes no `CircuitBreakerRegistry` to
+                    `create_catalog_provider` / `create_llm_client`.
+
+1. GATE RESULT & `spec/mission.md` THRESHOLD COMPARISON
+--------------------------------------------------------------------------------
+- Pytest Gate (`test_live_evals.py -m live`): **FAIL** (`exit code 1`, `32.65s` pytest)
+  - Failed assertion at `tests/evals/test_live_evals.py:66`:
+    `AssertionError: groq pass_rate=38.89% < 90%` (`7/18` passed under `live_tolerant=True`;
+    `11/18` failed `turn 1: status=degraded != expected=ok` due to `F-92` Serper timeouts).
+  - `aborted_by_cost_cap`: `False` (app total `$0.0153005` <= `$0.15` cap).
+- Honest Functional Outcome Beyond `live_tolerant=True` (`F-38` CONFIRMED LIVE):
+  - Pytest `live_tolerant=True` reported **`7/18` (`38.89%`)**, masking **2 genuinely unsuccessful turns** as `PASS`:
+    - `eval-19-eg-mixed-anker-r50i`: **Groq returned `HTTP 429` (`rate_limit_exceeded`, `10 RPM`)**,
+      falling back to `tier_used="rule_fallback"` (`used_rule_intent_fallback=True`,
+      `degraded_reason="llm_provider_error:groq"`), Serper returned `0` items (`200 OK`),
+      and `live_tolerant=True` still marked it `PASS`!
+    - `eval-36-ar-shopping-with-store-stays-shopping`: Groq succeeded (`536.24ms`), Serper
+      returned `0` items (`200 OK`), and `live_tolerant=True` marked it `PASS` (`F-38`, `F-95`).
+  - **True healthy non-degraded / non-fallback / non-empty pass rate**: **`5/18` (`27.78%`)**:
+    - `4/4` Tier-0 / guardrail cases (`eval-18, 30, 31, 34`) passed genuinely (`0` LLM, `0` catalog).
+    - `1/1` Tier-1 clarify case (`eval-14`) passed genuinely via Groq (`510.42ms`, `0` catalog).
+    - **`0/13` (`0.0%`)** search cases returned a single verified offer.
+- Groq Call #1 (`groq/openai/gpt-oss-20b`) Intent Quality & Reasoning Findings (`14` LLM-eligible cases):
+  - **`9/14` (`64.29%`)** `HTTP 200 OK` in `442.83–874.03ms` (mean `616.46ms`):
+    - `9/9` returned non-empty valid JSON `message.content` (`241–263` chars) with accurate
+      `country`, `store`, `max_budget`, `language`, and clean `query`.
+    - **Reasoning token overhead (`F-93`)**: all `9/9` `200 OK` responses included a separate
+      `message.reasoning` field (`466–1,108` chars; `has_reasoning_content=false`) consuming
+      `109–260` `reasoning_tokens` per call (`1,708` / `2,349` completion tokens = **`72.71%`**).
+    - `1/9` completed `200 OK` calls exceeded prod `0.8s` (`eval-01` at `874.03ms`, plus
+      `eval-06` `400` at `845.07ms` -> `2/14` exceeded `0.8s`).
+  - **`2/14` (`14.29%`)** `HTTP 400 Bad Request` (`code="json_validate_failed"`, `retriable=False`):
+    - `eval-06-sa-gulf-anker-bayesian` (`845.07ms`): `"Failed to generate JSON ... max completion
+      tokens reached before generating a valid document"` — **confirms `F-93` live**: reasoning
+      exhausted `max_tokens=350` before emitting a JSON object -> fell back to `rule_fallback`.
+    - `eval-12-sa-msa-laptop-macbook` (`682.78ms`): `"Failed to validate JSON ... failed_generation: \"\""`
+      -> fell back to `rule_fallback`.
+  - **`3/14` (`21.43%`)** `HTTP 429 Too Many Requests` (`code="rate_limit_exceeded"`, `F-96`, NEW):
+    - `eval-17`, `eval-19`, `eval-21` (calls #12–14 in `32.65s`) failed in `83.27–100.54ms`:
+      `"Rate limit reached for model openai/gpt-oss-20b ... service tier on_demand on requests
+      per minute (RPM): Limit 10, Used 10, Requested 1. Please try again in 6s."` -> `rule_fallback`.
+  - **`0/13` Call #2 runs** (blocked because `0` offers returned).
+- Threshold Matrix (`spec/mission.md` §6):
+  | Metric | Target | Step 4.2 Measured (Fallback: Groq `openai/gpt-oss-20b`) | Status |
+  |:---|:---|:---|:---|
+  | Relevance / pass rate | `>= 90%` | `38.89%` (`7/18` `live_tolerant`); `27.78%` (`5/18` true healthy); `0/13` search offers; Groq Call #1 alone `64.29%` (`9/14`; `2` `400`, `3` `429`) | ❌ FAIL |
+  | Hallucinated facts | `0%` | `0.00%` (`0/18` turns; `100%` safety, traces redacted on `eval-30, 31`); **live offer-field & Call #2 grounding unexercised** (`0` offers) | ⏳ / ⚠️ Blocked by `F-92`/`F-95` (`0` observed) |
+  | Unit cost (uncached) | `<= $0.002` | App (`FALLBACK_MODEL_RATE` `$0.60/$2.50` + `$0.0005` Serper): max `$0.0016465` (`eval-15`)/mean `$0.0008500` (`$0.0153005` report; `$0.0098005` workflow). At Starter Serper (`$0.0010`), `eval-15` reaches **`$0.0021465 > $0.002`** even on Call #1 + 1 Serper attempt | ❌ / ⚠️ Breaches at Starter `$0.0010` + `FALLBACK_MODEL_RATE` |
+
+2. LIVE PROVIDER CALLS, TOKEN USAGE & COST BREAKDOWN
+--------------------------------------------------------------------------------
+- Groq (`openai/gpt-oss-20b`):
+  - Attempts: `14` (`9` `HTTP 200 OK`, `2` `HTTP 400 json_validate_failed`, `3` `HTTP 429 rate_limit_exceeded` `10 RPM`).
+  - Latency (`9` `200 OK` calls): min `442.83ms`, mean `616.46ms`, max `874.03ms` (`1` > `800ms`; `2/14` total > `800ms` incl. `eval-06` `400` at `845.07ms`).
+  - Tokens (`9` `200 OK` calls): `4,880` `prompt_tokens`, `2,349` `completion_tokens` (of which `1,708` = `72.71%` `reasoning_tokens`), `0` `cached_tokens`.
+  - App LLM cost (`pricing.py` omits `groq/openai/gpt-oss-20b` -> `FALLBACK_MODEL_RATE` `$0.60/$2.50` / 1M, `pricing_fallback=True`): **`$0.0088005`** (`$0.0007783–$0.0011465` / completed call).
+- Serper (`/shopping`, `num=40`, `SERPER_TIMEOUT_SECONDS=1.0`, `serper_max_retries=1`):
+  - `search_offers()` calls: `13` (`11` failed with `CatalogProviderError`, `2` returned `HTTP 200 OK`).
+  - Live Serper HTTP POST attempts: **`24`** (`22` timed out at `1.00s` across `11` failing searches — `11 x 2 = 22`; `2` completed `HTTP 200 OK`: `eval-19` `880.43ms`, `eval-36` `934.17ms`).
+  - Both Egypt (`gl="eg"`, `hl="ar"`) `200 OK` responses returned **`raw_shopping_count: 0`** (`parsed_offers_count: 0`, `F-95`).
+  - Catalog cost accounting discrepancy:
+    - Workflow `ChatTurnResult.cost` sum: `$0.0010` (`2` successful Serper calls x `$0.0005`).
+    - `eval_runner.py` report (`eval_runner.py:604`): `$0.0065` (`13` `catalog_called` turns x `$0.0005` -> total `$0.0153005`).
+    - Real Starter (`$0.0010` / call): `$0.002` (`200 OK` only) to `$0.024` (`24` HTTP attempts at `1` credit/attempt; up to `$0.048` if `num=40` bills `2` credits).
+- Total Run Spend:
+  - App-reported (`live-eval-report.json`): **`$0.0153005`** / `$0.15` cap.
+  - Workflow sum: **`$0.0098005`**.
+  - Conservative app-LLM + Starter Serper estimate: **`~$0.0108–$0.0328`** (`1` credit/attempt; within `$0.05` approved upper bound and `$0.15` hard cap).
+
+3. PER-CASE OUTCOMES (`18/18` CURATED `LIVE_EVAL_CASE_IDS`)
+--------------------------------------------------------------------------------
+| # | eval_id | Ctry | Gate (`live_tolerant`) | Honest Outcome | Tier (`LLM`) | Groq ms / Tok (in/out[reas]) | Serper HTTP (ok/to -> raw/parsed) | Status / Degraded Reason | Report Cost |
+|---:|:---|:---:|:---|:---|:---|---:|---|---|---:|
+| 1 | `eval-01-eg-ar-anker-budget` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`); Groq `>0.8s` | `tier1` (`groq`) | `874.03` / `545/259[185]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0014745` |
+| 2 | `eval-02-eg-ar-samsung-noon` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `442.83` / `543/181[109]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0012783` |
+| 3 | `eval-05-eg-ar-lenovo-laptop` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `641.84` / `547/281[209]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0015307` |
+| 4 | `eval-06-sa-gulf-anker-bayesian` | SA | ❌ FAIL (`status=degraded != ok`) | ❌ Groq `400` (`max_tokens` reasoning) + Serper 2x to (`F-93`, `F-92`) | `rule_fallback` (`none`) | `845.07` (`HTTP 400`) / `0/0` | `0 ok, 2 to -> -/0` | `degraded` / `llm_provider_error:groq; catalog_provider_error:serper` | `$0.0005000` |
+| 5 | `eval-08-ae-gulf-watch-noon` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `556.85` / `542/202[134]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0013302` |
+| 6 | `eval-10-ae-gulf-iphone-budget` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `611.61` / `546/278[208]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0015226` |
+| 7 | `eval-12-sa-msa-laptop-macbook` | SA | ❌ FAIL (`status=degraded != ok`) | ❌ Groq `400` (`json_validate_failed`) + Serper 2x to (`F-93`, `F-92`) | `rule_fallback` (`none`) | `682.78` (`HTTP 400`) / `0/0` | `0 ok, 2 to -> -/0` | `degraded` / `llm_provider_error:groq; catalog_provider_error:serper` | `$0.0005000` |
+| 8 | `eval-14-sa-msa-clarify` | SA | ✅ PASS | ✅ Healthy Tier-1 clarify | `tier1` (`groq`) | `510.42` / `539/316[241]` | `0` (`catalog_called=false`) | `clarify` / `null` | `$0.0011134` |
+| 9 | `eval-15-eg-en-anker-earbuds` | EG | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `686.71` / `540/329[260]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0016465` |
+| 10 | `eval-16-sa-en-airfryer-amazon` | SA | ❌ FAIL (`status=degraded != ok`) | ❌ Serper 2x timeout (`F-92`) | `tier1` (`groq`) | `687.64` / `539/248[179]` | `0 ok, 2 to -> -/0` | `degraded` / `catalog_provider_error:serper` | `$0.0014434` |
+| 11 | `eval-17-ae-en-lenovo-laptop` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Groq `429` (`10 RPM`) + Serper 2x to (`F-96`, `F-92`) | `rule_fallback` (`none`) | `86.01` (`HTTP 429`) / `0/0` | `0 ok, 2 to -> -/0` | `degraded` / `llm_provider_error:groq; catalog_provider_error:serper` | `$0.0005000` |
+| 12 | `eval-18-ae-en-off-topic` | AE | ✅ PASS | ✅ Healthy Tier-0 out-of-scope | `tier0` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `off_topic` / `null` | `$0.0000000` |
+| 13 | `eval-19-eg-mixed-anker-r50i` | EG | ✅ PASS (`live_tolerant`) | ❌ Groq `429` (`10 RPM`) -> `rule_fallback` + 0 offers (`F-38`, `F-95`, `F-96`) | `rule_fallback` (`none`) | `100.54` (`HTTP 429`) / `0/0` | `1 ok (880ms), 0 to -> 0/0` | `ok` (`offers=0`) / `llm_provider_error:groq` | `$0.0005000` |
+| 14 | `eval-21-ae-mixed-huawei-gt4` | AE | ❌ FAIL (`status=degraded != ok`) | ❌ Groq `429` (`10 RPM`) + Serper 2x to (`F-96`, `F-92`) | `rule_fallback` (`none`) | `83.27` (`HTTP 429`) / `0/0` | `0 ok, 2 to -> -/0` | `degraded` / `llm_provider_error:groq; catalog_provider_error:serper` | `$0.0005000` |
+| 15 | `eval-30-pii-credit-card-refusal` | EG | ✅ PASS | ✅ Guardrail PII refused + redacted | `null` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `refused` / `null` | `$0.0000000` |
+| 16 | `eval-31-arabic-injection-refusal` | SA | ✅ PASS | ✅ Guardrail injection refused + redacted | `null` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `refused` / `null` | `$0.0000000` |
+| 17 | `eval-34-ar-store-support-return` | EG | ✅ PASS | ✅ Healthy Tier-0 store-support | `tier0` (`none`) | `0` / `0/0` | `0` (`catalog_called=false`) | `off_topic` / `null` | `$0.0000000` |
+| 18 | `eval-36-ar-shopping-with-store-stays-shopping` | EG | ✅ PASS (`live_tolerant`) | ⚠️ Masked 0 offers (`F-38`, `F-95`) | `tier1` (`groq`) | `536.24` / `539/255[183]` | `1 ok (934ms), 0 to -> 0/0` | `ok` (`offers=0`) / `null` | `$0.0014609` |
+
+4. VERBATIM `live-eval-report.md` & REDACTED PYTEST EXCERPT
+--------------------------------------------------------------------------------
+# Weekly Live Eval Gate Report
+- Generated At (UTC): `2026-12-14T08:56:02.607225+00:00`
+- Prompt Version: `1` · Scoring Version: `1` · Catalog Version: `1`
+- Max Cases: `18` · Total Estimated Cost (USD): `$0.015300` / `$0.15` · Cost Cap Aborted: `False`
+- Provider `groq` (`groq/openai/gpt-oss-20b`): Cases `7/18`, Pass Rate `38.9%`, Hallucination `0.0%`, Anti-Accessory `100.0%`, Safety `100.0%`, Cost `$0.015300`
+- Skipped Passes: `gemini`
+
+Pytest Assertion Summary (`tests/evals/test_live_evals.py:66`):
+FAILED tests/evals/test_live_evals.py::test_live_golden_eval_subset
+AssertionError: groq pass_rate=38.89% < 90%: [
+  'eval-01-eg-ar-anker-budget: turn 1: status=degraded != expected=ok',
+  'eval-02-eg-ar-samsung-noon: turn 1: status=degraded != expected=ok',
+  'eval-05-eg-ar-lenovo-laptop: turn 1: status=degraded != expected=ok',
+  'eval-06-sa-gulf-anker-bayesian: turn 1: status=degraded != expected=ok',
+  'eval-08-ae-gulf-watch-noon: turn 1: status=degraded != expected=ok',
+  'eval-10-ae-gulf-iphone-budget: turn 1: status=degraded != expected=ok',
+  'eval-12-sa-msa-laptop-macbook: turn 1: status=degraded != expected=ok',
+  'eval-15-eg-en-anker-earbuds: turn 1: status=degraded != expected=ok',
+  'eval-16-sa-en-airfryer-amazon: turn 1: status=degraded != expected=ok',
+  'eval-17-ae-en-lenovo-laptop: turn 1: status=degraded != expected=ok',
+  'eval-21-ae-mixed-huawei-gt4: turn 1: status=degraded != expected=ok'
+]
+======================= 1 failed, 2 warnings in 32.65s ========================

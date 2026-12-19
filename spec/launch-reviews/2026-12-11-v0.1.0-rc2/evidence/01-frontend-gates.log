@@ -1,0 +1,145 @@
+================================================================================
+Launch Review — Step 1: Automated Quality Gates (FRONTEND)
+================================================================================
+Release Candidate : v0.1.0-rc2
+Commit (HEAD)     : 3d8b002 (verified before & after gates)
+Date (UTC)        : 2026-12-11
+Workspace         : d:\AI Projects\ai_for_e_commerce
+Shell             : Windows PowerShell 5.1 (invoking npm.cmd)
+Network / Secrets : 100% offline (zero live API calls, zero secrets printed)
+Tracked Tree      : Clean (zero tracked files modified by gates)
+
+--------------------------------------------------------------------------------
+SUMMARY METRICS
+--------------------------------------------------------------------------------
+| # | Command                                  | Exit Code | Status | Key Metrics / Notes |
+|---|------------------------------------------|-----------|--------|---------------------|
+| 1 | `npm.cmd --prefix frontend run lint`     | 0         | PASS   | ESLint (`eslint src tests`) — 0 errors, 0 warnings |
+| 2 | `npm.cmd --prefix frontend run typecheck`| 0         | PASS   | TypeScript (`tsc --noEmit`) — 0 errors |
+| 3 | `npm.cmd --prefix frontend test`         | 0         | PASS   | Vitest v3.2.7 — 9/9 test files passed, 55/55 tests passed (16.55s) |
+| 4 | `npm.cmd --prefix frontend run build`    | 0         | PASS   | Next.js 15.5.29 — compiled in 5.0s, lint/types OK, 4/4 static pages generated, 4 app routes built (`/`, `/_not-found`, `/api/health`, `/api/v1/[...path]`), First Load JS shared 103 kB (127 kB on `/`) |
+
+Overall Frontend Automated Gates Result: PASS (4/4 commands exited 0)
+
+================================================================================
+PRE-CHECK: GIT HEAD & WORKING TREE VERIFICATION
+================================================================================
+$ git rev-parse --short HEAD; git status --short
+3d8b002
+?? spec/launch-reviews/2026-12-11-v0.1.0-rc2/
+EXIT_CODE=0
+
+================================================================================
+COMMAND 1: npm.cmd --prefix frontend run lint
+================================================================================
+$ npm.cmd --prefix frontend run lint
+
+> commerce-ai-frontend@0.1.0 lint
+> eslint src tests
+
+EXIT_CODE=0
+
+================================================================================
+COMMAND 2: npm.cmd --prefix frontend run typecheck
+================================================================================
+$ npm.cmd --prefix frontend run typecheck
+
+> commerce-ai-frontend@0.1.0 typecheck
+> tsc --noEmit
+
+EXIT_CODE=0
+
+================================================================================
+COMMAND 3: npm.cmd --prefix frontend test
+================================================================================
+$ npm.cmd --prefix frontend test
+
+> commerce-ai-frontend@0.1.0 test
+> vitest run
+
+
+ RUN  v3.2.7 D:/AI Projects/ai_for_e_commerce/frontend
+
+ ✓ tests/unit/api.test.ts (7 tests) 109ms
+ ✓ tests/integration/proxy-routes.test.ts (8 tests) 225ms
+ ✓ tests/unit/feedback-buttons.test.tsx (2 tests) 486ms
+   ✓ FeedbackButtons & ChatThread gating (T1.9, T3.8) > renders accessible thumbs controls with zero free-text inputs and disables while pending  415ms
+ ✓ tests/unit/offer-card-and-banners.test.tsx (8 tests) 944ms
+   ✓ OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (unit) > OfferCard renders grounded price, Bayesian rating, value bar, store badge, and all 7 bilingual match reasons  362ms
+ ✓ tests/integration/app-shell.test.tsx (4 tests) 1963ms
+   ✓ AppShell & ShopSessionContext (integration) > ShopSessionProvider hydrates markets/health, isolates EG/SA/AE sessions, and preserves active session state on store/budget change  1272ms
+ ✓ tests/unit/storage-and-format.test.ts (5 tests) 68ms
+ ✓ tests/unit/sse-parser.test.ts (2 tests) 15ms
+ ✓ tests/integration/phase3-e2e.test.tsx (5 tests) 7618ms
+   ✓ Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips) > hydrates default Arabic RTL via real proxies, runs Chat search -> refine -> compare (0 catalog re-fetch, sourceMode=null), and toggles ar <-> en without reload  2208ms
+   ✓ Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips) > executes Zero-LLM Direct Search (0 LLM calls, min_rating, include_accessories), enforces < 3 partial & 0-offer degradation, and handles rankingResult === null && sourceMode === null  1781ms
+   ✓ Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips) > isolates EG/SA/AE sessions and localStorage, enforces REFUSE PII non-persistence (INV-09), and resets only the active market on New Chat  2332ms
+   ✓ Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips) > handles upstream 429 (Retry-After) and 503 backend_unreachable via real Route Handlers and recovers on Retry (INV-08)  548ms
+   ✓ Phase 3 end-to-end integration (PI.1 — offline Route Handler round-trips) > round-trips a mixed Arabic/English query through real Route Handlers with dir=auto bidi isolation  745ms
+ ✓ tests/integration/shopping-workspace.test.tsx (14 tests) 12802ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > default chat mode starter prompts, Shift+Enter newline, and Enter/Send update ChatThread (dir=auto), Top-3 grid, telemetry, and session storage  1467ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > ModeToggle switches to zero-LLM Direct Search (0 LLM calls) with min_rating/include_accessories and preserves existing chat thread  959ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > Compare Saved Offers requires an active Chat session with >= 2 offers and dispatches comparison chat turn cleanly  1083ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > inline budget and Direct Search query validation block invalid submissions with zero API calls  1818ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > in-flight guard blocks duplicate submits and aborts/ignores stale Chat & Direct Search responses on market switch or New Chat  1215ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > handles clarify, off_topic, refused (clearing composer without PII persistence), degraded + Retry, and generic_error  1836ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > renders partial < 3 offers without fake padding and clears stale offers on 0 results  831ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > displays 429 Retry-After and 503 outage banners in Chat & Direct Search and recovers via Retry action  732ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > handles mixed Arabic/English query with dir=auto bidi isolation across ChatThread, MessageComposer, and OfferCard  725ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > renders Feature 5.1 daily quota (429), session-expired (401 + Retry recovery), and spend_cap banners preserving cached Top-3 cards  535ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > renders progressive intent -> offers -> summary updates before done and ignores stale events after market switch (T2.11/T3.2)  671ms
+   ✓ ShoppingWorkspace & HomePage (integration & edge) > submits thumbs feedback, persists in localStorage, blocks double-clicks, and reverts with localized error on failure (T2.9, T3.9)  616ms
+
+ Test Files  9 passed (9)
+      Tests  55 passed (55)
+   Start at  15:15:56
+   Duration  16.55s (transform 2.02s, setup 3.42s, collect 7.20s, tests 24.23s, environment 11.85s, prepare 2.29s)
+
+EXIT_CODE=0
+
+================================================================================
+COMMAND 4: npm.cmd --prefix frontend run build
+================================================================================
+$ npm.cmd --prefix frontend run build
+
+> commerce-ai-frontend@0.1.0 build
+> next build
+
+   ▲ Next.js 15.5.29
+   - Environments: .env.local
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 5.0s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/4) ...
+   Generating static pages (1/4) 
+   Generating static pages (2/4) 
+   Generating static pages (3/4) 
+ ✓ Generating static pages (4/4)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    10.7 kB         127 kB
+├ ○ /_not-found                            993 B         104 kB
+├ ƒ /api/health                            127 B         103 kB
+└ ƒ /api/v1/[...path]                      127 B         103 kB
++ First Load JS shared by all             103 kB
+  ├ chunks/255-73938ce8a8eac1ad.js       46.6 kB
+  ├ chunks/4bd1b696-c023c6e3521b1417.js  54.2 kB
+  └ other shared chunks (total)          1.96 kB
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+
+EXIT_CODE=0
+
+================================================================================
+POST-CHECK: GIT HEAD & WORKING TREE VERIFICATION
+================================================================================
+$ git rev-parse --short HEAD; git status --short
+3d8b002
+?? spec/launch-reviews/2026-12-11-v0.1.0-rc2/
+EXIT_CODE=0
