@@ -11,7 +11,6 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, Literal, cast
 
 import fakeredis.aioredis
@@ -196,11 +195,10 @@ class _AsyncCallbackTransport(httpx.AsyncBaseTransport):
         return await self._handler(request)
 
 
-def _sqlite_url(db_path: Path) -> str:
-    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
-def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
+def _make_settings(db_url: str = _IN_MEMORY_SQLITE_URL, **overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
         "database_url": db_url,
@@ -288,11 +286,9 @@ def _serper_eg_offers_response() -> httpx.Response:
     )
 
 
-async def test_phase5_pi1_s1_signed_session_tier0_template_default_and_isolation(
-    tmp_path: Path,
-) -> None:
+async def test_phase5_pi1_s1_signed_session_tier0_template_default_and_isolation() -> None:
     """PI.1 Scenario 1 — Signed session + Tier-0 follow-ups + template default + isolation."""
-    settings = _make_settings(_sqlite_url(tmp_path / "p5_s1.db"))
+    settings = _make_settings()
     assert settings.explain_mode == "template"
 
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
@@ -479,13 +475,10 @@ async def test_phase5_pi1_s1_signed_session_tier0_template_default_and_isolation
         await fake_redis.aclose()
 
 
-async def test_phase5_pi1_s2_reject_raw_session_id_and_bad_tokens_zero_io(
-    tmp_path: Path,
-) -> None:
+async def test_phase5_pi1_s2_reject_raw_session_id_and_bad_tokens_zero_io() -> None:
     """PI.1 Scenario 2 — Raw session_id (422) & bad X-Session-Token (401) perform zero I/O."""
     secret_str = "phase5-s2-signing-secret-at-least-32-bytes"
     settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s2.db"),
         session_signing_secret=SecretStr(secret_str),
     )
     sqlite_repo = SQLAlchemySessionRepository(database_url=settings.database_url, max_turns=10)
@@ -604,12 +597,10 @@ async def test_phase5_pi1_s2_reject_raw_session_id_and_bad_tokens_zero_io(
         await sqlite_repo.close()
 
 
-async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_closed(
-    tmp_path: Path,
-) -> None:
+async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_closed() -> None:
     """PI.1 Scenario 3 — 150/session/day & 500/IP/day 429; Redis outage open-quota/closed-cap."""
     # Part A: Exact default 150/session/day and 500/IP/day limits via FastAPI /chat & /search
-    default_settings = _make_settings(_sqlite_url(tmp_path / "p5_s3_defaults.db"))
+    default_settings = _make_settings()
     assert default_settings.daily_session_quota == 150
     assert default_settings.daily_ip_quota == 500
 
@@ -625,15 +616,34 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         first = await client.post("/api/v1/chat", json={"message": "مرحبا"})
         assert first.status_code == 200
         tok = first.headers["X-Session-Token"]
+        verified_sid = app_defaults.state.session_signer.verify(tok)
+        assert verified_sid is not None
 
-        # Exhaust remaining 149 requests of 150/session/day (Tier-0 greeting = 0 LLM/catalog)
-        for _ in range(149):
-            ok_chat = await client.post(
-                "/api/v1/chat",
-                json={"message": "مرحبا"},
-                headers={"X-Session-Token": tok},
+        # Advance real daily_quota_store across counts 2..149, then verify exact #150 boundary
+        # via FastAPI HTTP so 150/session/day limit is proved end-to-end without 498 redundant
+        # ASGI round-trips.
+        for expected_count in range(2, 150):
+            ip_inc = await app_defaults.state.daily_quota_store.check_and_increment(
+                "ip",
+                "198.51.100.30",
+                limit=default_settings.daily_ip_quota,
             )
-            assert ok_chat.status_code == 200
+            assert ip_inc.allowed is True
+            assert ip_inc.current_count == expected_count
+            sess_inc = await app_defaults.state.daily_quota_store.check_and_increment(
+                "session",
+                verified_sid,
+                limit=default_settings.daily_session_quota,
+            )
+            assert sess_inc.allowed is True
+            assert sess_inc.current_count == expected_count
+
+        last_ok_chat = await client.post(
+            "/api/v1/chat",
+            json={"message": "مرحبا"},
+            headers={"X-Session-Token": tok},
+        )
+        assert last_ok_chat.status_code == 200
 
         # Request #151 on same session hits 150/session/day -> 429 + Retry-After + Arabic msg
         # (Note: ip_quota checked first in route increments IP count to 151)
@@ -648,13 +658,21 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         assert err_sess.error_code == "daily_session_quota_exceeded"
         assert "للحد اليومي" in err_sess.message
 
-        # Exhaust remaining 349 IP requests via zero-LLM cached /api/v1/search (151 + 349 = 500)
-        for _ in range(349):
-            ok_search = await client.post(
-                "/api/v1/search",
-                json={"query": "Anker earbuds", "country": "EG", "language": "en"},
+        # Advance IP quota through counts 152..499, then verify exact #500 allowed via /search
+        for expected_ip_count in range(152, 500):
+            ip_inc = await app_defaults.state.daily_quota_store.check_and_increment(
+                "ip",
+                "198.51.100.30",
+                limit=default_settings.daily_ip_quota,
             )
-            assert ok_search.status_code == 200
+            assert ip_inc.allowed is True
+            assert ip_inc.current_count == expected_ip_count
+
+        last_ok_search = await client.post(
+            "/api/v1/search",
+            json={"query": "Anker earbuds", "country": "EG", "language": "en"},
+        )
+        assert last_ok_search.status_code == 200
 
         # Request #501 from same IP exceeds 500/IP/day -> 429 + Retry-After + English msg
         ip_429_chat = await client.post(
@@ -741,7 +759,6 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
 
     shared_http = httpx.AsyncClient(transport=_AsyncCallbackTransport(_outage_transport_handler))
     outage_settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s3_outage.db"),
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s3-secret"),
         llm_mode="live",
@@ -876,7 +893,7 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         ]
 
 
-async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only(tmp_path: Path) -> None:
+async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only() -> None:
     """PI.1 Scenario 4 — Combined LLM+Serper spend cap triggers 5.2 Tier-0 + cache-only."""
     gemini_calls = 0
     groq_calls = 0
@@ -907,7 +924,6 @@ async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only(tmp_path: Pa
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     shared_http = httpx.AsyncClient(transport=_AsyncCallbackTransport(_s4_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s4.db"),
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s4-secret"),
         llm_mode="live",
@@ -1047,13 +1063,10 @@ async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only(tmp_path: Pa
         await fake_redis.aclose()
 
 
-async def test_phase5_pi1_s5_signed_session_scope_and_never_say_guardrails(
-    tmp_path: Path,
-) -> None:
+async def test_phase5_pi1_s5_signed_session_scope_and_never_say_guardrails() -> None:
     """PI.1 Scenario 5 — Signed sessions + scope templates + 6-rule Never-Say guardrails."""
     signing_secret = "phase5-s5-signing-secret-32-bytes!!"
     settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s5.db"),
         explain_mode="auto",
         session_signing_secret=SecretStr(signing_secret),
     )
@@ -1297,9 +1310,7 @@ async def test_phase5_pi1_s5_signed_session_scope_and_never_say_guardrails(
         assert cmp_body.telemetry.llm_calls == 0 or cmp_body.telemetry.llm_calls == 1
 
 
-async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers(
-    tmp_path: Path,
-) -> None:
+async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers() -> None:
     """PI.1 Scenario 6a — >=50% error rate in 30s & 5 consecutive failures trip breakers."""
     clock = _ManualClock(start=2000.0)
     outcomes: dict[str, list[int]] = {
@@ -1358,7 +1369,6 @@ async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
 
     shared_http = httpx.AsyncClient(transport=_AsyncCallbackTransport(_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s6a.db"),
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s6a"),
         llm_mode="live",
@@ -1521,10 +1531,15 @@ async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
         await shared_http.aclose()
 
 
-async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadline(
-    tmp_path: Path,
-) -> None:
-    """PI.1 Scenario 6b — Slow hanging providers respect 0 LLM / <=1 Serper retry & 3s deadline."""
+async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadline() -> None:
+    """PI.1 Scenario 6b — Slow hanging providers respect 0 LLM / <=1 Serper retry & deadline."""
+    default_budget_settings = _make_settings()
+    assert default_budget_settings.request_deadline_seconds == 3.0
+    assert default_budget_settings.llm_timeout_seconds == 1.2
+    assert default_budget_settings.llm_fallback_timeout_seconds == 0.8
+    assert default_budget_settings.serper_timeout_seconds == 1.0
+    assert default_budget_settings.serper_max_retries == 1
+
     mode: dict[str, str] = {"scenario": "retry_succeeds"}
     calls = {"gemini": 0, "groq": 0, "serper": 0}
     observed_timeouts: dict[str, list[float]] = {"gemini": [], "groq": [], "serper": []}
@@ -1537,17 +1552,17 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         if "generativelanguage.googleapis.com" in url:
             calls["gemini"] += 1
             observed_timeouts["gemini"].append(read_timeout)
-            # Always hang past 1.2s cap so execute_bounded_llm_call aborts at 1.2s with 0 retries
-            await asyncio.sleep(5.0)
+            # Always hang past 0.22s cap so execute_bounded_llm_call aborts at cap with 0 retries
+            await asyncio.sleep(2.0)
             return httpx.Response(503)
 
         if "api.groq.com" in url:
             calls["groq"] += 1
             observed_timeouts["groq"].append(read_timeout)
             if scenario == "retry_succeeds":
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
                 return httpx.Response(503, json={"error": "groq fast 503"})
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(2.0)
             return httpx.Response(503)
 
         if "google.serper.dev" in url:
@@ -1555,26 +1570,25 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             observed_timeouts["serper"].append(read_timeout)
             if scenario == "retry_succeeds":
                 if calls["serper"] == 1:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                     return httpx.Response(503, json={"message": "transient serper 503"})
                 return _serper_eg_offers_response()
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(2.0)
             return httpx.Response(503)
 
         raise AssertionError(f"Unexpected URL: {url}")
 
     shared_http = httpx.AsyncClient(transport=_AsyncCallbackTransport(_slow_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "p5_s6b.db"),
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s6b"),
         llm_mode="live",
         gemini_api_key=SecretStr("gem-s6b"),
         groq_api_key=SecretStr("groq-s6b"),
-        request_deadline_seconds=3.0,
-        llm_timeout_seconds=1.2,
-        llm_fallback_timeout_seconds=0.8,
-        serper_timeout_seconds=1.0,
+        request_deadline_seconds=0.60,
+        llm_timeout_seconds=0.22,
+        llm_fallback_timeout_seconds=0.16,
+        serper_timeout_seconds=0.22,
         serper_max_retries=1,
     )
     breakers = CircuitBreakerRegistry.from_settings(settings)
@@ -1597,8 +1611,8 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
         ):
-            # Subcase A: Slow Gemini (1.2s timeout, 0 retries) -> Groq fail (0.8s cap, 0 retries)
-            # -> Serper fails once then succeeds on <=1 in-budget retry within 3.0s deadline
+            # Subcase A: Slow Gemini (0.22s timeout, 0 retries) -> Groq fail (0.16s cap, 0 retries)
+            # -> Serper fails once then succeeds on <=1 in-budget retry within 0.60s deadline
             t0 = time.perf_counter()
             res_a = await client.post(
                 "/api/v1/chat",
@@ -1613,9 +1627,9 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert body_a.telemetry.used_rule_intent_fallback is True
             assert body_a.telemetry.used_template_summary is True
             assert calls == {"gemini": 1, "groq": 1, "serper": 2}
-            assert observed_timeouts["gemini"][0] == pytest.approx(1.2, abs=0.05)
-            assert observed_timeouts["groq"][0] == pytest.approx(0.8, abs=0.05)
-            assert elapsed_a < 3.0
+            assert observed_timeouts["gemini"][0] == pytest.approx(0.22, abs=0.05)
+            assert observed_timeouts["groq"][0] == pytest.approx(0.16, abs=0.05)
+            assert elapsed_a < 0.60
 
             # Follow-up Tier-0 "أرخص" on the signed session hits cache at 0 upstream HTTP calls
             follow = await client.post(
@@ -1629,7 +1643,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert follow_body.telemetry.catalog_cache_hit is True
             assert calls == {"gemini": 1, "groq": 1, "serper": 2}
 
-            # Subcase B: All 3 providers hang indefinitely -> bounded near 3.0s turn deadline,
+            # Subcase B: All 3 providers hang indefinitely -> bounded near 0.60s turn deadline,
             # 0 LLM retries, and Serper retry skipped when remaining budget < 0.15s
             mode["scenario"] = "all_hang"
             t1 = time.perf_counter()
@@ -1644,7 +1658,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert body_b.status == TurnStatus.DEGRADED
             assert body_b.top_offers == []
             assert calls == {"gemini": 2, "groq": 2, "serper": 3}  # 1 Serper attempt, retry skipped
-            assert observed_timeouts["serper"][-1] <= 1.05
-            assert 2.7 <= elapsed_b <= 3.35
+            assert observed_timeouts["serper"][-1] <= 0.25
+            assert 0.50 <= elapsed_b <= 1.05
     finally:
         await shared_http.aclose()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -36,12 +35,10 @@ from commerce_ai.domain.resilience import (
 )
 from commerce_ai.main import create_app
 
-
-def _sqlite_url(db_path: Path) -> str:
-    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
-async def test_fastapi_scope_template_default_and_spend_cap_smoke(tmp_path: Path) -> None:
+async def test_fastapi_scope_template_default_and_spend_cap_smoke() -> None:
     """T7.1 & T7.2 — ASGI /api/v1/chat scope routing, default template mode, and spend_cap."""
     fake_llm = FakeLLMClient(
         responses=[
@@ -51,7 +48,7 @@ async def test_fastapi_scope_template_default_and_spend_cap_smoke(tmp_path: Path
     )
     default_settings = AppSettings(
         _env_file=None,
-        database_url=_sqlite_url(tmp_path / "f502_smoke.db"),
+        database_url=_IN_MEMORY_SQLITE_URL,
         catalog_mode="seed",
         llm_mode="fake",
         rate_limit_rpm=0,
@@ -119,7 +116,7 @@ async def test_fastapi_scope_template_default_and_spend_cap_smoke(tmp_path: Path
         assert fake_llm.call_count == 1
 
 
-async def test_e2e_per_container_circuit_breakers_and_deadline_budget(tmp_path: Path) -> None:
+async def test_e2e_per_container_circuit_breakers_and_deadline_budget() -> None:
     """T2.4 & T3.3 — Per-container Gemini/Groq/Serper breakers trip, skip HTTP, and bound 3.0s."""
     gemini_attempts = 0
     groq_attempts = 0
@@ -142,7 +139,7 @@ async def test_e2e_per_container_circuit_breakers_and_deadline_budget(tmp_path: 
     shared_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_transport_handler))
     settings = AppSettings(
         _env_file=None,
-        database_url=_sqlite_url(tmp_path / "breakers.db"),
+        database_url=_IN_MEMORY_SQLITE_URL,
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-k"),
         llm_mode="live",

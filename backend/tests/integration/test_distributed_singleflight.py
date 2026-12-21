@@ -6,7 +6,6 @@ import asyncio
 import io
 import logging
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, cast
 
 import fakeredis.aioredis
@@ -557,7 +556,6 @@ async def test_t3_4_lock_release_error_logs_warning_and_returns_offers(
 
 
 async def test_t2_5_and_t7_2_main_lifespan_lock_wiring_and_lockfree_reads(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T2.5 & T7.2 — main.py lifespan wires redis/memory/disabled lock and keeps hits lock-free."""
@@ -565,7 +563,7 @@ async def test_t2_5_and_t7_2_main_lifespan_lock_wiring_and_lockfree_reads(
     log_stream = io.StringIO()
     mem_settings = AppSettings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'mem.db').as_posix()}",
+        database_url="sqlite+aiosqlite:///:memory:",
         catalog_mode="seed",
         llm_mode="fake",
         log_json=True,
@@ -583,7 +581,7 @@ async def test_t2_5_and_t7_2_main_lifespan_lock_wiring_and_lockfree_reads(
     # 2. Disabled lock
     dis_settings = AppSettings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'dis.db').as_posix()}",
+        database_url="sqlite+aiosqlite:///:memory:",
         catalog_mode="seed",
         llm_mode="fake",
         distributed_lock_enabled=False,
@@ -614,7 +612,7 @@ async def test_t2_5_and_t7_2_main_lifespan_lock_wiring_and_lockfree_reads(
 
     redis_settings = AppSettings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'redis.db').as_posix()}",
+        database_url="sqlite+aiosqlite:///:memory:",
         redis_url="redis://:secret@127.0.0.1:6379/0",
         catalog_mode="seed",
         llm_mode="fake",

@@ -9,9 +9,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import httpx
 import pytest
 from httpx import ASGITransport
+from redis.asyncio.connection import Connection as RedisAsyncConnection
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
@@ -64,6 +67,9 @@ class _CrashingCatalogProvider:
 
 def _sqlite_url(db_path: Path) -> str:
     return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
 def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
@@ -121,11 +127,11 @@ async def test_health_and_markets_endpoints(tmp_path: Path) -> None:
     assert db_file.exists()
 
 
-async def test_search_endpoint_miss_then_hit_zero_llm_under_300ms(tmp_path: Path) -> None:
+async def test_search_endpoint_miss_then_hit_zero_llm_under_300ms() -> None:
     """T2.2 & NFR1: POST /api/v1/search runs 0 LLM calls and hits cache in <= 300ms."""
     spy_llm = FakeLLMClient()
     app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "search.db")),
+        _make_settings(_IN_MEMORY_SQLITE_URL),
         llm_client=spy_llm,
     )
 
@@ -172,7 +178,7 @@ async def test_search_endpoint_miss_then_hit_zero_llm_under_300ms(tmp_path: Path
         assert spy_llm.call_count == 0
 
 
-async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path: Path) -> None:
+async def test_chat_endpoint_bilingual_multiturn_search_refine_compare() -> None:
     """T2.3: Bilingual multi-turn search -> refine -> compare over /api/v1/chat."""
     upstream = _CountingCatalogProvider(SeedCatalogProvider())
     cached_catalog = CachedCatalogProvider(
@@ -201,7 +207,7 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         ]
     )
     app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "chat_multiturn.db")),
+        _make_settings(_IN_MEMORY_SQLITE_URL),
         catalog_provider=cached_catalog,
         llm_client=fake_llm,
     )
@@ -287,9 +293,9 @@ async def test_chat_endpoint_bilingual_multiturn_search_refine_compare(tmp_path:
         assert upstream.calls == 2
 
 
-async def test_openapi_schema_contract_for_frontend_codegen(tmp_path: Path) -> None:
+async def test_openapi_schema_contract_for_frontend_codegen() -> None:
     """T2.4: /openapi.json emits OpenAPI 3.1 contract with methods, errors, and DTO schemas."""
-    app = create_app(_make_settings(_sqlite_url(tmp_path / "openapi.db")))
+    app = create_app(_make_settings(_IN_MEMORY_SQLITE_URL))
 
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app),
@@ -407,9 +413,9 @@ async def test_openapi_schema_contract_for_frontend_codegen(tmp_path: Path) -> N
         }
 
 
-async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
+async def test_chat_guardrail_refusal_vs_structural_422() -> None:
     """T3.1: Guardrail blocks -> 200 refused without mutating session; bad shapes -> 422."""
-    db_url = _sqlite_url(tmp_path / "guardrails_chat.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
     spy_llm = FakeLLMClient()
     app = create_app(
@@ -480,10 +486,10 @@ async def test_chat_guardrail_refusal_vs_structural_422(tmp_path: Path) -> None:
         await repo.close()
 
 
-async def test_catalog_outage_chat_degrades_and_search_returns_503(tmp_path: Path) -> None:
+async def test_catalog_outage_chat_degrades_and_search_returns_503() -> None:
     """T3.2: CatalogProviderError degrades /api/v1/chat to 200 degraded and /search to 503."""
     app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "outage.db")),
+        _make_settings(_IN_MEMORY_SQLITE_URL),
         catalog_provider=_FailingCatalogProvider(),
         llm_client=None,
     )
@@ -516,9 +522,9 @@ async def test_catalog_outage_chat_degrades_and_search_returns_503(tmp_path: Pat
         assert err.request_id == search_res.headers["X-Request-ID"]
 
 
-async def test_search_endpoint_422_validation_envelopes(tmp_path: Path) -> None:
+async def test_search_endpoint_422_validation_envelopes() -> None:
     """T3.3: Invalid SearchRequest payloads return unified 422 ErrorResponse envelopes."""
-    app = create_app(_make_settings(_sqlite_url(tmp_path / "search_422.db")))
+    app = create_app(_make_settings(_IN_MEMORY_SQLITE_URL))
 
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app),
@@ -546,12 +552,12 @@ async def test_search_endpoint_422_validation_envelopes(tmp_path: Path) -> None:
             assert err.request_id == res.headers["X-Request-ID"]
 
 
-async def test_http_rate_limiting_429_and_exemptions(tmp_path: Path) -> None:
+async def test_http_rate_limiting_429_and_exemptions() -> None:
     """T3.4: HTTP 429 rate limiting, trusted-proxy X-Forwarded-For safety, and exemptions."""
     # 1. Untrusted peer cannot bypass rate limit by rotating X-Forwarded-For.
     untrusted_app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "ratelimit_untrusted.db"),
+            _IN_MEMORY_SQLITE_URL,
             rate_limit_rpm=2,
             cors_allowed_origins=["http://localhost:3000"],
         )
@@ -587,7 +593,7 @@ async def test_http_rate_limiting_429_and_exemptions(tmp_path: Path) -> None:
     # 2. Trusted proxy walks X-Forwarded-For right-to-left and falls back safely.
     app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "ratelimit.db"),
+            _IN_MEMORY_SQLITE_URL,
             rate_limit_rpm=2,
             cors_allowed_origins=["http://localhost:3000"],
             trusted_proxy_cidrs=["198.51.100.20/32", "10.0.0.0/8"],
@@ -654,8 +660,21 @@ async def test_http_rate_limiting_429_and_exemptions(tmp_path: Path) -> None:
 
 async def test_lifespan_db_fallback_and_500_error_masking(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T3.5: Unreachable DB falls back cleanly in lifespan; unhandled 500 masks secrets/traces."""
+
+    async def _instant_pg_refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionRefusedError("Connect call failed ('127.0.0.1', 1)")
+
+    async def _instant_redis_refused(self: Any) -> None:
+        raise RedisConnectionError(
+            f"Error 10061 connecting to {self.host}:{self.port}. Connection refused."
+        )
+
+    monkeypatch.setattr(asyncpg, "connect", _instant_pg_refused)
+    monkeypatch.setattr(RedisAsyncConnection, "connect", _instant_redis_refused)
+
     caplog.set_level(logging.WARNING)
     settings = _make_settings(
         "postgresql+asyncpg://u:supersecret@127.0.0.1:1/db",
@@ -814,11 +833,10 @@ async def test_lifespan_db_fallback_and_500_error_masking(
 
 async def test_chat_endpoint_emits_structured_turn_log_and_uses_l2_response_cache(
     caplog: pytest.LogCaptureFixture,
-    tmp_path: Path,
 ) -> None:
     """T2.9 — /api/v1/chat emits one chat_turn_completed log and hits L2 via create_app."""
     settings = _make_settings(
-        f"sqlite+aiosqlite:///{tmp_path / 'chat_l2.db'}",
+        _IN_MEMORY_SQLITE_URL,
         explain_mode="template",
     )
     app = create_app(settings)

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,11 +19,13 @@ from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import ChatTurnResult, TurnAction, TurnStatus, TurnTelemetry
 from commerce_ai.main import create_app
 
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
-def _make_settings(db_path: Path, **overrides: Any) -> AppSettings:
+
+def _make_settings(**overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
-        "database_url": f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        "database_url": _IN_MEMORY_SQLITE_URL,
         "catalog_mode": "seed",
         "llm_mode": "fake",
         "explain_mode": "template",
@@ -59,11 +60,10 @@ def _parse_sse_frames(raw_sse: str) -> list[tuple[str, dict[str, Any]]]:
 
 
 async def test_chat_stream_sse_ordering_rest_equivalence_spend_and_log(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """T2.7/T2.9 — POST /api/v1/chat/stream emits 4 ordered UTF-8 events matching REST."""
-    settings = _make_settings(tmp_path / "stream_eq.db")
+    settings = _make_settings()
     app = create_app(settings)
     caplog.set_level(logging.INFO)
 
@@ -140,12 +140,10 @@ async def test_chat_stream_sse_ordering_rest_equivalence_spend_and_log(
 
 
 async def test_chat_stream_gate_parity_error_safety_and_disconnect_completion(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """T2.8/T3.3/T3.4 — Gate parity (401/422/429), sanitized error event, disconnect persistence."""
     settings = _make_settings(
-        tmp_path / "stream_gates.db",
         rate_limit_rpm=4,
         daily_session_quota=4,
         daily_ip_quota=10,
@@ -196,9 +194,7 @@ async def test_chat_stream_gate_parity_error_safety_and_disconnect_completion(
         assert ErrorResponse.model_validate(rpm_429.json()).error_code == "rate_limit_exceeded"
 
     # Separate app with higher RPM tests daily session quota parity.
-    quota_app = create_app(
-        _make_settings(tmp_path / "stream_quota.db", rate_limit_rpm=50, daily_session_quota=1)
-    )
+    quota_app = create_app(_make_settings(rate_limit_rpm=50, daily_session_quota=1))
     async with (
         quota_app.router.lifespan_context(quota_app),
         httpx.AsyncClient(transport=ASGITransport(app=quota_app), base_url="http://test") as client,
@@ -239,7 +235,7 @@ async def test_chat_stream_gate_parity_error_safety_and_disconnect_completion(
             raise RuntimeError("postgresql://admin:TopSecretDB@db:5432/prod Traceback frame")
 
     crash_app = create_app(
-        _make_settings(tmp_path / "stream_crash.db"),
+        _make_settings(),
         workflow=_CrashingMidStreamWorkflow(),  # type: ignore[arg-type]
     )
     async with (
@@ -304,7 +300,7 @@ async def test_chat_stream_gate_parity_error_safety_and_disconnect_completion(
             )
 
     disc_app = create_app(
-        _make_settings(tmp_path / "stream_disc.db"),
+        _make_settings(),
         session_repository=session_store,
         workflow=_SlowDisconnectWorkflow(),  # type: ignore[arg-type]
     )

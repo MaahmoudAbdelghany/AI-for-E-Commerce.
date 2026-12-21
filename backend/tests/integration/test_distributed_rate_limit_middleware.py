@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import logging
-from pathlib import Path
 from typing import Any, cast
 
 import fakeredis.aioredis
@@ -40,11 +39,10 @@ class _FakeClock:
         self.now += seconds
 
 
-def _sqlite_url(db_path: Path) -> str:
-    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
-def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
+def _make_settings(db_url: str = _IN_MEMORY_SQLITE_URL, **overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
         "database_url": db_url,
@@ -70,7 +68,7 @@ def _restore_logging_handlers() -> None:
     ]
 
 
-async def test_multi_instance_fastapi_distributed_rate_limiting(tmp_path: Path) -> None:
+async def test_multi_instance_fastapi_distributed_rate_limiting() -> None:
     """T2.1 — Two independent create_app() instances sharing FakeRedis enforce a global 3 RPM."""
     clock = _FakeClock(initial=1_700_000_000.0)
     shared_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
@@ -89,11 +87,11 @@ async def test_multi_instance_fastapi_distributed_rate_limiting(tmp_path: Path) 
         )
 
         app_1 = create_app(
-            _make_settings(_sqlite_url(tmp_path / "inst1.db"), rate_limit_rpm=3),
+            _make_settings(rate_limit_rpm=3),
             rate_limiter=limiter_1,
         )
         app_2 = create_app(
-            _make_settings(_sqlite_url(tmp_path / "inst2.db"), rate_limit_rpm=3),
+            _make_settings(rate_limit_rpm=3),
             rate_limiter=limiter_2,
         )
 
@@ -163,7 +161,6 @@ async def test_multi_instance_fastapi_distributed_rate_limiting(tmp_path: Path) 
 
 
 async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T2.2 — Lifespan startup fallback, structured JSON log, mid-flight outage, and aclose."""
@@ -195,7 +192,6 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
     )
 
     fallback_settings = _make_settings(
-        _sqlite_url(tmp_path / "fallback.db"),
         redis_url=secret_url,
         rate_limit_rpm=2,
         spend_cap_enabled=False,
@@ -238,7 +234,6 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
 
         # 1b. Syntactically invalid REDIS_URL falls back cleanly to plain SlidingWindowRateLimiter.
         malformed_settings = _make_settings(
-            _sqlite_url(tmp_path / "malformed.db"),
             redis_url=f"redis://default:{secret_pw}@127.0.0.1:badport/0",
             rate_limit_rpm=2,
         )
@@ -295,7 +290,6 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
         )
 
         healthy_settings = _make_settings(
-            _sqlite_url(tmp_path / "owned_redis.db"),
             redis_url="redis://localhost:6379/0",
             rate_limit_rpm=2,
         )
@@ -362,7 +356,6 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
             clock=midflight_clock,
         )
         midflight_settings = _make_settings(
-            _sqlite_url(tmp_path / "midflight.db"),
             rate_limit_rpm=2,
         )
         midflight_app = create_app(midflight_settings, rate_limiter=injected_limiter)
@@ -401,7 +394,7 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
         _restore_logging_handlers()
 
 
-async def test_health_response_schema_invariance(tmp_path: Path) -> None:
+async def test_health_response_schema_invariance() -> None:
     """T2.3 — GET /health returns exact Phase 2/3 HealthResponse keys with zero schema drift."""
     expected_keys = {
         "status",
@@ -416,7 +409,7 @@ async def test_health_response_schema_invariance(tmp_path: Path) -> None:
     try:
         limiter = RedisSlidingWindowRateLimiter(client=shared_redis, limit_rpm=5)
         app = create_app(
-            _make_settings(_sqlite_url(tmp_path / "health_schema.db"), rate_limit_rpm=5),
+            _make_settings(rate_limit_rpm=5),
             rate_limiter=limiter,
         )
         async with (

@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+import asyncpg
 import fakeredis.aioredis
 import httpx
 import pytest
@@ -194,6 +195,9 @@ def _sqlite_url(db_path: Path) -> str:
     return f"sqlite+aiosqlite:///{db_path.as_posix()}"
 
 
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
+
+
 def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
@@ -218,7 +222,6 @@ def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
 )
 @pytest.mark.parametrize("language", ["ar", "en"])
 async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
-    tmp_path: Path,
     country: CountryCode,
     expected_currency: CurrencyCode,
     budget_cap: Decimal,
@@ -226,8 +229,7 @@ async def test_e2e_multiturn_bilingual_chat_markets_fakeredis_and_sqlite(
     language: Literal["ar", "en"],
 ) -> None:
     """PI.1: Multi-turn ar/en search -> cached refine -> 0-catalog COMPARE (EG/SA/AE)."""
-    db_path = tmp_path / f"chat_{country.value.lower()}_{language}.db"
-    db_url = _sqlite_url(db_path)
+    db_url = _IN_MEMORY_SQLITE_URL
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     cache_store = RedisCacheStore(client=fake_redis)
     upstream = _CountingCatalogProvider(SeedCatalogProvider())
@@ -474,7 +476,7 @@ async def test_e2e_separate_lifecycles_sqlite_persistence_and_native_wiring(
     assert len(redis_instances) == 2
 
     # Native llm_mode="fake" wiring without overrides also boots and serves cleanly.
-    fake_wired_app = create_app(_make_settings(_sqlite_url(tmp_path / "native_fake.db")))
+    fake_wired_app = create_app(_make_settings(_IN_MEMORY_SQLITE_URL))
     async with (
         fake_wired_app.router.lifespan_context(fake_wired_app),
         httpx.AsyncClient(
@@ -491,7 +493,6 @@ async def test_e2e_separate_lifecycles_sqlite_persistence_and_native_wiring(
 
 
 async def test_e2e_model_router_failover_degradation_and_non_search_actions(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """PI.1: ModelRouterLLMClient MockTransport failover, outage fallback, and CLARIFY/OFF_TOPIC."""
@@ -545,7 +546,7 @@ async def test_e2e_model_router_failover_degradation_and_non_search_actions(
         ),
     )
 
-    db_url = _sqlite_url(tmp_path / "router_e2e.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     app = create_app(
         _make_settings(db_url, llm_mode="live", gemini_api_key=SecretStr(gemini_secret)),
         llm_client=router_client,
@@ -637,12 +638,11 @@ async def test_e2e_model_router_failover_degradation_and_non_search_actions(
 
 
 async def test_e2e_guardrail_rejection_zero_db_zero_llm_calls(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """PI.1 & INV-09: Guardrail blocks injection/PII at 0 DB calls, 0 LLM calls, 0 catalog calls."""
     caplog.set_level(logging.WARNING)
-    db_url = _sqlite_url(tmp_path / "guardrail_zero_io.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     sqlite_repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
     spy_repo = _SpySessionRepository(sqlite_repo)
     spy_llm = FakeLLMClient()
@@ -741,7 +741,6 @@ async def test_e2e_guardrail_rejection_zero_db_zero_llm_calls(
 
 
 async def test_e2e_search_zero_llm_markets_health_and_catalog_outage(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PI.1: 0-LLM /search across EG/SA/AE, /markets, /health (0 secrets), and 503 outage."""
@@ -760,7 +759,7 @@ async def test_e2e_search_zero_llm_markets_health_and_catalog_outage(
         ttl_seconds=900,
     )
     settings = _make_settings(
-        _sqlite_url(tmp_path / "search_markets_health.db"),
+        _IN_MEMORY_SQLITE_URL,
         serper_api_key=SecretStr("serper-topsecret-001"),
         gemini_api_key=SecretStr("AIzaTopSecret002"),
         groq_api_key=SecretStr("gsk_TopSecret003"),
@@ -854,7 +853,7 @@ async def test_e2e_search_zero_llm_markets_health_and_catalog_outage(
 
     # Verify CatalogProviderError produces 503 ErrorResponse on /search and 200 degraded on /chat.
     outage_app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "outage_e2e.db")),
+        _make_settings(_IN_MEMORY_SQLITE_URL),
         catalog_provider=_FailingCatalogProvider(
             provider="serper",
             retriable=True,
@@ -892,11 +891,11 @@ async def test_e2e_search_zero_llm_markets_health_and_catalog_outage(
         assert chat_body.telemetry.degraded_reason == "catalog_provider_error:serper"
 
 
-async def test_e2e_middleware_cors_request_id_422_and_429_rate_limiting(tmp_path: Path) -> None:
+async def test_e2e_middleware_cors_request_id_422_and_429_rate_limiting() -> None:
     """PI.1: X-Request-ID propagation/UUID4 fallback, CORS headers, 422, and 429 + Retry-After."""
     app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "middleware_e2e.db"),
+            _IN_MEMORY_SQLITE_URL,
             cors_allowed_origins=["http://localhost:3000"],
             rate_limit_rpm=3,
             trusted_proxy_cidrs=["198.51.100.1/32"],
@@ -998,14 +997,14 @@ async def test_e2e_middleware_cors_request_id_422_and_429_rate_limiting(tmp_path
         ).status_code == 200
 
 
-async def test_e2e_single_flight_cache_deduplication_and_error_recovery(tmp_path: Path) -> None:
+async def test_e2e_single_flight_cache_deduplication_and_error_recovery() -> None:
     """PI.1: Concurrent cold misses coalesce into 1 upstream call; failures recover cleanly."""
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     cache_store = _CacheGetBarrier(RedisCacheStore(client=fake_redis), expected_gets=3)
     slow_upstream = _SlowGateCatalogProvider(SeedCatalogProvider(), fail_on_first_call=False)
     cached_catalog = CachedCatalogProvider(slow_upstream, cache_store, ttl_seconds=900)
     app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "singleflight.db"), llm_mode="auto"),
+        _make_settings(_IN_MEMORY_SQLITE_URL, llm_mode="auto"),
         catalog_provider=cached_catalog,
         llm_client=None,
     )
@@ -1073,7 +1072,7 @@ async def test_e2e_single_flight_cache_deduplication_and_error_recovery(tmp_path
     flaky_cache = _CacheGetBarrier(InMemoryTTLCache(), expected_gets=3)
     flaky_cached = CachedCatalogProvider(flaky_slow, flaky_cache, ttl_seconds=60)
     flaky_app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "singleflight_err.db")),
+        _make_settings(_IN_MEMORY_SQLITE_URL),
         catalog_provider=flaky_cached,
         llm_client=None,
     )
@@ -1114,10 +1113,15 @@ async def test_e2e_single_flight_cache_deduplication_and_error_recovery(tmp_path
 
 
 async def test_e2e_sqlalchemy_fallback_startup_and_midflight_across_requests(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PI.1 & INV-08: Startup and mid-flight DB failures fall back to InMemorySessionStore."""
+
+    async def _instant_pg_refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionRefusedError("Connect call failed ('127.0.0.1', 1)")
+
+    monkeypatch.setattr(asyncpg, "connect", _instant_pg_refused)
     caplog.set_level(logging.WARNING)
 
     # Part A: Startup DB unreachable -> lifespan degrades cleanly and serves multi-turn sessions.
@@ -1163,7 +1167,7 @@ async def test_e2e_sqlalchemy_fallback_startup_and_midflight_across_requests(
         assert b2.top_offers == b1.top_offers
 
     # Part B: Mid-lifecycle SQLite failure -> ResilientSessionRepository fails over seamlessly.
-    db_url = _sqlite_url(tmp_path / "midflight_fallback.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     primary_repo = _MidflightFailingSQLiteRepo(database_url=db_url, max_turns=10)
     resilient_repo: SessionRepository = ResilientSessionRepository(
         primary=primary_repo,

@@ -6,7 +6,6 @@ import io
 import json
 import logging
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,12 +32,10 @@ from commerce_ai.domain.models import (
 )
 from commerce_ai.main import create_app
 
-
-def _sqlite_url(db_path: Path) -> str:
-    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
-def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
+def _make_settings(db_url: str = _IN_MEMORY_SQLITE_URL, **overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
         "database_url": db_url,
@@ -54,9 +51,7 @@ def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
     return AppSettings(**defaults)
 
 
-async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
-    tmp_path: Path,
-) -> None:
+async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search() -> None:
     """T2.1 — End-to-end /chat and /search emit correlated Langfuse trace/generation/span."""
     ingested_batches: list[dict[str, Any]] = []
 
@@ -67,7 +62,6 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
 
     lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_langfuse_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "obs_e2e.db"),
         langfuse_public_key=SecretStr("pk-lf-int-001"),
         langfuse_secret_key=SecretStr("sk-lf-int-002"),
         langfuse_host="https://langfuse.test",
@@ -166,7 +160,7 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
         ]
 
 
-async def test_middleware_json_logging_and_refused_pii_redaction(tmp_path: Path) -> None:
+async def test_middleware_json_logging_and_refused_pii_redaction() -> None:
     """T2.2 — RequestIDMiddleware JSON completion logs & REFUSED PII redaction (INV-09)."""
     ingested_batches: list[dict[str, Any]] = []
 
@@ -176,7 +170,6 @@ async def test_middleware_json_logging_and_refused_pii_redaction(tmp_path: Path)
 
     lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_langfuse_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "logging_refused.db"),
         langfuse_public_key=SecretStr("pk-lf-refuse-01"),
         langfuse_secret_key=SecretStr("sk-lf-refuse-02"),
         log_json=True,
@@ -325,9 +318,7 @@ def test_public_rest_schemas_unchanged_contract() -> None:
         )
 
 
-async def test_adversarial_llm_prose_triggers_template_fallback_and_traces(
-    tmp_path: Path,
-) -> None:
+async def test_adversarial_llm_prose_triggers_template_fallback_and_traces() -> None:
     """T2.4 — Adversarial Call #2 URL/price & Call #1 CLARIFY leaks fall back to templates."""
     ingested_batches: list[dict[str, Any]] = []
 
@@ -337,7 +328,6 @@ async def test_adversarial_llm_prose_triggers_template_fallback_and_traces(
 
     lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_langfuse_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "adversarial_guard.db"),
         explain_mode="llm",
         langfuse_public_key=SecretStr("pk-lf-adv-01"),
         langfuse_secret_key=SecretStr("sk-lf-adv-02"),
@@ -425,7 +415,6 @@ async def test_adversarial_llm_prose_triggers_template_fallback_and_traces(
 
 
 async def test_langfuse_outage_does_not_fail_chat_or_search(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """T3.1 — Langfuse ConnectTimeout / 500 during FastAPI requests never fails HTTP 200."""
@@ -438,7 +427,6 @@ async def test_langfuse_outage_does_not_fail_chat_or_search(
 
     lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_failing_handler))
     settings = _make_settings(
-        _sqlite_url(tmp_path / "lf_outage_e2e.db"),
         langfuse_public_key=SecretStr(pub),
         langfuse_secret_key=SecretStr(sec),
     )

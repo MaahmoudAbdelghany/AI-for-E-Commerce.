@@ -6,7 +6,6 @@ import io
 import json
 import logging
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -135,10 +134,13 @@ class _BrokenReadCacheStore(InMemoryTTLCache):
         raise CacheStoreError("redis://:secretpw@redis:6379/0 read outage")
 
 
-def _make_settings(db_path: Path, **overrides: Any) -> AppSettings:
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
+
+
+def _make_settings(**overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
-        "database_url": f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        "database_url": _IN_MEMORY_SQLITE_URL,
         "catalog_mode": "seed",
         "llm_mode": "fake",
         "explain_mode": "template",
@@ -159,7 +161,7 @@ def _cleanup_managed_loggers() -> None:
     ]
 
 
-async def test_feedback_chat_stream_roundtrip_latest_wins_and_langfuse(tmp_path: Path) -> None:
+async def test_feedback_chat_stream_roundtrip_latest_wins_and_langfuse() -> None:
     """T2.1, T2.2, T7.3 — /chat and /chat/stream bind request_id; latest rating wins."""
     ingested: list[dict[str, Any]] = []
 
@@ -169,7 +171,6 @@ async def test_feedback_chat_stream_roundtrip_latest_wins_and_langfuse(tmp_path:
 
     lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_lf_handler))
     settings = _make_settings(
-        tmp_path / "fb_roundtrip.db",
         langfuse_public_key=SecretStr("pk-lf-fb-e2e"),
         langfuse_secret_key=SecretStr("sk-lf-fb-e2e"),
     )
@@ -270,10 +271,10 @@ async def test_feedback_chat_stream_roundtrip_latest_wins_and_langfuse(tmp_path:
         _cleanup_managed_loggers()
 
 
-async def test_feedback_first_writer_wins_and_404_byte_identical(tmp_path: Path) -> None:
+async def test_feedback_first_writer_wins_and_404_byte_identical() -> None:
     """T2.3, T2.4, T3.6 — First-writer-wins & identical 404 for unknown/expired/foreign."""
     clock = _ManualClock(5000.0)
-    settings = _make_settings(tmp_path / "fb_404.db", feedback_binding_ttl_seconds=60)
+    settings = _make_settings(feedback_binding_ttl_seconds=60)
     tracer = _SpyTracer()
     app = create_app(settings, telemetry_tracer=tracer)
     manual_cache = InMemoryTTLCache(clock=clock)
@@ -370,10 +371,9 @@ async def test_feedback_first_writer_wins_and_404_byte_identical(tmp_path: Path)
         _cleanup_managed_loggers()
 
 
-async def test_feedback_quota_spend_independence_and_rpm_limit(tmp_path: Path) -> None:
+async def test_feedback_quota_spend_independence_and_rpm_limit() -> None:
     """T2.5 & T2.6 — Feedback bypasses daily quotas/spend cap while obeying per-IP RPM."""
     settings = _make_settings(
-        tmp_path / "fb_quota_rpm.db",
         rate_limit_rpm=3,
         daily_session_quota=1,
         daily_ip_quota=1,
@@ -439,12 +439,9 @@ async def test_feedback_quota_spend_independence_and_rpm_limit(tmp_path: Path) -
         assert ErrorResponse.model_validate(fb_429.json()).error_code == "rate_limit_exceeded"
 
 
-async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search(
-    tmp_path: Path,
-) -> None:
+async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search() -> None:
     """T2.7 — /chat, /chat/stream, and /search emit standardized chat_turn_completed + spend."""
     settings = _make_settings(
-        tmp_path / "std_logs.db",
         catalog_mode="seed",
         llm_mode="live",
         gemini_api_key=SecretStr("AIzaFakeUnitTestKey123456"),
@@ -575,11 +572,10 @@ async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search(
 
 
 async def test_feedback_error_edges_401_422_503_outages_fallback_and_openapi(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """T3.1-T3.5, T3.7, T7.1 — 401/422/503, binding/tracer resilience, None cache, OpenAPI."""
-    settings = _make_settings(tmp_path / "fb_edges.db")
+    settings = _make_settings()
     caplog.set_level(logging.WARNING)
 
     # Custom catalog_provider leaves app.state.cache_store=None -> uses app.state.feedback_store.
@@ -690,7 +686,6 @@ async def test_feedback_error_edges_401_422_503_outages_fallback_and_openapi(
         transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="boom sk-lf-secret"))
     )
     lf_settings = _make_settings(
-        tmp_path / "fb_lf_500.db",
         langfuse_public_key=SecretStr("pk-lf-fail"),
         langfuse_secret_key=SecretStr("sk-lf-secret"),
     )

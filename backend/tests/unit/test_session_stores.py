@@ -5,7 +5,9 @@ import logging
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import asyncpg
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -328,8 +330,14 @@ async def test_sqlalchemy_error_redacts_credentials(
 async def test_session_factory_fallback_on_init_and_runtime_errors(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T3.3 (part 2) — ResilientSessionRepository falls back on bad URL, init, or runtime I/O."""
+
+    async def _instant_pg_refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionRefusedError("Connect call failed ('127.0.0.1', 5999)")
+
+    monkeypatch.setattr(asyncpg, "connect", _instant_pg_refused)
     caplog.set_level(logging.WARNING)
 
     # 1. Defensively handle bypassed/mocked settings with empty or unsupported URL.

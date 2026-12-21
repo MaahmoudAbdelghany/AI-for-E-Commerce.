@@ -9,7 +9,6 @@ import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import fakeredis.aioredis
@@ -147,10 +146,13 @@ class _RecordingTracer:
         return None
 
 
-def _make_settings(db_path: Path, **overrides: Any) -> AppSettings:
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
+
+
+def _make_settings(**overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
-        "database_url": f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        "database_url": _IN_MEMORY_SQLITE_URL,
         "catalog_mode": "seed",
         "llm_mode": "fake",
         "explain_mode": "template",
@@ -212,7 +214,6 @@ async def _post_chat_stream(
 
 
 async def test_phase6_pi1_stream_l2_hit_zero_spend_and_feedback_ownership(
-    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -234,7 +235,7 @@ async def test_phase6_pi1_stream_l2_hit_zero_spend_and_feedback_ownership(
     llm = FakeLLMClient(responses=[intent_json, intent_json])
     spy_spend = _SpySpendLedger(InMemorySpendLedger())
     tracer = _RecordingTracer()
-    settings = _make_settings(tmp_path / "p6_pi1_stream_l2_fb.db")
+    settings = _make_settings()
     app = create_app(
         settings,
         llm_client=llm,
@@ -448,7 +449,6 @@ async def test_phase6_pi1_stream_l2_hit_zero_spend_and_feedback_ownership(
 
 
 async def test_phase6_pi1_sale_mode_ttl_600s_for_l1_and_l2_with_fetched_at(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PI.1 #5 — sale_mode=True sets 600 s L1/L2 TTL and stamps UTC fetched_at."""
@@ -467,7 +467,6 @@ async def test_phase6_pi1_sale_mode_ttl_600s_for_l1_and_l2_with_fetched_at(
         '"country": "EG", "store": "both", "is_new_product": true, "language": "en"}'
     )
     settings = _make_settings(
-        tmp_path / "p6_pi1_sale_mode.db",
         sale_mode=True,
     )
     assert settings.cache_ttl_seconds == 1800

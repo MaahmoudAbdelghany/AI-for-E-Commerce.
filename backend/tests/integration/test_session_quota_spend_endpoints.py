@@ -6,7 +6,6 @@ import io
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, cast
 
 import fakeredis.aioredis
@@ -57,11 +56,10 @@ class _SpyLiveCatalogProvider:
         return res.model_copy(update={"source_mode": CatalogSourceMode.LIVE, "cache_hit": False})
 
 
-def _sqlite_url(db_path: Path) -> str:
-    return f"sqlite+aiosqlite:///{db_path.as_posix()}"
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
 
 
-def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
+def _make_settings(db_url: str = _IN_MEMORY_SQLITE_URL, **overrides: Any) -> AppSettings:
     defaults: dict[str, Any] = {
         "_env_file": None,
         "database_url": db_url,
@@ -75,7 +73,7 @@ def _make_settings(db_url: str, **overrides: Any) -> AppSettings:
     return AppSettings(**defaults)
 
 
-async def test_signed_session_mint_multiturn_and_reject_invalid_tokens(tmp_path: Path) -> None:
+async def test_signed_session_mint_multiturn_and_reject_invalid_tokens() -> None:
     """T2.1 & T3.1 — Mint X-Session-Token, persist multi-turn state, reject bad tokens/raw IDs."""
     secret_val = "integration-test-signing-key-32-bytes!!"
     llm = FakeLLMClient(
@@ -90,7 +88,7 @@ async def test_signed_session_mint_multiturn_and_reject_invalid_tokens(tmp_path:
         ]
     )
     app = create_app(
-        _make_settings(_sqlite_url(tmp_path / "sessions.db")),
+        _make_settings(),
         llm_client=llm,
     )
 
@@ -158,12 +156,11 @@ async def test_signed_session_mint_multiturn_and_reject_invalid_tokens(tmp_path:
         assert llm.call_count == calls_before_401
 
 
-async def test_daily_session_and_ip_quotas_429_and_redis_fail_open(tmp_path: Path) -> None:
+async def test_daily_session_and_ip_quotas_429_and_redis_fail_open() -> None:
     """T2.2 & T3.2 — Daily session/IP quotas return 429 + Retry-After; Redis down fails open."""
     # Part A: Session quota (2/day) vs IP quota (4/day) across /chat and /search
     app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "quotas.db"),
             daily_session_quota=2,
             daily_ip_quota=4,
         ),
@@ -249,7 +246,6 @@ async def test_daily_session_and_ip_quotas_429_and_redis_fail_open(tmp_path: Pat
     )
     outage_app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "quota_outage.db"),
             daily_ip_quota=2,
             daily_session_quota=10,
         ),
@@ -282,7 +278,7 @@ async def test_daily_session_and_ip_quotas_429_and_redis_fail_open(tmp_path: Pat
         await fake_redis.aclose()
 
 
-async def test_spend_cap_triggers_degraded_mode_cache_hit_and_miss(tmp_path: Path) -> None:
+async def test_spend_cap_triggers_degraded_mode_cache_hit_and_miss() -> None:
     """T2.3 & T3.4 — Combined LLM + Serper spend cap enforces 0 LLM/Serper calls & 503 miss."""
     upstream = _SpyLiveCatalogProvider(SeedCatalogProvider())
     cached_catalog = CachedCatalogProvider(
@@ -314,7 +310,6 @@ async def test_spend_cap_triggers_degraded_mode_cache_hit_and_miss(tmp_path: Pat
     # = $0.001040 -> set cap to $0.0010 so 1st turn breaches cap for all subsequent requests.
     app = create_app(
         _make_settings(
-            _sqlite_url(tmp_path / "spend_cap.db"),
             daily_spend_cap_usd=Decimal("0.0010"),
             serper_cost_per_call_usd=Decimal("0.0005"),
         ),
@@ -389,7 +384,7 @@ async def test_spend_cap_triggers_degraded_mode_cache_hit_and_miss(tmp_path: Pat
         assert llm.call_count == 2
 
 
-async def test_spend_ledger_redis_outage_fails_closed_with_alert_log(tmp_path: Path) -> None:
+async def test_spend_ledger_redis_outage_fails_closed_with_alert_log() -> None:
     """T3.3 — Mid-flight Redis outage on spend ledger fails closed + logs scrubbed ERROR."""
     secret_pw = "spend-outage-secret-pw"
     secret_url = f"redis://default:{secret_pw}@127.0.0.1:6379/0"
@@ -427,7 +422,6 @@ async def test_spend_ledger_redis_outage_fails_closed_with_alert_log(tmp_path: P
         ]
     )
     settings = _make_settings(
-        _sqlite_url(tmp_path / "spend_outage.db"),
         daily_spend_cap_usd=Decimal("40.00"),
         log_json=True,
     )
