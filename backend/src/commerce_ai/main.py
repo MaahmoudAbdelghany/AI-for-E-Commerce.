@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import structlog
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
@@ -34,7 +35,11 @@ from commerce_ai.api.errors import register_exception_handlers, scrub_error_text
 from commerce_ai.api.middleware import SlidingWindowRateLimiter, configure_middleware
 from commerce_ai.api.routes import router as api_router
 from commerce_ai.api.session_tokens import SessionTokenSigner
-from commerce_ai.config.settings import AppSettings
+from commerce_ai.config.settings import (
+    AppSettings,
+    collect_env_secrets,
+    scrub_sensitive_text,
+)
 from commerce_ai.domain.errors import SessionStoreError
 from commerce_ai.domain.ports import (
     CacheStore,
@@ -332,7 +337,21 @@ def create_app(
     distributed_lock: DistributedLock | None = None,
 ) -> FastAPI:
     """Create and configure the versioned FastAPI service with optional injected adapters."""
-    resolved_settings = settings if settings is not None else AppSettings()
+    if settings is not None:
+        resolved_settings = settings
+    else:
+        try:
+            resolved_settings = AppSettings()
+        except (ValidationError, ValueError) as exc:
+            safe_message = (
+                scrub_sensitive_text(
+                    str(exc),
+                    extra_secrets=collect_env_secrets(),
+                    strip_traceback=True,
+                )
+                or "Invalid application configuration."
+            )
+            raise ValueError(f"Invalid application configuration: {safe_message}") from None
     configure_logging(resolved_settings)
     resolved_circuit_breakers = (
         circuit_breakers

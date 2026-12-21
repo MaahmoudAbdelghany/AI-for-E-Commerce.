@@ -1,7 +1,9 @@
 """Typed runtime configuration loaded safely via pydantic-settings."""
 
+import base64
 import ipaddress
 import json
+import os
 import re
 from collections.abc import Iterator
 from decimal import Decimal
@@ -22,23 +24,73 @@ from commerce_ai.config.scoring import ScoringConfig
 
 _INLINE_COMMENT_RE = re.compile(r"\s+#")
 _FALLBACK_URL_SECRET_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]*):([^\s/?#]+)@")
+_FALLBACK_REDIS_USER_TOKEN_RE = re.compile(r"(rediss?://)([^:/?#\s]+)@", re.IGNORECASE)
 _QUERY_SECRET_RE = re.compile(
-    r"([?&](?:password|passwd|pwd|pass|token|secret|api[_-]?key)=)([^&#\s]+)",
+    r"([?&](?:password|passwd|pwd|pass|sslpassword|token|secret|api[_-]?key|key|"
+    r"x-amz-signature)=)([^&#\s\"'<>\\]+)",
     re.IGNORECASE,
 )
-_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>\\]+")
+_KV_SECRET_KEY_PATTERN = (
+    r"(?:password|passwd|pwd|sslpassword|secret|token|api[_-]?key|apikey|"
+    r"x[_-]api[_-]key|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"session[_-]?token|session_signing_secret|x[_-]session[_-]token|"
+    r"serper_api_key|gemini_api_key|groq_api_key|openai_api_key|"
+    r"langfuse_public_key|langfuse_secret_key|x[_-]amz[_-]signature)"
+)
+_QUOTED_KV_SECRET_KEY_PATTERN = rf"(?:{_KV_SECRET_KEY_PATTERN}|authorization)"
+_ESCAPED_QUOTED_KV_SECRET_RE = re.compile(
+    rf'(\\")({_QUOTED_KV_SECRET_KEY_PATTERN})(\\")(\s*[:=]\s*)(\\")'
+    r'((?:\\\\|\\(?!")|[^"\\])+)(\\")',
+    re.IGNORECASE,
+)
+_QUOTED_KV_DOUBLE_VAL_RE = re.compile(
+    rf'(["\'])({_QUOTED_KV_SECRET_KEY_PATTERN})\1(\s*[:=]\s*)"((?:\\.|[^"\\])+)"',
+    re.IGNORECASE,
+)
+_QUOTED_KV_SINGLE_VAL_RE = re.compile(
+    rf"""(["'])({_QUOTED_KV_SECRET_KEY_PATTERN})\1(\s*[:=]\s*)'((?:\\.|[^'\\])+)'""",
+    re.IGNORECASE,
+)
+_UNQUOTED_KEY_DOUBLE_VAL_RE = re.compile(
+    rf'\b({_KV_SECRET_KEY_PATTERN})\b(\s*[:=]\s*)"((?:\\.|[^"\\])+)"',
+    re.IGNORECASE,
+)
+_UNQUOTED_KEY_SINGLE_VAL_RE = re.compile(
+    rf"""\b({_KV_SECRET_KEY_PATTERN})\b(\s*[:=]\s*)'((?:\\.|[^'\\])+)'""",
+    re.IGNORECASE,
+)
 _KV_SECRET_RE = re.compile(
-    r"\b(password|passwd|pwd|secret|token|api[_-]?key|session_signing_secret|x[_-]session[_-]token)"
-    r"\b(\s*[:=]\s*)([^\s,;'\"]+)",
+    rf"""\b({_KV_SECRET_KEY_PATTERN})\b(\s*[:=]\s*)([^\s,;'"\\}}\]]+)""",
     re.IGNORECASE,
 )
 _SESSION_TOKEN_RE = re.compile(r"\bv1\.[0-9a-fA-F]{32}\.[A-Za-z0-9_-]{16,}\b")
-_BEARER_RE = re.compile(r"\b(Bearer)\s+([^\s,;'\"]+)", re.IGNORECASE)
+_BEARER_RE = re.compile(r"""\b(Bearer)\s+([^\s,;'"\\}\]]+)""", re.IGNORECASE)
+_AUTH_BASIC_RE = re.compile(
+    r"""\b(Authorization\s*[:=]\s*["']?Basic)\s+([A-Za-z0-9+/=_-]+)""",
+    re.IGNORECASE,
+)
+_STANDALONE_BASIC_RE = re.compile(
+    r"\b(Basic)\s+([A-Za-z0-9+/=]{4,})(?![A-Za-z0-9+/=])",
+    re.IGNORECASE,
+)
 API_KEY_PREFIX_RE = re.compile(
     r"\b(?:AIza[0-9A-Za-z_-]{10,}|pk-lf-[0-9A-Za-z_-]{3,}|sk-lf-[0-9A-Za-z_-]{3,}"
     r"|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,})\b"
 )
 _CATALOG_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+MIN_EXACT_SECRET_LENGTH = 8
+_MIN_REDIS_USER_TOKEN_LENGTH = 16
+_ENV_SECRET_KEYS = (
+    "SERPER_API_KEY",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENAI_API_KEY",
+    "LANGFUSE_PUBLIC_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "SESSION_SIGNING_SECRET",
+)
+_ENV_URL_KEYS = ("REDIS_URL", "DATABASE_URL", "LANGFUSE_HOST")
 
 
 def _parse_string_list_setting(value: Any, *, field_name: str) -> Any:
@@ -72,8 +124,44 @@ def _mask_query_secrets(text: str) -> str:
     return _QUERY_SECRET_RE.sub(r"\1***", text)
 
 
+def _mask_fallback_redis_user(match: re.Match[str]) -> str:
+    scheme_prefix, username = match.group(1), match.group(2)
+    if username.lower() == "default" or len(username) < _MIN_REDIS_USER_TOKEN_LENGTH:
+        return match.group(0)
+    return f"{scheme_prefix}***@"
+
+
 def _redact_fallback_url(url: str) -> str:
-    return _mask_query_secrets(_FALLBACK_URL_SECRET_RE.sub(r"\1:***@", url))
+    redacted = _FALLBACK_URL_SECRET_RE.sub(r"\1:***@", url)
+    redacted = _FALLBACK_REDIS_USER_TOKEN_RE.sub(_mask_fallback_redis_user, redacted)
+    return _mask_query_secrets(redacted)
+
+
+def _looks_like_basic_b64(token: str) -> bool:
+    if token.endswith("=") and len(token) >= 4:
+        return True
+    if len(token) % 4 != 0:
+        return False
+    try:
+        decoded = base64.b64decode(token.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        return False
+    if not decoded:
+        return False
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if ":" in text and all(ch.isprintable() for ch in text):
+        return True
+    return len(token) >= 12 and all(0x20 <= byte <= 0x7E for byte in decoded)
+
+
+def _mask_standalone_basic(match: re.Match[str]) -> str:
+    scheme, token = match.group(1), match.group(2)
+    if _looks_like_basic_b64(token):
+        return f"{scheme} ***"
+    return match.group(0)
 
 
 def _strip_inline_comment(raw: str) -> str:
@@ -83,8 +171,51 @@ def _strip_inline_comment(raw: str) -> str:
     return _INLINE_COMMENT_RE.split(raw, maxsplit=1)[0].strip()
 
 
+def _extract_url_secrets(raw_url: str) -> list[str]:
+    found: list[str] = []
+    try:
+        parsed = urlsplit(raw_url)
+        if parsed.password:
+            found.append(parsed.password)
+            decoded = unquote(parsed.password)
+            if decoded:
+                found.append(decoded)
+        elif (
+            parsed.scheme.lower() in {"redis", "rediss"}
+            and parsed.username
+            and parsed.username.lower() != "default"
+            and len(parsed.username) >= _MIN_REDIS_USER_TOKEN_LENGTH
+        ):
+            found.append(parsed.username)
+            decoded_user = unquote(parsed.username)
+            if decoded_user and len(decoded_user) >= MIN_EXACT_SECRET_LENGTH:
+                found.append(decoded_user)
+    except ValueError:
+        pass
+    return found
+
+
+def _expand_secret_variants(secrets: tuple[str, ...]) -> tuple[str, ...]:
+    """Expand >=8-char secrets to include JSON-escaped and repr-escaped forms, longest-first."""
+    variants: set[str] = set()
+    for secret in secrets:
+        if not secret or len(secret) < MIN_EXACT_SECRET_LENGTH:
+            continue
+        variants.add(secret)
+        json_utf8 = json.dumps(secret, ensure_ascii=False)[1:-1]
+        if json_utf8:
+            variants.add(json_utf8)
+        json_ascii = json.dumps(secret, ensure_ascii=True)[1:-1]
+        if json_ascii:
+            variants.add(json_ascii)
+        repr_inner = repr(secret)[1:-1]
+        if repr_inner:
+            variants.add(repr_inner)
+    return tuple(sorted(variants, key=len, reverse=True))
+
+
 def redact_url_password(url: str | None) -> str | None:
-    """Mask any password component or sensitive query parameter in a connection URL."""
+    """Mask any password component, Redis username token, or sensitive query parameter in a URL."""
     if url is None:
         return None
     try:
@@ -102,7 +233,14 @@ def redact_url_password(url: str | None) -> str | None:
         return _redact_fallback_url(url)
 
     masked_query = _mask_query_secrets(f"?{raw_query}")[1:] if raw_query else raw_query
-    if raw_password is None:
+    is_redis_user_token = (
+        raw_scheme.lower() in {"redis", "rediss"}
+        and raw_password is None
+        and raw_username is not None
+        and len(raw_username) >= _MIN_REDIS_USER_TOKEN_LENGTH
+        and raw_username.lower() != "default"
+    )
+    if raw_password is None and not is_redis_user_token:
         if masked_query == raw_query:
             return url
         return urlunsplit((raw_scheme, raw_netloc, raw_path, masked_query, raw_fragment))
@@ -110,15 +248,36 @@ def redact_url_password(url: str | None) -> str | None:
     if raw_hostname is None:
         return _redact_fallback_url(url)
 
-    user_part = raw_username or ""
     host_part = f"[{raw_hostname}]" if ":" in raw_hostname else raw_hostname
     port_part = f":{raw_port}" if raw_port is not None else ""
-    masked_netloc = f"{user_part}:***@{host_part}{port_part}"
+    if is_redis_user_token:
+        masked_netloc = f"***@{host_part}{port_part}"
+    else:
+        user_part = raw_username or ""
+        masked_netloc = f"{user_part}:***@{host_part}{port_part}"
     return urlunsplit((raw_scheme, masked_netloc, raw_path, masked_query, raw_fragment))
 
 
+def collect_env_secrets() -> tuple[str, ...]:
+    """Collect non-empty secret values from process environment without reading .env files."""
+    secrets: list[str] = []
+    for env_key in _ENV_SECRET_KEYS:
+        raw = os.environ.get(env_key)
+        if raw:
+            cleaned = _strip_inline_comment(raw)
+            if cleaned:
+                secrets.append(cleaned)
+    for url_key in _ENV_URL_KEYS:
+        raw_url = os.environ.get(url_key)
+        if raw_url:
+            cleaned_url = _strip_inline_comment(raw_url)
+            if cleaned_url:
+                secrets.extend(_extract_url_secrets(cleaned_url))
+    return tuple(secrets)
+
+
 def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
-    """Collect non-empty secret strings and URL passwords from AppSettings for scrubbing."""
+    """Collect non-empty secret strings and URL credentials from AppSettings for scrubbing."""
     if settings is None:
         return ()
     secrets: list[str] = []
@@ -139,15 +298,7 @@ def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
     for url_attr in ("redis_url", "database_url", "langfuse_host"):
         raw_url = getattr(settings, url_attr, None)
         if isinstance(raw_url, str) and raw_url:
-            try:
-                parsed = urlsplit(raw_url)
-                if parsed.password:
-                    secrets.append(parsed.password)
-                    decoded = unquote(parsed.password)
-                    if decoded:
-                        secrets.append(decoded)
-            except ValueError:
-                pass
+            secrets.extend(_extract_url_secrets(raw_url))
     return tuple(secrets)
 
 
@@ -158,7 +309,7 @@ def scrub_sensitive_text(
     extra_secrets: tuple[str, ...] = (),
     strip_traceback: bool = False,
 ) -> str:
-    """Redact URL passwords, key-value tokens, Bearer headers, API keys, and configured secrets."""
+    """Redact URL passwords, key-value tokens, Bearer/Basic auth, API keys, and secrets."""
     if not text:
         return ""
 
@@ -167,7 +318,7 @@ def scrub_sensitive_text(
         return redact_url_password(raw_url) or "***"
 
     sanitized = text
-    for url_attr in ("redis_url", "database_url"):
+    for url_attr in ("redis_url", "database_url", "langfuse_host"):
         raw_url = getattr(settings, url_attr, None) if settings is not None else None
         if isinstance(raw_url, str) and raw_url:
             redacted = redact_url_password(raw_url)
@@ -175,14 +326,21 @@ def scrub_sensitive_text(
                 sanitized = sanitized.replace(raw_url, redacted)
 
     sanitized = _EMBEDDED_URL_RE.sub(_mask_url, sanitized)
+    sanitized = _mask_query_secrets(sanitized)
+    sanitized = _BEARER_RE.sub(r"\1 ***", sanitized)
+    sanitized = _AUTH_BASIC_RE.sub(r"\1 ***", sanitized)
+    sanitized = _STANDALONE_BASIC_RE.sub(_mask_standalone_basic, sanitized)
+    sanitized = _ESCAPED_QUOTED_KV_SECRET_RE.sub(r"\1\2\3\4\5***\7", sanitized)
+    sanitized = _QUOTED_KV_DOUBLE_VAL_RE.sub(r'\1\2\1\3"***"', sanitized)
+    sanitized = _QUOTED_KV_SINGLE_VAL_RE.sub(r"\1\2\1\3'***'", sanitized)
+    sanitized = _UNQUOTED_KEY_DOUBLE_VAL_RE.sub(r'\1\2"***"', sanitized)
+    sanitized = _UNQUOTED_KEY_SINGLE_VAL_RE.sub(r"\1\2'***'", sanitized)
     sanitized = _KV_SECRET_RE.sub(r"\1\2***", sanitized)
     sanitized = _SESSION_TOKEN_RE.sub("***", sanitized)
-    sanitized = _BEARER_RE.sub(r"\1 ***", sanitized)
     sanitized = API_KEY_PREFIX_RE.sub("***", sanitized)
 
-    for secret in (*collect_settings_secrets(settings), *extra_secrets):
-        if secret:
-            sanitized = sanitized.replace(secret, "***")
+    for secret in _expand_secret_variants((*collect_settings_secrets(settings), *extra_secrets)):
+        sanitized = sanitized.replace(secret, "***")
 
     if strip_traceback and "Traceback (most recent call last):" in sanitized:
         sanitized = sanitized.split("Traceback (most recent call last):", 1)[0].strip()
@@ -197,6 +355,7 @@ class AppSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     app_env: Literal["development", "staging", "production"] = "development"

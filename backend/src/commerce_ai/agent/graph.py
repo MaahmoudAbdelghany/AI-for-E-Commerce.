@@ -515,7 +515,10 @@ class ShoppingAssistantWorkflow:
         try:
             loaded = await self._session_repository.get_session(session_id)
         except SessionStoreError as exc:
-            logger.warning("Session load failed cleanly: %s", _scrub_log_text(str(exc)))
+            logger.warning(
+                "Session load failed cleanly: %s",
+                _scrub_log_text(str(exc), settings=self._settings),
+            )
             _append_reason(reasons, "session_load_error")
 
         if loaded is None:
@@ -781,7 +784,7 @@ class ShoppingAssistantWorkflow:
                 "Catalog provider failed (%s, retriable=%s): %s",
                 exc.provider,
                 exc.retriable,
-                _scrub_log_text(exc.reason or str(exc)),
+                _scrub_log_text(exc.reason or str(exc), settings=self._settings),
             )
             reasons = _append_reason(
                 list(state.get("degraded_reasons", [])),
@@ -1062,7 +1065,10 @@ class ShoppingAssistantWorkflow:
                 ttl_seconds=self._settings.session_ttl_seconds,
             )
         except SessionStoreError as exc:
-            logger.warning("Session save failed cleanly: %s", _scrub_log_text(str(exc)))
+            logger.warning(
+                "Session save failed cleanly: %s",
+                _scrub_log_text(str(exc), settings=self._settings),
+            )
             _append_reason(reasons, "session_save_error")
 
         return {"degraded_reasons": reasons}

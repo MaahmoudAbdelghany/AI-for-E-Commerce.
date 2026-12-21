@@ -1,5 +1,6 @@
 """Structured structlog JSON logging setup, request_id contextvars, and secret scrubbing."""
 
+import json
 import logging
 import sys
 from collections.abc import MutableMapping
@@ -8,7 +9,12 @@ from typing import Any, TextIO
 import structlog
 from structlog.types import EventDict, Processor
 
-from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
+from commerce_ai.config.settings import (
+    MIN_EXACT_SECRET_LENGTH,
+    AppSettings,
+    collect_settings_secrets,
+    scrub_sensitive_text,
+)
 
 _SENSITIVE_KEY_NAMES = frozenset(
     {
@@ -79,6 +85,12 @@ def scrub_log_value(
     """Recursively scrub credentials, URL passwords, and API key prefixes in log values."""
     if isinstance(value, str):
         return scrub_sensitive_text(value, settings=settings, extra_secrets=extra_secrets)
+    if isinstance(value, BaseException):
+        return scrub_sensitive_text(
+            f"{type(value).__name__}: {value}",
+            settings=settings,
+            extra_secrets=extra_secrets,
+        )
     if isinstance(value, dict):
         cleaned: dict[Any, Any] = {}
         for key, item in value.items():
@@ -119,6 +131,63 @@ def _build_secret_scrubbing_processor(settings: AppSettings | None) -> Processor
     return _scrub_processor
 
 
+def _collect_rendered_secret_variants(settings: AppSettings | None) -> tuple[str, ...]:
+    """Collect >=8-char single- and double-escaped secret variants for rendered log scrubbing."""
+    variants: set[str] = set()
+    for secret in collect_settings_secrets(settings):
+        if not secret or len(secret) < MIN_EXACT_SECRET_LENGTH:
+            continue
+        json_utf8 = json.dumps(secret, ensure_ascii=False)[1:-1]
+        json_ascii = json.dumps(secret, ensure_ascii=True)[1:-1]
+        repr_inner = repr(secret)[1:-1]
+        for candidate in (
+            secret,
+            json_utf8,
+            json_ascii,
+            repr_inner,
+            json.dumps(json_utf8, ensure_ascii=False)[1:-1],
+            json.dumps(json_ascii, ensure_ascii=True)[1:-1],
+            json.dumps(repr_inner, ensure_ascii=False)[1:-1],
+        ):
+            if candidate:
+                variants.add(candidate)
+    return tuple(sorted(variants, key=len, reverse=True))
+
+
+class _ScrubbingProcessorFormatter(structlog.stdlib.ProcessorFormatter):
+    """ProcessorFormatter subclass scrubbing the final rendered line as a safety net."""
+
+    def __init__(
+        self,
+        *args: Any,
+        settings: AppSettings | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._settings = settings
+        self._rendered_extra_secrets = _collect_rendered_secret_variants(settings)
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        if rendered.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(rendered)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                scrubbed_obj = scrub_log_value(
+                    parsed,
+                    settings=self._settings,
+                    extra_secrets=self._rendered_extra_secrets,
+                )
+                return json.dumps(scrubbed_obj, ensure_ascii=False)
+        return scrub_sensitive_text(
+            rendered,
+            settings=self._settings,
+            extra_secrets=self._rendered_extra_secrets,
+        )
+
+
 def configure_logging(
     settings: AppSettings,
     *,
@@ -132,8 +201,10 @@ def configure_logging(
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
+        structlog.stdlib.PositionalArgumentsFormatter(),
         structlog.processors.TimeStamper(fmt="iso", utc=True, key="timestamp"),
-        scrub_processor,
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
     ]
 
     renderer: Processor = (
@@ -145,9 +216,6 @@ def configure_logging(
     structlog.configure(
         processors=[
             *shared_pre_chain,
-            structlog.stdlib.PositionalArgumentsFormatter(),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
             structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -155,12 +223,14 @@ def configure_logging(
         cache_logger_on_first_use=False,
     )
 
-    formatter = structlog.stdlib.ProcessorFormatter(
+    formatter = _ScrubbingProcessorFormatter(
         foreign_pre_chain=shared_pre_chain,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            scrub_processor,
             renderer,
         ],
+        settings=settings,
     )
 
     target_stream: Any = stream if stream is not None else _DynamicStdout()

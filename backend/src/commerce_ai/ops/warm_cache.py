@@ -27,6 +27,7 @@ from commerce_ai.adapters.lock import (
 from commerce_ai.adapters.quota.factory import create_spend_ledger
 from commerce_ai.config.settings import (
     AppSettings,
+    collect_env_secrets,
     redact_url_password,
     scrub_sensitive_text,
 )
@@ -278,7 +279,13 @@ async def run_warm_cache(
 
         resolved_settings = settings if settings is not None else AppSettings()
     except (_ArgumentParseError, ValidationError, ValueError) as exc:
-        err.write(f"ERROR: {exc}\n")
+        safe_exc = scrub_sensitive_text(
+            str(exc),
+            settings=settings,
+            extra_secrets=collect_env_secrets(),
+            strip_traceback=True,
+        )
+        err.write(f"ERROR: {safe_exc}\n")
         return 2
 
     deduped = _dedupe_intents(loaded_intents, catalog_version=resolved_settings.catalog_version)

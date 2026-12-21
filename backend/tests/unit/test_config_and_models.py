@@ -1,9 +1,13 @@
 """Offline deterministic unit tests for Feature 1.1 scaffold, config, and domain models."""
 
 import ast
+import base64
 import importlib
+import io
+import json
 import re
 import tomllib
+import traceback
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +23,7 @@ from commerce_ai.config import (
     redact_url_password,
     validate_regional_offer_url,
 )
+from commerce_ai.config.settings import collect_settings_secrets, scrub_sensitive_text
 from commerce_ai.domain import (
     CacheStoreError,
     CatalogProviderError,
@@ -1438,3 +1443,202 @@ def test_distributed_lock_settings_bounds_and_domain_exports(
         "DISTRIBUTED_LOCK_KEY_PREFIX=commerce_ai:lock:catalog",
     ):
         assert expected_line in env_example
+
+
+async def test_f04_app_settings_hides_inputs_and_scrubs_startup_and_warm_cache_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INV-01 / F-04 — ValidationError, warm_cache stderr, and create_app hide raw secrets."""
+    from commerce_ai.main import create_app
+    from commerce_ai.ops.warm_cache import run_warm_cache
+
+    assert AppSettings.model_config.get("hide_input_in_errors") is True
+
+    synth_lf_pass = "SYNTH_LF_PASS_88"
+    synth_short_signing = "SYNTH_SHORT_SIGNING_SECRET_99"
+    synth_serper_key = "SYNTH_OPAQUE_WARM_SERPER_99"
+
+    with pytest.raises(ValidationError) as lf_exc:
+        AppSettings(
+            _env_file=None,
+            langfuse_host=f"https://user:{synth_lf_pass}@lf.example.invalid",
+        )
+    assert synth_lf_pass not in str(lf_exc.value)
+    assert synth_lf_pass not in repr(lf_exc.value)
+
+    with pytest.raises(ValidationError) as prod_exc:
+        AppSettings(
+            _env_file=None,
+            app_env="production",
+            session_signing_secret=SecretStr(synth_short_signing),
+        )
+    assert synth_short_signing not in str(prod_exc.value)
+    assert "HORT_SIGNING_SECRET_99" not in str(prod_exc.value)
+
+    monkeypatch.setenv("LANGFUSE_HOST", f"https://user:{synth_lf_pass}@lf.example.invalid")
+    monkeypatch.setenv("SERPER_API_KEY", synth_serper_key)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = await run_warm_cache(["--market", "eg", "--top", "1"], stdout=out, stderr=err)
+    assert rc == 2
+    assert "ERROR:" in err.getvalue()
+    assert synth_lf_pass not in err.getvalue()
+    assert synth_serper_key not in err.getvalue()
+
+    with pytest.raises(ValueError) as app_exc:
+        create_app()
+    formatted_app_tb = "".join(
+        traceback.format_exception(
+            type(app_exc.value),
+            app_exc.value,
+            app_exc.value.__traceback__,
+        )
+    )
+    assert app_exc.value.__cause__ is None
+    assert app_exc.value.__suppress_context__ is True
+    assert synth_lf_pass not in str(app_exc.value)
+    assert synth_lf_pass not in formatted_app_tb
+
+    # Even if a validator or settings init raises a raw ValueError containing an env secret,
+    # create_app scrubs it and breaks __context__ via `raise ... from None`.
+    def _boom_settings() -> AppSettings:
+        raise ValueError(f"bad config https://u:{synth_lf_pass}@lf.invalid raw={synth_serper_key}")
+
+    monkeypatch.setattr("commerce_ai.main.AppSettings", _boom_settings)
+    with pytest.raises(ValueError) as wrapped_exc:
+        create_app()
+    wrapped_tb = "".join(
+        traceback.format_exception(
+            type(wrapped_exc.value),
+            wrapped_exc.value,
+            wrapped_exc.value.__traceback__,
+        )
+    )
+    assert wrapped_exc.value.__cause__ is None
+    assert wrapped_exc.value.__suppress_context__ is True
+    assert synth_lf_pass not in wrapped_tb
+    assert synth_serper_key not in wrapped_tb
+
+
+def test_f04_f05_scrub_regex_gaps_and_redis_username_token() -> None:
+    """INV-01 / P1 — Scrub query keys, Basic auth, JSON-quoted KV, and Redis username tokens."""
+    # 1. Query keys: key=, sslpassword, X-Amz-Signature
+    url_with_queries = (
+        "https://api.example.invalid/v1/search"
+        "?key=SYNTH_GEMINI_QKEY_11&sslpassword=SYNTH_PG_SSLPW_22"
+        "&X-Amz-Signature=SYNTH_AMZ_SIG_33&q=earbuds"
+    )
+    redacted_url = redact_url_password(url_with_queries)
+    assert redacted_url is not None
+    for secret in ("SYNTH_GEMINI_QKEY_11", "SYNTH_PG_SSLPW_22", "SYNTH_AMZ_SIG_33"):
+        assert secret not in redacted_url
+    assert "key=***" in redacted_url
+    assert "sslpassword=***" in redacted_url
+    assert "X-Amz-Signature=***" in redacted_url
+    assert "q=earbuds" in redacted_url
+
+    rel_scrubbed = scrub_sensitive_text(
+        "GET /v1beta/models/gemini:generateContent"
+        "?key=SYNTH_REL_KEY_12&X-Amz-Signature=SYNTH_SIG_13"
+    )
+    assert "SYNTH_REL_KEY_12" not in rel_scrubbed
+    assert "SYNTH_SIG_13" not in rel_scrubbed
+
+    # 2. Basic <b64> (both padded and unpadded, with and without Authorization header)
+    b64_padded = base64.b64encode(b"pk-lf-synth:sk-lf-synth").decode("ascii")
+    b64_unpadded = base64.b64encode(b"user:pass").decode("ascii")  # dXNlcjpwYXNz
+    basic_scrubbed = scrub_sensitive_text(
+        f"Authorization: Basic {b64_padded} ; header Basic {b64_unpadded}"
+    )
+    assert b64_padded not in basic_scrubbed
+    assert b64_unpadded not in basic_scrubbed
+    assert "Basic ***" in basic_scrubbed
+
+    # Normal shopping prose starting with "Basic" must not be corrupted.
+    assert scrub_sensitive_text("Basic wireless earbuds") == "Basic wireless earbuds"
+    assert scrub_sensitive_text("Basic BluetoothPro headset") == "Basic BluetoothPro headset"
+
+    # 3. JSON-quoted and escaped KV secrets preserve valid JSON structure
+    raw_json_blob = json.dumps(
+        {
+            "api_key": "SYNTH_JSON_APIKEY_55",
+            "password": "SYNTH_JSON_PW_66",
+            "sslpassword": "SYNTH_JSON_SSLPW_77",
+            "query": "anker earbuds",
+        }
+    )
+    scrubbed_json_blob = scrub_sensitive_text(raw_json_blob)
+    for secret in ("SYNTH_JSON_APIKEY_55", "SYNTH_JSON_PW_66", "SYNTH_JSON_SSLPW_77"):
+        assert secret not in scrubbed_json_blob
+    parsed_blob = json.loads(scrubbed_json_blob)
+    assert parsed_blob["api_key"] == "***"
+    assert parsed_blob["password"] == "***"
+    assert parsed_blob["sslpassword"] == "***"
+    assert parsed_blob["query"] == "anker earbuds"
+
+    escaped_json_text = r"upstream payload {\"api_key\": \"SYNTH_ESC_APIKEY_88\"}"
+    scrubbed_escaped = scrub_sensitive_text(escaped_json_text)
+    assert "SYNTH_ESC_APIKEY_88" not in scrubbed_escaped
+
+    # 4. Redis username-slot token (redis://TOKEN@h and rediss://TOKEN@h)
+    redis_token = "SYNTH_REDIS_USER_TOKEN_77"
+    redis_url = f"redis://{redis_token}@redis.internal:6379/0"
+    rediss_url = f"rediss://{redis_token}@upstash.invalid:6379/0"
+    assert redact_url_password(redis_url) == "redis://***@redis.internal:6379/0"
+    assert redact_url_password(rediss_url) == "rediss://***@upstash.invalid:6379/0"
+    assert (
+        redact_url_password("redis://default@redis.internal:6379/0")
+        == "redis://default@redis.internal:6379/0"
+    )
+    badport_token_url = f"redis://{redis_token}@redis.internal:badport/0"
+    badport_redacted = redact_url_password(badport_token_url)
+    assert badport_redacted is not None
+    assert redis_token not in badport_redacted
+
+    redis_settings = AppSettings(_env_file=None, redis_url=redis_url)
+    assert redis_token in collect_settings_secrets(redis_settings)
+    assert redis_token not in repr(redis_settings)
+    assert redis_token not in scrub_sensitive_text(
+        f"standalone token leak {redis_token}",
+        settings=redis_settings,
+    )
+
+    default_user_settings = AppSettings(
+        _env_file=None,
+        redis_url="redis://default@redis.internal:6379/0",
+    )
+    assert "default" not in collect_settings_secrets(default_user_settings)
+
+    # Short plain ACL Redis username (< 16 chars) is not treated as an opaque token.
+    acl_user_url = "redis://app@redis.internal:6379/0"
+    assert redact_url_password(acl_user_url) == acl_user_url
+    acl_user_settings = AppSettings(_env_file=None, redis_url=acl_user_url)
+    assert "app" not in collect_settings_secrets(acl_user_settings)
+    assert (
+        scrub_sensitive_text("app status healthy", settings=acl_user_settings)
+        == "app status healthy"
+    )
+
+    # Short secrets (< 8 chars) skip bare exact replacement while still scrubbing URL/KV forms.
+    short_secret_settings = AppSettings(
+        _env_file=None,
+        gemini_api_key=SecretStr("true"),
+        groq_api_key=SecretStr("123"),
+        database_url="postgresql+asyncpg://commerce:true@db.internal:5432/commerce_ai",
+    )
+    assert (
+        scrub_sensitive_text(
+            '{"event": "chat_turn_completed", "degraded": true, "tokens_in": 123}',
+            settings=short_secret_settings,
+        )
+        == '{"event": "chat_turn_completed", "degraded": true, "tokens_in": 123}'
+    )
+    short_kv_url_scrubbed = scrub_sensitive_text(
+        "url=postgresql+asyncpg://commerce:true@db.internal:5432/commerce_ai "
+        "password=true token=123",
+        settings=short_secret_settings,
+    )
+    assert "commerce:***@db.internal:5432/commerce_ai" in short_kv_url_scrubbed
+    assert "password=***" in short_kv_url_scrubbed
+    assert "token=***" in short_kv_url_scrubbed

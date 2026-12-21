@@ -769,3 +769,289 @@ async def test_langfuse_and_noop_record_feedback_score_create_and_outage(
 
     assert "pk-lf-fb-pub-111" not in caplog.text
     assert "sk-lf-fb-sec-222" not in caplog.text
+
+
+@pytest.mark.parametrize("log_json", [True, False])
+def test_f05_post_traceback_redaction_structlog_and_uvicorn_and_json_escaped(
+    log_json: bool,
+) -> None:
+    """INV-01 / F-05 — Scrub structlog & uvicorn.error tracebacks (JSON & console) & escaped."""
+    synth_gemini = "AIzaSySYNTHETIC_DUMMY_KEY_00002"
+    synth_serper = "SYNTH_OPAQUE_SERPER_KEY_444"
+    synth_redis_pw = "SYNTH_REDIS_PASS_77"
+    synth_json_secret = 'SYNTH_JSON_"QUOTE"_\\SLASH_SECRET_0123456789'
+    json_escaped_secret = json.dumps(synth_json_secret)[1:-1]
+    repr_escaped_secret = repr(synth_json_secret)[1:-1]
+
+    settings = _make_settings(
+        gemini_api_key=SecretStr(synth_gemini),
+        serper_api_key=SecretStr(synth_serper),
+        redis_url=f"redis://default:{synth_redis_pw}@redis.internal:6379/0",
+        session_signing_secret=SecretStr(synth_json_secret),
+        log_json=log_json,
+    )
+
+    stream = io.StringIO()
+    configure_logging(settings, stream=stream)
+    try:
+        clear_request_context()
+        slogger = structlog.get_logger("probe.structlog")
+        uv_logger = logging.getLogger("uvicorn.error")
+
+        # (b) structlog exc_info=True
+        try:
+            raise RuntimeError(
+                f"upstream fail key={synth_gemini} opaque={synth_serper} "
+                f"url=redis://default:{synth_redis_pw}@redis.internal:6379/0 "
+                f"raw={synth_json_secret}"
+            )
+        except RuntimeError:
+            slogger.error("structlog_exc_boom", exc_info=True)
+
+        # (c) stdlib uvicorn.error logger.exception
+        try:
+            raise RuntimeError(
+                f"asgi boom key={synth_gemini} opaque={synth_serper} "
+                f"url=redis://default:{synth_redis_pw}@redis.internal:6379/0 "
+                f"raw={synth_json_secret}"
+            )
+        except RuntimeError:
+            uv_logger.exception("uvicorn_exc_boom")
+
+        # (d) JSON-escaped and repr-escaped secret inside tracebacks
+        try:
+            raise RuntimeError(f"echoed json={json.dumps({'v': synth_json_secret})}")
+        except RuntimeError:
+            slogger.error("structlog_json_escaped_boom", exc_info=True)
+
+        try:
+            raise KeyError(synth_json_secret)
+        except KeyError:
+            uv_logger.exception("uvicorn_keyerror_boom")
+
+        # Safety-net check: ProcessorFormatter.format scrubs even when scrub_processor is bypassed
+        from commerce_ai.adapters.observability.logging import _ScrubbingProcessorFormatter
+
+        managed_handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is True
+        ]
+        assert len(managed_handlers) == 1
+        assert isinstance(managed_handlers[0].formatter, _ScrubbingProcessorFormatter)
+        safety_net_only = _ScrubbingProcessorFormatter(
+            processors=[
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                structlog.processors.JSONRenderer(ensure_ascii=False)
+                if log_json
+                else structlog.dev.ConsoleRenderer(colors=False),
+            ],
+            settings=settings,
+        )
+        direct_record = logging.LogRecord(
+            name="uvicorn.error",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg=f"post-render raw={synth_json_secret} escaped={json_escaped_secret}",
+            args=(),
+            exc_info=None,
+        )
+        direct_rendered = safety_net_only.format(direct_record)
+        assert synth_json_secret not in direct_rendered
+        assert json_escaped_secret not in direct_rendered
+        if log_json:
+            parsed_direct = json.loads(direct_rendered)
+            assert parsed_direct["event"] == "post-render raw=*** escaped=***"
+    finally:
+        clear_request_context()
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    raw_output = stream.getvalue()
+    assert raw_output.strip() != ""
+    for forbidden_secret in (
+        synth_gemini,
+        synth_serper,
+        synth_redis_pw,
+        synth_json_secret,
+        json_escaped_secret,
+        repr_escaped_secret,
+    ):
+        assert forbidden_secret not in raw_output
+
+    if log_json:
+        parsed_lines = [
+            json.loads(line) for line in raw_output.strip().splitlines() if line.strip()
+        ]
+        assert len(parsed_lines) == 4
+        by_event = {entry["event"]: entry for entry in parsed_lines}
+        assert "exception" in by_event["structlog_exc_boom"]
+        assert "exc_info" not in by_event["structlog_exc_boom"]
+        assert "exception" in by_event["uvicorn_exc_boom"]
+        assert "exc_info" not in by_event["uvicorn_exc_boom"]
+        assert "exception" in by_event["structlog_json_escaped_boom"]
+        assert "exception" in by_event["uvicorn_keyerror_boom"]
+
+
+async def test_f05_langfuse_error_body_scrubbed_before_300_char_slice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """INV-01 / F-05 — Langfuse error body is scrubbed before slicing [:300]."""
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+
+    opaque_serper = "SYNTH_BOUNDARY_SERPER_SECRET_1234567890"
+    lf_secret = "sk-lf-boundary-secret-999999"
+    settings = _make_settings(serper_api_key=SecretStr(opaque_serper))
+
+    # Place each secret across the 300-char boundary (starts at index 290).
+    body_opaque = ("a" * 290) + opaque_serper + " trailing"
+    body_prefixed = ("b" * 292) + lf_secret + " trailing"
+
+    for error_body in (body_opaque, body_prefixed):
+        transport = httpx.MockTransport(lambda _req, b=error_body: httpx.Response(500, text=b))
+        async with httpx.AsyncClient(transport=transport) as client:
+            tracer = LangfuseTracer(
+                public_key=SecretStr("pk-lf-pub-boundary"),
+                secret_key=SecretStr(lf_secret),
+                host="https://cloud.langfuse.com",
+                http_client=client,
+                settings=settings,
+            )
+            await tracer.record_chat_turn(_sample_turn_trace())
+
+    assert opaque_serper not in caplog.text
+    assert opaque_serper[:10] not in caplog.text
+    assert lf_secret not in caplog.text
+    assert lf_secret[:8] not in caplog.text
+
+
+async def test_f05_graph_warning_logs_scrub_configured_non_prefixed_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """INV-01 / F-05 — graph.py passes settings=self._settings to _scrub_log_text."""
+    from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+    from commerce_ai.domain.errors import CatalogProviderError, SessionStoreError
+    from commerce_ai.domain.models import CatalogSearchResult, SessionState
+
+    opaque_secret = "SYNTH_GRAPH_OPAQUE_SERPER_999"
+    settings = AppSettings(
+        _env_file=None,
+        serper_api_key=SecretStr(opaque_secret),
+        llm_mode="fake",
+        catalog_mode="seed",
+        response_cache_enabled=False,
+    )
+
+    class _FailingSessionRepo:
+        async def get_session(self, session_id: str) -> SessionState | None:
+            raise SessionStoreError(f"load failed near {opaque_secret}")
+
+        async def save_session(self, state: SessionState, ttl_seconds: int = 86400) -> None:
+            raise SessionStoreError(f"save failed near {opaque_secret}")
+
+        async def delete_session(self, session_id: str) -> None:
+            return None
+
+    class _FailingCatalogProvider:
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason=f"upstream rejected {opaque_secret}",
+            )
+
+    workflow = ShoppingAssistantWorkflow(
+        settings=settings,
+        catalog_provider=_FailingCatalogProvider(),
+        session_repository=_FailingSessionRepo(),
+        llm_client=None,
+        response_cache=None,
+    )
+
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+    result = await workflow.run_turn(
+        message="عايز سماعة بلوتوث أنكر في مصر",
+        session_id="sess-graph-scrub-1",
+    )
+    assert result.status == TurnStatus.DEGRADED
+    assert opaque_secret not in caplog.text
+    assert "Session load failed cleanly:" in caplog.text
+    assert "Catalog provider failed" in caplog.text
+    assert "Session save failed cleanly:" in caplog.text
+
+
+@pytest.mark.parametrize("log_json", [True, False])
+def test_f05_short_secrets_and_acl_redis_user_preserve_valid_json_and_metric_fields(
+    log_json: bool,
+) -> None:
+    """INV-01 / F-05 — Short secrets ('true', '123', 'api'), 8-char key collisions, and
+    plain Redis ACL user 'app' never corrupt JSON structure or CloudWatch metric fields."""
+    settings = _make_settings(
+        gemini_api_key=SecretStr("true"),
+        groq_api_key=SecretStr("123"),
+        openai_api_key=SecretStr("api"),
+        serper_api_key=SecretStr("degraded"),
+        database_url="postgresql+asyncpg://commerce:true@db.internal:5432/commerce_ai",
+        redis_url="redis://app@redis.internal:6379/0",
+        log_json=log_json,
+    )
+
+    stream = io.StringIO()
+    configure_logging(settings, stream=stream)
+    try:
+        clear_request_context()
+        slogger = structlog.get_logger("commerce_ai.turn")
+        slogger.info(
+            "chat_turn_completed",
+            degraded=True,
+            tokens_in=123,
+            note="app api ok",
+        )
+        slogger.error(
+            "spend_ledger_unavailable",
+            degraded=True,
+            tokens_in=123,
+            detail="url=postgresql+asyncpg://commerce:true@db.internal:5432/commerce_ai "
+            "password=true token=123",
+        )
+    finally:
+        clear_request_context()
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    raw_output = stream.getvalue()
+    assert raw_output.strip() != ""
+    if log_json:
+        lines = [line for line in raw_output.strip().splitlines() if line.strip()]
+        assert len(lines) == 2
+        parsed = [json.loads(line) for line in lines]
+
+        turn_evt = parsed[0]
+        assert turn_evt["event"] == "chat_turn_completed"
+        assert turn_evt["degraded"] is True
+        assert turn_evt["tokens_in"] == 123
+        assert turn_evt["note"] == "app api ok"
+
+        ledger_evt = parsed[1]
+        assert ledger_evt["event"] == "spend_ledger_unavailable"
+        assert ledger_evt["degraded"] is True
+        assert ledger_evt["tokens_in"] == 123
+        assert "commerce:***@db.internal:5432/commerce_ai" in ledger_evt["detail"]
+        assert "password=***" in ledger_evt["detail"]
+        assert "token=***" in ledger_evt["detail"]
+    else:
+        assert "chat_turn_completed" in raw_output
+        assert "spend_ledger_unavailable" in raw_output
+        assert "app api ok" in raw_output
+        assert "commerce:***@db.internal:5432/commerce_ai" in raw_output
+        assert "password=***" in raw_output
+        assert "token=***" in raw_output

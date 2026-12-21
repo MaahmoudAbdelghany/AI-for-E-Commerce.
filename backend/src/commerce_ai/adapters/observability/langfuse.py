@@ -314,7 +314,7 @@ class LangfuseTracer:
             return
 
         if response.status_code < 200 or response.status_code >= 300:
-            body_preview = self._scrub_text(response.text[:300]) if response.text else ""
+            body_preview = self._scrub_text(response.text)[:300] if response.text else ""
             logger.warning(
                 "Langfuse ingestion returned HTTP %s: %s",
                 response.status_code,
