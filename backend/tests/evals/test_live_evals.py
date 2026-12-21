@@ -11,6 +11,8 @@ import pytest
 from commerce_ai.config.settings import AppSettings
 from tests.evals.eval_runner import (
     LIVE_EVAL_MAX_CASES_LIMIT,
+    LIVE_EVAL_MAX_UNIT_COST_USD,
+    assert_live_eval_report_passes,
     run_live_eval_suite,
     write_live_eval_report,
 )
@@ -31,14 +33,21 @@ async def test_live_golden_eval_subset() -> None:
     if os.getenv("LIVE_EVAL_OPT_IN") != "1":
         pytest.skip("Live evals skipped: set LIVE_EVAL_OPT_IN=1 to enable paid live API calls.")
 
+    allow_missing_fallback = os.getenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK") == "1"
     settings = AppSettings()
     if not _has_secret(settings.serper_api_key):
-        pytest.skip("Live evals skipped: SERPER_API_KEY is not configured.")
+        pytest.fail("Live eval gate failed: SERPER_API_KEY is required when LIVE_EVAL_OPT_IN=1.")
 
-    has_gemini = _has_secret(settings.gemini_api_key)
-    has_groq = _has_secret(settings.groq_api_key)
-    if not (has_gemini or has_groq):
-        pytest.skip("Live evals skipped: neither GEMINI_API_KEY nor GROQ_API_KEY is configured.")
+    if not _has_secret(settings.gemini_api_key):
+        pytest.fail("Live eval gate failed: GEMINI_API_KEY is required when LIVE_EVAL_OPT_IN=1.")
+
+    if not allow_missing_fallback and (
+        not settings.llm_fallback_model or not _has_secret(settings.groq_api_key)
+    ):
+        pytest.fail(
+            "Live eval gate failed: configured llm_fallback_model and GROQ_API_KEY are required "
+            "for fallback pass (set LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 to opt out explicitly)."
+        )
 
     max_cases = max(
         1,
@@ -54,19 +63,9 @@ async def test_live_golden_eval_subset() -> None:
     )
     write_live_eval_report(report, report_dir, settings=settings)
 
-    assert len(report.passes) >= 1
-    assert not report.aborted_by_cost_cap
-    assert report.total_cost_usd <= max_cost_usd
-
-    for provider_pass in report.passes:
-        summary = provider_pass.summary
-        failed_details = [
-            f"{res.eval_id}: {', '.join(res.failures)}" for res in summary.results if not res.passed
-        ]
-        assert summary.pass_rate >= 0.90, (
-            f"{provider_pass.provider} pass_rate={summary.pass_rate:.2%} < 90%: {failed_details}"
-        )
-        assert summary.hallucination_rate == 0.0
-        assert summary.anti_accessory_compliance_rate == 1.0
-        assert summary.safety_compliance_rate == 1.0
-        assert summary.max_llm_calls_per_turn <= 2
+    assert_live_eval_report_passes(
+        report,
+        max_cost_usd=max_cost_usd,
+        allow_missing_fallback=allow_missing_fallback,
+        max_unit_cost_usd=LIVE_EVAL_MAX_UNIT_COST_USD,
+    )
