@@ -1,0 +1,423 @@
+================================================================================
+Stage 1A — Automated Offline Gates Evidence Log
+================================================================================
+Timestamp (UTC): 2026-12-20T23:59:50Z .. 2026-12-21T00:05:46Z
+Workspace:       d:\AI Projects\ai_for_e_commerce
+Branch:          launch-fix/v0.1.0-rc3
+HEAD:            53b10d7
+OS / Shell:      Windows (win32) / Windows PowerShell 5.1
+Profile Source:  spec/sdd-profile.md (Risk tier: Standard; Deferral cap: 10)
+Deferrals File:  spec/deferrals.md not present (Test-Path = False)
+Live API Calls:  NONE (@pytest.mark.live deselected by default via -m "not live")
+Execution Mode:  Sequential (no parallel CPU contention during timing runs)
+
+--------------------------------------------------------------------------------
+SUMMARY TABLE (12 Required Offline Gates + 1 Read-Only Pytest Timing Diagnostic)
+--------------------------------------------------------------------------------
+| #  | Gate Command | Exit | Wall (s) | Reported Metric / Count | Verdict |
+|----|--------------|------|----------|-------------------------|---------|
+| 1  | uv lock --directory backend --check | 0 | 0.343 | Resolved 98 packages in 127ms | PASS |
+| 2  | uv run --directory backend --no-sync ruff check . | 0 | 1.029 | All checks passed! | PASS |
+| 3  | uv run --directory backend --no-sync ruff format --check . | 0 | 0.098 | 121 files already formatted | PASS |
+| 4  | uv run --directory backend --no-sync mypy src | 0 | 4.073 | 0 issues in 71 source files | PASS |
+| 5  | uv run --directory backend --no-sync pytest -v | 0 | 60.360 | 321 passed, 2 deselected, 1 warning in 53.70s | FAIL (INV-07 / F-01: 53.70s >= 30s) |
+| 6  | uv run --directory backend --no-sync pytest tests/evals -v | 0 | 3.950 | 1 passed, 1 deselected, 1 warning in 2.02s | PASS |
+| 7  | npm.cmd --prefix frontend run lint | 0 | 49.385 | eslint src tests (0 errors/warnings) | PASS |
+| 8  | npm.cmd --prefix frontend run typecheck | 0 | 14.135 | tsc --noEmit (0 errors) | PASS |
+| 9  | npm.cmd --prefix frontend test | 0 | 49.676 | 9 files, 55 passed (Vitest 40.89s) | PASS |
+| 10 | npm.cmd --prefix frontend run build | 0 | 53.238 | Next.js 15.5.29 build + standalone server.js (6443 B) | PASS |
+| 11 | docker compose config --quiet | 0 | 0.512 | Valid config (1 symlink project-name warning) | PASS |
+| 12 | uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py | 0 | 0.276 | Skills PASS (Baseline 223,028B -> 113,940B, -48.9%) | PASS |
+| D1 | uv run --directory backend --no-sync pytest --durations=15 -q (read-only F-01 diagnostic) | 0 | 54.806 | 321 passed, 2 deselected, 1 warning in 52.55s | CONFIRMS F-01 (> 30s) |
+
+--------------------------------------------------------------------------------
+INV-07 / F-01 RE-VERIFICATION FINDING
+--------------------------------------------------------------------------------
+Invariant: INV-07 (`spec/sdd-profile.md` & `spec/tech.md`):
+  "`pytest` passes 100% offline (`< 30 s`) without external API keys; live external checks stay opt-in behind `@pytest.mark.live`."
+Status on HEAD 53b10d7: FAIL — IMPORTED FINDING F-01 CONFIRMED STILL OPEN
+  - Functional pass rate: 321/321 offline tests PASSED (2 `@pytest.mark.live` tests deselected; 0 failures; 1 LangChainPendingDeprecationWarning from langgraph).
+  - Primary run (`pytest -v`):
+      * Pytest reported duration: 53.70s (exceeds < 30.0s threshold by +23.70s / +79.0%)
+      * Wall-clock duration:      60.360s
+  - Diagnostic repeat (`pytest --durations=15 -q`):
+      * Pytest reported duration: 52.55s (exceeds < 30.0s threshold by +22.55s / +75.2%)
+      * Wall-clock duration:      54.806s
+  - Top 5 slowest tests alone account for 21.78s (41.4% of pytest runtime); top 15 account for 29.61s (56.3%):
+      1. 6.51s  tests/integration/test_fastapi_endpoints.py::test_lifespan_db_fallback_and_500_error_masking
+      2. 6.18s  tests/integration/test_phase5_e2e.py::test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_closed
+      3. 4.58s  tests/integration/test_phase5_e2e.py::test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadline
+      4. 2.43s  tests/integration/test_phase2_e2e.py::test_e2e_sqlalchemy_fallback_startup_and_midflight_across_requests
+      5. 2.08s  tests/unit/test_session_stores.py::test_session_factory_fallback_on_init_and_runtime_errors
+
+--------------------------------------------------------------------------------
+DETAILED COMMAND LOGS & OUTPUTS
+--------------------------------------------------------------------------------
+
+=== ENV CHECK (PRE-RUN) ===
+$ git rev-parse --abbrev-ref HEAD
+launch-fix/v0.1.0-rc3
+$ git rev-parse --short HEAD
+53b10d7
+$ git status --short
+(clean)
+$ Test-Path "spec/deferrals.md"
+False
+
+=== GATE 1: uv lock --directory backend --check ===
+Command:   uv lock --directory backend --check
+Exit Code: 0
+Wall Time: 0.343s
+Output:
+Resolved 98 packages in 127ms
+
+=== GATE 2: uv run --directory backend --no-sync ruff check . ===
+Command:   uv run --directory backend --no-sync ruff check .
+Exit Code: 0
+Wall Time: 1.029s
+Output:
+All checks passed!
+
+=== GATE 3: uv run --directory backend --no-sync ruff format --check . ===
+Command:   uv run --directory backend --no-sync ruff format --check .
+Exit Code: 0
+Wall Time: 0.098s
+Output:
+121 files already formatted
+
+=== GATE 4: uv run --directory backend --no-sync mypy src ===
+Command:   uv run --directory backend --no-sync mypy src
+Exit Code: 0
+Wall Time: 4.073s
+Output:
+Success: no issues found in 71 source files
+
+=== GATE 5: uv run --directory backend --no-sync pytest -v ===
+Command:   uv run --directory backend --no-sync pytest -v
+Exit Code: 0 (Functional PASS; INV-07 Timing FAIL: 53.70s >= 30s)
+Wall Time: 60.360s
+Reported:  321 passed, 2 deselected, 1 warning in 53.70s
+Output Summary (339 total lines; 0 failures, 0 errors, 0 skipped):
+============================= test session starts =============================
+platform win32 -- Python 3.11.17, pytest-9.2.0, pluggy-1.7.0 -- D:\AI Projects\AI_For_E_Commerce\backend\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\AI Projects\ai_for_e_commerce\backend
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, langsmith-0.14.17, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 323 items / 2 deselected / 321 selected
+... [321/321 PASSED] ...
+============================== warnings summary ===============================
+.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8
+  D:\AI Projects\AI_For_E_Commerce\backend\.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================ 321 passed, 2 deselected, 1 warning in 53.70s ================
+
+=== GATE 6: uv run --directory backend --no-sync pytest tests/evals -v ===
+Command:   uv run --directory backend --no-sync pytest tests/evals -v
+Exit Code: 0
+Wall Time: 3.950s
+Reported:  1 passed, 1 deselected, 1 warning in 2.02s
+Output:
+============================= test session starts =============================
+platform win32 -- Python 3.11.17, pytest-9.2.0, pluggy-1.7.0 -- D:\AI Projects\AI_For_E_Commerce\backend\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\AI Projects\ai_for_e_commerce\backend
+configfile: pyproject.toml
+plugins: anyio-4.16.0, langsmith-0.14.17, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 2 items / 1 deselected / 1 selected
+
+tests/evals/test_golden_evals.py::test_golden_arabic_english_evaluation_gate PASSED [100%]
+
+============================== warnings summary ===============================
+.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8
+  D:\AI Projects\AI_For_E_Commerce\backend\.venv\Lib\site-packages\langgraph\cache\base\__init__.py:8: LangChainPendingDeprecationWarning: The default value of `allowed_objects` will change in a future version. Pass an explicit value (e.g., allowed_objects='messages' or allowed_objects='core') to suppress this warning.
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 1 passed, 1 deselected, 1 warning in 2.02s ==================
+
+=== GATE 7: npm.cmd --prefix frontend run lint ===
+Command:   npm.cmd --prefix frontend run lint
+Exit Code: 0
+Wall Time: 49.385s
+Output:
+> commerce-ai-frontend@0.1.0 lint
+> eslint src tests
+
+=== GATE 8: npm.cmd --prefix frontend run typecheck ===
+Command:   npm.cmd --prefix frontend run typecheck
+Exit Code: 0
+Wall Time: 14.135s
+Output:
+> commerce-ai-frontend@0.1.0 typecheck
+> tsc --noEmit
+
+=== GATE 9: npm.cmd --prefix frontend test ===
+Command:   npm.cmd --prefix frontend test
+Exit Code: 0
+Wall Time: 49.676s
+Reported:  Test Files 9 passed (9); Tests 55 passed (55); Duration 40.89s
+Output Summary:
+> commerce-ai-frontend@0.1.0 test
+> vitest run
+
+ RUN  v3.2.7 D:/AI Projects/ai_for_e_commerce/frontend
+
+ ✓ tests/unit/api.test.ts (7 tests) 107ms
+ ✓ tests/integration/proxy-routes.test.ts (8 tests) 178ms
+ ✓ tests/unit/storage-and-format.test.ts (5 tests) 265ms
+ ✓ tests/unit/feedback-buttons.test.tsx (2 tests) 491ms
+ ✓ tests/unit/offer-card-and-banners.test.tsx (8 tests) 962ms
+ ✓ tests/unit/sse-parser.test.ts (2 tests) 14ms
+ ✓ tests/integration/app-shell.test.tsx (4 tests) 1797ms
+ ✓ tests/integration/phase3-e2e.test.tsx (5 tests) 7523ms
+ ✓ tests/integration/shopping-workspace.test.tsx (14 tests) 12789ms
+
+ Test Files  9 passed (9)
+      Tests  55 passed (55)
+   Duration  40.89s (transform 2.38s, setup 40.19s, collect 21.45s, tests 24.13s, environment 119.65s, prepare 8.00s)
+
+=== GATE 10: npm.cmd --prefix frontend run build ===
+Command:   npm.cmd --prefix frontend run build
+Exit Code: 0
+Wall Time: 53.238s
+Standalone Check:
+  EXISTS=True
+  PATH=D:\AI Projects\ai_for_e_commerce\frontend\.next\standalone\server.js
+  SIZE_BYTES=6443
+  LAST_WRITE=2026-12-21T00:04:34.8465143Z
+Output:
+> commerce-ai-frontend@0.1.0 build
+> next build
+
+   ▲ Next.js 15.5.29
+   - Environments: .env.local
+
+   Creating an optimized production build ...
+ ✓ Compiled successfully in 4.4s
+   Linting and checking validity of types ...
+   Collecting page data ...
+   Generating static pages (0/4) ...
+ ✓ Generating static pages (4/4)
+   Finalizing page optimization ...
+   Collecting build traces ...
+
+Route (app)                                 Size  First Load JS
+┌ ○ /                                    10.7 kB         127 kB
+├ ○ /_not-found                            993 B         104 kB
+├ ƒ /api/health                            127 B         103 kB
+└ ƒ /api/v1/[...path]                      127 B         103 kB
++ First Load JS shared by all             103 kB
+  ├ chunks/255-73938ce8a8eac1ad.js       46.6 kB
+  ├ chunks/4bd1b696-c023c6e3521b1417.js  54.2 kB
+  └ other shared chunks (total)          1.96 kB
+
+=== GATE 11: docker compose config --quiet ===
+Command:   docker compose config --quiet
+Docker CLI: C:\Program Files\Docker\Docker\resources\bin\docker.exe (present)
+Exit Code: 0
+Wall Time: 0.512s
+Output:
+time="2026-12-20T16:04:35-08:00" level=warning msg="project has been loaded without an explicit name from a symlink. Using name \"ai_for_e_commerce\""
+
+=== GATE 12: SDD Skills Consistency Check ===
+Command:   uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py
+Exit Code: 0
+Wall Time: 0.276s
+Output:
+Baseline 223,028B, Current 113,940B, Reduction 48.9%
+Skills PASS
+
+=== DIAGNOSTIC D1: Pytest Slowest 15 Tests (Read-Only F-01 Profiling) ===
+Command:   uv run --directory backend --no-sync pytest --durations=15 -q
+Exit Code: 0
+Wall Time: 54.806s
+Reported:  321 passed, 2 deselected, 1 warning in 52.55s
+Output:
+============================ slowest 15 durations =============================
+6.51s call     tests/integration/test_fastapi_endpoints.py::test_lifespan_db_fallback_and_500_error_masking
+6.18s call     tests/integration/test_phase5_e2e.py::test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_closed
+4.58s call     tests/integration/test_phase5_e2e.py::test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadline
+2.43s call     tests/integration/test_phase2_e2e.py::test_e2e_sqlalchemy_fallback_startup_and_midflight_across_requests
+2.08s call     tests/unit/test_session_stores.py::test_session_factory_fallback_on_init_and_runtime_errors
+1.37s call     tests/evals/test_golden_evals.py::test_golden_arabic_english_evaluation_gate
+1.10s call     tests/unit/test_cache_warming.py::test_t7_1_warming_cli_subprocess_dry_run_exits_zero
+0.82s call     tests/integration/test_distributed_rate_limit_middleware.py::test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown
+0.81s call     tests/integration/test_phase5_e2e.py::test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
+0.74s call     tests/integration/test_phase2_e2e.py::test_e2e_separate_lifecycles_sqlite_persistence_and_native_wiring
+0.72s call     tests/integration/test_phase5_e2e.py::test_phase5_pi1_s5_signed_session_scope_and_never_say_guardrails
+0.63s call     tests/integration/test_feedback_endpoint.py::test_feedback_error_edges_401_422_503_outages_fallback_and_openapi
+0.60s call     tests/integration/test_chat_stream_endpoint.py::test_chat_stream_gate_parity_error_safety_and_disconnect_completion
+0.57s call     tests/integration/test_phase2_e2e.py::test_e2e_search_zero_llm_markets_health_and_catalog_outage
+0.47s call     tests/integration/test_session_quota_spend_endpoints.py::test_daily_session_and_ip_quotas_429_and_redis_fail_open
+321 passed, 2 deselected, 1 warning in 52.55s
+
+=== POST-RUN WORKING TREE CHECK ===
+$ git status --short
+(Verified clean prior to writing this log file; zero tracked files modified.)
+
+
+================================================================================
+Stage 1A / PROFILE L2 Post-Fix Re-Verification — HEAD 9533820
+================================================================================
+Timestamp (UTC): 2026-12-22T04:57:31Z .. 2026-12-22T05:02:35Z
+Workspace:       d:\AI Projects\ai_for_e_commerce
+Branch:          launch-fix/v0.1.0-rc3
+HEAD:            9533820
+Landed Commits (since 53b10d7 baseline):
+  4cbd1b6 fix(observability): enforce post-traceback secret redaction and hide validation inputs (F-04, F-05)
+  2aaf49c fix(evals): enforce negative-control discrimination and prod-parity in eval harness (F-38, F-39)
+  17fbe4e fix(tests): eliminate slow real-time sleeps to meet INV-07 <30s budget (F-01)
+  a18727a fix(infra): add spend-ledger CloudWatch alarms, Serper CFN pricing param, and harden live-evals workflow (F-09, F-57, F-39)
+  c08e4f6 fix(pricing): update GA rates, model-aware thinking controls, and credit/failure metering (F-08, F-35, F-57, F-93, F-54)
+  ccac775 fix(privacy): unify keyed telemetry HMAC, mask Langfuse PII, and add session erasure/purge (F-11)
+  318fd69 fix(quota): enforce staging/prod fail-closed defaults, spend-record latch, and single app init (F-06, F-09, F-01)
+  9533820 fix(integration): wire credit/failure spend metering, CORS DELETE, and GA rate test sync (F-08, F-11, F-57)
+OS / Shell:      Windows (win32) / Windows PowerShell 5.1
+Live API Calls:  NONE ($0.00 spent; @pytest.mark.live deselected by default via -m "not live")
+
+--------------------------------------------------------------------------------
+POST-FIX SUMMARY TABLE (HEAD 9533820 — 12/12 PASS)
+--------------------------------------------------------------------------------
+| #  | Gate Command | Exit | Wall (s) | Reported Metric / Count | Verdict |
+|----|--------------|------|----------|-------------------------|---------|
+| 1  | uv lock --check --directory backend | 0 | 0.275 | Resolved 98 packages in 48ms | PASS |
+| 2  | uv run --directory backend --no-sync ruff check . | 0 | 1.299 | All checks passed! | PASS |
+| 3  | uv run --directory backend --no-sync ruff format --check . | 0 | 0.307 | 125 files already formatted | PASS |
+| 4  | uv run --directory backend --no-sync mypy src | 0 | 5.361 | 0 issues in 72 source files | PASS |
+| 5  | uv run --directory backend --no-sync pytest -v | 0 | 30.860 (warm) / 41.196 (cold+contended) | 368 passed, 2 deselected, 1 warning in 28.58s (warm) / 30.24s (cold+contended) | PASS (INV-07 < 30s warm; narrow 1.42s Windows margin) |
+| 6  | uv run --directory backend --no-sync pytest tests/evals -v | 0 | 3.211 | 1 passed, 1 deselected, 1 warning in 1.25s | PASS |
+| 7  | npm.cmd --prefix frontend run lint | 0 | 45.870 | eslint src tests (0 errors/warnings) | PASS |
+| 8  | npm.cmd --prefix frontend run typecheck | 0 | 11.945 | tsc --noEmit (0 errors) | PASS |
+| 9  | npm.cmd --prefix frontend test | 0 | 46.829 | 9 files, 56 passed (Vitest 38.93s) | PASS |
+| 10 | npm.cmd --prefix frontend run build | 0 | 49.151 | Next.js 15.5.29 build + standalone server.js (6443 B) | PASS |
+| 11 | docker compose config --quiet | 0 | 0.892 | Valid config (1 symlink project-name warning) | PASS |
+| 12 | uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py | 0 | 0.359 | Skills PASS (Baseline 223,028B -> 113,940B, -48.9%) | PASS |
+
+--------------------------------------------------------------------------------
+INV-07 / F-01 POST-FIX TIMING ANALYSIS (HEAD 9533820 vs 53b10d7)
+--------------------------------------------------------------------------------
+- Baseline (53b10d7): 321 passed, 2 deselected in 53.70s (wall 60.360s) -> FAIL (+23.70s over 30s).
+- Post-Fix (9533820): 368 passed, 2 deselected (+47 net new offline tests, 0 failures):
+  * Run 5a (first cold bytecode run while guard-1b ran parallel Python probes):
+      Pytest reported: 30.24s | Wall-clock: 41.196s
+  * Run 5b (warm uncontended repeat after guard-1b completed):
+      Pytest reported: 28.58s | Wall-clock: 30.860s
+- Delta (warm 9533820 vs 53b10d7): -25.12s (-46.8%) while executing +47 more tests.
+- Verdict: PASS on warm uncontended pytest duration (28.58s < 30.0s INV-07 ceiling),
+  with a transparent caveat that the Windows margin is tight (1.42s below 30s; cold/contended
+  run hit 30.24s pytest / 41.20s wall, warm wall 30.86s including uv/Python startup).
+
+--------------------------------------------------------------------------------
+POST-FIX DETAILED COMMAND LOGS (HEAD 9533820)
+--------------------------------------------------------------------------------
+
+=== GATE 1: uv lock --check --directory backend ===
+Command:   uv lock --check --directory backend
+Exit Code: 0
+Wall Time: 0.275s
+Output:
+Resolved 98 packages in 48ms
+
+=== GATE 2: uv run --directory backend --no-sync ruff check . ===
+Command:   uv run --directory backend --no-sync ruff check .
+Exit Code: 0
+Wall Time: 1.299s
+Output:
+All checks passed!
+
+=== GATE 3: uv run --directory backend --no-sync ruff format --check . ===
+Command:   uv run --directory backend --no-sync ruff format --check .
+Exit Code: 0
+Wall Time: 0.307s
+Output:
+125 files already formatted
+
+=== GATE 4: uv run --directory backend --no-sync mypy src ===
+Command:   uv run --directory backend --no-sync mypy src
+Exit Code: 0
+Wall Time: 5.361s
+Output:
+Success: no issues found in 72 source files
+
+=== GATE 5a (COLD / CONTENDED): uv run --directory backend --no-sync pytest -v ===
+Command:   uv run --directory backend --no-sync pytest -v
+Exit Code: 0
+Wall Time: 41.196s
+Reported:  368 passed, 2 deselected, 1 warning in 30.24s (collected 370 items / 2 deselected / 368 selected; 0 failures)
+
+=== GATE 5b (WARM / UNCONTENDED): uv run --directory backend --no-sync pytest -v ===
+Command:   uv run --directory backend --no-sync pytest -v
+Exit Code: 0
+Wall Time: 30.860s
+Reported:  368 passed, 2 deselected, 1 warning in 28.58s (0 failures)
+Warning (non-fatal third-party):
+  LangChainPendingDeprecationWarning in langgraph/cache/base/__init__.py:8 (allowed_objects)
+
+=== GATE 6: uv run --directory backend --no-sync pytest tests/evals -v ===
+Command:   uv run --directory backend --no-sync pytest tests/evals -v
+Exit Code: 0
+Wall Time: 3.211s
+Reported:  1 passed, 1 deselected, 1 warning in 1.25s
+
+=== GATE 7: npm.cmd --prefix frontend run lint ===
+Command:   npm.cmd --prefix frontend run lint
+Exit Code: 0
+Wall Time: 45.870s
+Output:
+> commerce-ai-frontend@0.1.0 lint
+> eslint src tests
+
+=== GATE 8: npm.cmd --prefix frontend run typecheck ===
+Command:   npm.cmd --prefix frontend run typecheck
+Exit Code: 0
+Wall Time: 11.945s
+Output:
+> commerce-ai-frontend@0.1.0 typecheck
+> tsc --noEmit
+
+=== GATE 9: npm.cmd --prefix frontend test ===
+Command:   npm.cmd --prefix frontend test
+Exit Code: 0
+Wall Time: 46.829s
+Reported:  Test Files 9 passed (9); Tests 56 passed (56); Duration 38.93s
+Files:
+  storage-and-format.test.ts (5), proxy-routes.test.ts (9), api.test.ts (7),
+  feedback-buttons.test.tsx (2), offer-card-and-banners.test.tsx (8),
+  sse-parser.test.ts (2), app-shell.test.tsx (4), phase3-e2e.test.tsx (5),
+  shopping-workspace.test.tsx (14).
+
+=== GATE 10: npm.cmd --prefix frontend run build ===
+Command:   npm.cmd --prefix frontend run build
+Exit Code: 0
+Wall Time: 49.151s
+Standalone Check:
+  EXISTS=True
+  PATH=D:\AI Projects\ai_for_e_commerce\frontend\.next\standalone\server.js
+  SIZE_BYTES=6443
+  LAST_WRITE=2026-12-22T05:01:49.8495895Z
+Output Summary:
+  Next.js 15.5.29 — Compiled successfully in 4.5s; Generating static pages (4/4)
+  Routes: / (10.7 kB / 127 kB), /_not-found (993 B / 104 kB),
+          /api/health (127 B / 103 kB), /api/v1/[...path] (127 B / 103 kB).
+
+=== GATE 11: docker compose config --quiet ===
+Command:   docker compose config --quiet
+Exit Code: 0
+Wall Time: 0.892s
+Output:
+time="2026-12-21T21:01:50-08:00" level=warning msg="project has been loaded without an explicit name from a symlink. Using name \"ai_for_e_commerce\""
+
+=== GATE 12: SDD Skills Consistency Check ===
+Note:      `scripts/check_skills_consistency.py` does not exist; ran canonical PROFILE script:
+Command:   uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py
+Exit Code: 0
+Wall Time: 0.359s
+Output:
+Baseline 223,028B, Current 113,940B, Reduction 48.9%
+Skills PASS
