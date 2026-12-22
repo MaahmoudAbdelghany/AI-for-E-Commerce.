@@ -149,7 +149,9 @@ class RedisDistributedLock:
         sanitized = sanitize_redis_text(str(exc), self._secret_password)
         return sanitized if sanitized else type(exc).__name__
 
-    def _effective_timeout(self) -> float:
+    def _effective_timeout(self, *, ignore_deadline_budget: bool = False) -> float:
+        if ignore_deadline_budget:
+            return self._operation_timeout_seconds
         budget = get_current_deadline_budget()
         if budget is None:
             return self._operation_timeout_seconds
@@ -161,7 +163,13 @@ class RedisDistributedLock:
             )
         return min(self._operation_timeout_seconds, remaining)
 
-    async def _run_guarded(self, operation: str, coro_fn: Callable[[], Any]) -> Any:
+    async def _run_guarded(
+        self,
+        operation: str,
+        coro_fn: Callable[[], Any],
+        *,
+        ignore_deadline_budget: bool = False,
+    ) -> Any:
         is_half_open_probe = False
         if self._circuit_open_until is not None:
             now_mono = self._monotonic_clock()
@@ -179,7 +187,9 @@ class RedisDistributedLock:
             is_half_open_probe = True
 
         try:
-            timeout_seconds = self._effective_timeout()
+            timeout_seconds = self._effective_timeout(
+                ignore_deadline_budget=ignore_deadline_budget,
+            )
             result = await asyncio.wait_for(coro_fn(), timeout=timeout_seconds)
         except DistributedLockError:
             raise
@@ -255,7 +265,11 @@ class RedisDistributedLock:
                     continue
             return False
 
-        released: bool = await self._run_guarded("release", _op)
+        released: bool = await self._run_guarded(
+            "release",
+            _op,
+            ignore_deadline_budget=True,
+        )
         return released
 
     async def aclose(self) -> None:

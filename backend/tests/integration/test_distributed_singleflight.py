@@ -276,6 +276,8 @@ async def test_t2_2_waiter_polling_window_expiry_falls_through_within_budget() -
         lock_ttl_ms=3000,
         lock_poll_interval_ms=50,
         waiter_fetch_reserve_seconds=1.0,
+        fetch_budget_seconds=1.25,
+        poll_jitter_ratio=0.0,
         clock=clock,
         sleep=_fake_sleep,
     )
@@ -325,6 +327,8 @@ async def test_t2_3_waiter_tight_deadline_skips_polling_immediately() -> None:
         lock_ttl_ms=3000,
         lock_poll_interval_ms=50,
         waiter_fetch_reserve_seconds=1.0,
+        fetch_budget_seconds=0.8,
+        poll_jitter_ratio=0.0,
         clock=clock,
         sleep=_never_sleep,
     )
@@ -668,3 +672,243 @@ async def test_t2_5_and_t7_2_main_lifespan_lock_wiring_and_lockfree_reads(
         assert redis_close_calls == 0
     finally:
         await original_aclose()
+
+
+async def test_f53_dying_leader_budget_does_not_poison_coalesced_waiters() -> None:
+    """F-53 — Isolated fetch budget prevents dying 0.01s leader from failing 3.0s peer."""
+    from commerce_ai.domain.errors import CatalogProviderError
+    from commerce_ai.domain.resilience import get_current_deadline_budget
+
+    seed = SeedCatalogProvider()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    observed_fetch_remaining: list[float] = []
+
+    class _BudgetCheckingProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            self.calls += 1
+            fetch_budget = get_current_deadline_budget()
+            assert fetch_budget is not None
+            observed_fetch_remaining.append(fetch_budget.remaining())
+            started.set()
+            await release.wait()
+            # Even after leader's 0.01s budget expired, shared fetch budget MUST still be healthy!
+            assert fetch_budget.remaining() > 1.0
+            raw = await seed.search_offers(search_intent)
+            return CatalogSearchResult(
+                offers=raw.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=2,
+            )
+
+    upstream = _BudgetCheckingProvider()
+    cached = CachedCatalogProvider(
+        upstream,
+        InMemoryTTLCache(),
+        ttl_seconds=600,
+        fetch_budget_seconds=3.0,
+    )
+
+    async def _run_with_budget(seconds: float) -> CatalogSearchResult:
+        tok = bind_deadline_budget(DeadlineBudget(seconds))
+        try:
+            return await cached.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+
+    leader_task = asyncio.create_task(_run_with_budget(0.01))
+    await started.wait()
+    follower_1 = asyncio.create_task(_run_with_budget(3.0))
+    follower_2 = asyncio.create_task(_run_with_budget(3.0))
+
+    with pytest.raises(CatalogProviderError, match="exceeded request deadline budget") as lead_exc:
+        await leader_task
+    assert lead_exc.value.billable_credits == 0
+
+    release.set()
+    res1, res2 = await asyncio.gather(follower_1, follower_2)
+    assert upstream.calls == 1
+    assert observed_fetch_remaining[0] > 2.0
+    assert len(res1.offers) >= 1
+    assert res1.offers == res2.offers
+    # F-54 billing: strictly 1 surviving follower claims credits; other gets cache_hit=True.
+    assert sorted([res1.billable_credits, res2.billable_credits]) == [0, 2]
+    assert sorted([res1.cache_hit, res2.cache_hit]) == [False, True]
+
+
+async def test_f53_finally_releases_distributed_lock_at_zero_budget() -> None:
+    """F-53 — Holder releases Redis distributed lock in finally even when fetch budget hits 0."""
+    from commerce_ai.domain.errors import CatalogProviderError
+
+    clock = _FakeClock(initial=500.0)
+    seed = SeedCatalogProvider()
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    redis_lock = RedisDistributedLock(
+        client=fake_redis,
+        key_prefix="commerce_ai:lock:catalog",
+        operation_timeout_seconds=0.25,
+        clock=clock,
+    )
+    try:
+        # 1. Upstream succeeds right as fetch_budget hits 0 -> lock MUST still be released.
+        class _BudgetExhaustingOkProvider:
+            async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+                clock.advance(5.0)  # fetch_budget (3.0s) is now at 0.0!
+                return await seed.search_offers(search_intent)
+
+        ok_provider = CachedCatalogProvider(
+            _BudgetExhaustingOkProvider(),
+            InMemoryTTLCache(),
+            ttl_seconds=600,
+            distributed_lock=redis_lock,
+            fetch_budget_seconds=3.0,
+            clock=clock,
+        )
+        ok_intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+        ok_res = await ok_provider.search_offers(ok_intent)
+        assert len(ok_res.offers) >= 1
+        ok_lock_key = f"commerce_ai:lock:catalog:{ok_provider.cache_key(ok_intent)}"
+        assert await fake_redis.get(ok_lock_key) is None
+
+        # 2. Upstream raises CatalogProviderError at rem == 0 -> lock MUST still be released.
+        class _BudgetExhaustingFailProvider:
+            async def search_offers(self, _search_intent: SearchIntent) -> CatalogSearchResult:
+                clock.advance(5.0)
+                raise CatalogProviderError(provider="serper", retriable=True, reason="timeout")
+
+        fail_provider = CachedCatalogProvider(
+            _BudgetExhaustingFailProvider(),
+            InMemoryTTLCache(),
+            ttl_seconds=600,
+            distributed_lock=redis_lock,
+            fetch_budget_seconds=3.0,
+            clock=clock,
+        )
+        fail_intent = SearchIntent(query="iPhone 15", country=CountryCode.SA, language="en")
+        with pytest.raises(CatalogProviderError):
+            await fail_provider.search_offers(fail_intent)
+        fail_lock_key = f"commerce_ai:lock:catalog:{fail_provider.cache_key(fail_intent)}"
+        assert await fake_redis.get(fail_lock_key) is None
+    finally:
+        await redis_lock.aclose()
+        await fake_redis.aclose()
+
+
+async def test_f53_early_holder_failure_reacquires_lock_without_stampede() -> None:
+    """F-53 — Early holder failure elects 1 waiter via lock re-acquire; CacheStoreError aborts."""
+    from commerce_ai.domain.errors import CatalogProviderError
+
+    seed = SeedCatalogProvider()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+    shared_cache = InMemoryTTLCache()
+    shared_lock = InMemoryDistributedLock()
+
+    holder1_entered = asyncio.Event()
+    holder1_fail_now = asyncio.Event()
+    upstream_calls = 0
+
+    class _FailOnceThenSucceedProvider:
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            nonlocal upstream_calls
+            upstream_calls += 1
+            if upstream_calls == 1:
+                holder1_entered.set()
+                await holder1_fail_now.wait()
+                raise CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason="transient 503",
+                    billable_credits=1,
+                )
+            raw = await seed.search_offers(search_intent)
+            return CatalogSearchResult(
+                offers=raw.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=1,
+            )
+
+    upstream = _FailOnceThenSucceedProvider()
+    containers = [
+        CachedCatalogProvider(
+            upstream,
+            shared_cache,
+            ttl_seconds=600,
+            distributed_lock=shared_lock,
+            lock_ttl_ms=3000,
+            lock_poll_interval_ms=10,
+            lock_reacquire_interval_ms=20,
+            poll_jitter_ratio=0.0,
+        )
+        for _ in range(6)
+    ]
+
+    # Container 0 acquires lock first; containers 1..5 enter _wait_for_holder_or_fetch.
+    holder_task = asyncio.create_task(containers[0].search_offers(intent))
+    await holder1_entered.wait()
+    waiter_tasks = [asyncio.create_task(c.search_offers(intent)) for c in containers[1:]]
+    await asyncio.sleep(0.005)
+
+    # Holder 0 fails early and releases lock; strictly 1 waiter re-acquires & fetches!
+    holder1_fail_now.set()
+    with pytest.raises(CatalogProviderError, match="transient 503"):
+        await holder_task
+
+    waiter_results = await asyncio.gather(*waiter_tasks)
+    # Total upstream calls = 1 (failed holder) + 1 (single recovery winner) -> ZERO 5/5 stampede!
+    assert upstream_calls == 2
+    assert len(waiter_results) == 5
+    assert all(len(r.offers) >= 1 for r in waiter_results)
+    # Exactly 1 waiter paid billable_credits=1; the other 4 got L1 cache_hit=True, credits=0!
+    assert sorted(r.billable_credits for r in waiter_results) == [0, 0, 0, 0, 1]
+    assert sorted(r.cache_hit for r in waiter_results) == [False, True, True, True, True]
+
+    # CacheStoreError during polling aborts poll loop on the very first poll (no 3s spin).
+    clock = _FakeClock(initial=800.0)
+    poll_sleeps = 0
+
+    async def _counting_sleep(seconds: float) -> None:
+        nonlocal poll_sleeps
+        poll_sleeps += 1
+        clock.advance(seconds)
+
+    class _AlwaysHeldLock:
+        async def acquire(self, key: str, *, ttl_ms: int) -> str | None:
+            return None
+
+        async def release(self, key: str, token: str) -> bool:
+            return False
+
+        async def aclose(self) -> None:
+            return None
+
+    class _ErrorCache:
+        async def get(self, key: str) -> str | None:
+            raise CacheStoreError("redis get failed")
+
+        async def set(self, key: str, value: str, ttl_seconds: int) -> None:
+            raise CacheStoreError("redis set failed")
+
+        async def delete(self, key: str) -> None:
+            return None
+
+    abort_provider = CachedCatalogProvider(
+        seed,
+        cast(CacheStore, _ErrorCache()),
+        ttl_seconds=600,
+        distributed_lock=_AlwaysHeldLock(),
+        lock_ttl_ms=3000,
+        lock_poll_interval_ms=50,
+        fetch_budget_seconds=3.0,
+        poll_jitter_ratio=0.0,
+        clock=clock,
+        sleep=_counting_sleep,
+    )
+    abort_res = await abort_provider.search_offers(intent)
+    assert len(abort_res.offers) >= 1
+    assert poll_sleeps == 1  # Aborted immediately after first CacheStoreError poll!

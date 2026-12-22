@@ -330,6 +330,99 @@ async def test_t1_5_factories_lock_resolution_and_shared_client_ownership() -> N
         assert provider._lock_poll_interval_ms == 75
         assert provider._lock_operation_timeout_seconds == 0.35
         assert provider._lock_key_prefix == "custom:lock"
-        assert provider._waiter_fetch_reserve_seconds == 1.25
+        # F-53: waiter_fetch_reserve_seconds is decoupled and capped at <= 1.2s
+        assert provider._waiter_fetch_reserve_seconds == 1.2
+        assert provider._fetch_budget_seconds == enabled_settings.request_deadline_seconds
+
+        # Higher serper_timeout_seconds (2.2s) stays decoupled at 1.2s; smaller (0.9s) stays 0.9s.
+        wide_settings = AppSettings(
+            _env_file=None,
+            serper_timeout_seconds=2.2,
+            request_deadline_seconds=3.0,
+        )
+        wide_provider = create_catalog_provider(wide_settings, cache=InMemoryTTLCache())
+        assert isinstance(wide_provider, CachedCatalogProvider)
+        assert wide_provider._waiter_fetch_reserve_seconds == 1.2
+        assert wide_provider._fetch_budget_seconds == 3.0
+
+        tight_settings = AppSettings(
+            _env_file=None,
+            serper_timeout_seconds=0.9,
+            request_deadline_seconds=3.0,
+        )
+        tight_provider = create_catalog_provider(tight_settings, cache=InMemoryTTLCache())
+        assert isinstance(tight_provider, CachedCatalogProvider)
+        assert tight_provider._waiter_fetch_reserve_seconds == 0.9
     finally:
         await backing.aclose()
+
+
+async def test_f53_redis_lock_release_executes_when_deadline_budget_exhausted() -> None:
+    """F-53 — RedisDistributedLock.release() ignores exhausted DeadlineBudget; acquire() skips."""
+    clock = _FakeMonotonicClock(initial=200.0)
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    lock = RedisDistributedLock(
+        client=fake_redis,
+        key_prefix="commerce_ai:lock:catalog",
+        operation_timeout_seconds=0.25,
+        clock=clock,
+    )
+    try:
+        key = "l1:1:eg:both:en:anker"
+        redis_key = f"commerce_ai:lock:catalog:{key}"
+        token = await lock.acquire(key, ttl_ms=3000)
+        assert token is not None
+        assert await fake_redis.get(redis_key) == token
+
+        # Exhaust DeadlineBudget completely (remaining == 0.0).
+        exhausted = DeadlineBudget(1.0, clock=clock)
+        clock.advance(2.0)
+        assert exhausted.remaining() == 0.0
+
+        ctx_token = bind_deadline_budget(exhausted)
+        try:
+            # acquire() STILL respects exhausted budget and fails fast.
+            with pytest.raises(DistributedLockError, match="deadline budget exhausted"):
+                await lock.acquire("l1:1:eg:both:en:other", ttl_ms=3000)
+
+            # release() MUST still execute with independent timeout and delete the Redis key!
+            released = await lock.release(key, token)
+            assert released is True
+        finally:
+            reset_deadline_budget(ctx_token)
+
+        assert await fake_redis.get(redis_key) is None
+    finally:
+        await lock.aclose()
+        await fake_redis.aclose()
+
+
+async def test_f64_in_memory_distributed_lock_prunes_expired_and_enforces_max_entries() -> None:
+    """F-64 — InMemoryDistributedLock prunes expired unreleased entries and caps max_entries."""
+    with pytest.raises(ValueError, match="max_entries"):
+        InMemoryDistributedLock(max_entries=0)
+
+    clock = _FakeMonotonicClock(initial=100.0)
+    lock = InMemoryDistributedLock(clock=clock, max_entries=3)
+    assert lock.max_entries == 3
+
+    # Acquire 3 keys and let them expire without ever calling release().
+    for idx in range(3):
+        tok = await lock.acquire(f"expired-{idx}", ttl_ms=1000)
+        assert tok is not None
+    assert len(lock._entries) == 3
+
+    # Advance past expiry and acquire 1 new key -> all 3 expired entries pruned automatically.
+    clock.advance(1.5)
+    fresh_tok = await lock.acquire("fresh-key", ttl_ms=5000)
+    assert fresh_tok is not None
+    assert list(lock._entries.keys()) == ["fresh-key"]
+
+    # Fill beyond max_entries with live keys -> cap is strictly enforced (never > max_entries).
+    for idx in range(5):
+        tok = await lock.acquire(f"live-{idx}", ttl_ms=5000)
+        assert tok is not None
+        assert len(lock._entries) <= 3
+
+    await lock.aclose()
+    assert lock._entries == {}

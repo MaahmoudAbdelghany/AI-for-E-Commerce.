@@ -64,6 +64,19 @@ def create_catalog_provider(
         )
 
     if cache is not None:
+        raw_reserve = getattr(settings, "distributed_lock_waiter_reserve_seconds", None)
+        if isinstance(raw_reserve, (int, float)) and raw_reserve > 0.0:
+            waiter_fetch_reserve_seconds = float(raw_reserve)
+        else:
+            # Decouple waiter poll reserve from larger Serper timeouts (e.g. 2.2s) so
+            # waiters retain an adequate coalescing poll window inside request_deadline_seconds.
+            waiter_fetch_reserve_seconds = min(float(settings.serper_timeout_seconds), 1.2)
+        # Bound upstream fetch + fast-fail retry cleanly so full-timeout attempts do not fire
+        # wasted background retries, while fast failures (e.g. quick 503) retain a full retry.
+        upstream_fetch_timeout_seconds = min(
+            float(settings.request_deadline_seconds),
+            float(settings.serper_timeout_seconds) + 0.14,
+        )
         return CachedCatalogProvider(
             provider=provider,
             cache=cache,
@@ -74,6 +87,8 @@ def create_catalog_provider(
             lock_poll_interval_ms=settings.distributed_lock_poll_interval_ms,
             lock_operation_timeout_seconds=settings.distributed_lock_operation_timeout_seconds,
             lock_key_prefix=settings.distributed_lock_key_prefix,
-            waiter_fetch_reserve_seconds=settings.serper_timeout_seconds,
+            waiter_fetch_reserve_seconds=waiter_fetch_reserve_seconds,
+            fetch_budget_seconds=float(settings.request_deadline_seconds),
+            upstream_fetch_timeout_seconds=upstream_fetch_timeout_seconds,
         )
     return provider

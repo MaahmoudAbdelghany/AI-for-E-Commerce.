@@ -1,7 +1,11 @@
 """Resilient TTL caching decorator with single-flight coalescing wrapping CatalogProvider."""
 
 import asyncio
+import contextvars
+import json
 import logging
+import math
+import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -14,7 +18,12 @@ from commerce_ai.config.settings import scrub_sensitive_text
 from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError, DistributedLockError
 from commerce_ai.domain.models import CatalogSearchResult, SearchIntent
 from commerce_ai.domain.ports import CacheStore, CatalogProvider, DistributedLock
-from commerce_ai.domain.resilience import get_current_deadline_budget
+from commerce_ai.domain.resilience import (
+    DeadlineBudget,
+    bind_deadline_budget,
+    get_current_deadline_budget,
+    reset_deadline_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +39,7 @@ class _InFlightEntry:
     """Tracks one in-process single-flight fetch so billing is claimed strictly once."""
 
     task: asyncio.Task[CatalogSearchResult]
+    active_waiters: int = 0
     leader_abandoned: bool = False
     billing_claimed: bool = False
 
@@ -59,12 +69,30 @@ class CachedCatalogProvider:
         distributed_lock: DistributedLock | None = None,
         lock_ttl_ms: int = 3000,
         lock_poll_interval_ms: int = 50,
+        lock_reacquire_interval_ms: int = 150,
         lock_operation_timeout_seconds: float = 0.25,
         lock_key_prefix: str = "commerce_ai:lock:catalog",
         waiter_fetch_reserve_seconds: float = 1.0,
+        fetch_budget_seconds: float = 3.0,
+        upstream_fetch_timeout_seconds: float | None = None,
+        poll_jitter_ratio: float = 0.2,
+        empty_result_ttl_seconds: int = 60,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
+        if not math.isfinite(fetch_budget_seconds) or fetch_budget_seconds <= 0.0:
+            raise ValueError("fetch_budget_seconds must be finite and positive")
+        if upstream_fetch_timeout_seconds is not None and (
+            not math.isfinite(upstream_fetch_timeout_seconds)
+            or upstream_fetch_timeout_seconds <= 0.0
+        ):
+            raise ValueError("upstream_fetch_timeout_seconds must be finite and positive")
+        if lock_reacquire_interval_ms <= 0:
+            raise ValueError("lock_reacquire_interval_ms must be positive")
+        if not math.isfinite(poll_jitter_ratio) or not (0.0 <= poll_jitter_ratio < 1.0):
+            raise ValueError("poll_jitter_ratio must be in [0.0, 1.0)")
+        if empty_result_ttl_seconds <= 0:
+            raise ValueError("empty_result_ttl_seconds must be positive")
         self._provider = provider
         self._cache = cache
         self._ttl_seconds = ttl_seconds
@@ -73,9 +101,18 @@ class CachedCatalogProvider:
         self._distributed_lock = distributed_lock
         self._lock_ttl_ms = lock_ttl_ms
         self._lock_poll_interval_ms = lock_poll_interval_ms
+        self._lock_reacquire_interval_ms = int(lock_reacquire_interval_ms)
         self._lock_operation_timeout_seconds = lock_operation_timeout_seconds
         self._lock_key_prefix = lock_key_prefix.strip().rstrip(":")
         self._waiter_fetch_reserve_seconds = waiter_fetch_reserve_seconds
+        self._fetch_budget_seconds = float(fetch_budget_seconds)
+        self._upstream_fetch_timeout_seconds = (
+            float(upstream_fetch_timeout_seconds)
+            if upstream_fetch_timeout_seconds is not None
+            else None
+        )
+        self._poll_jitter_ratio = float(poll_jitter_ratio)
+        self._empty_result_ttl_seconds = int(empty_result_ttl_seconds)
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
         self._sleep: Callable[[float], Awaitable[None]] = (
             sleep if sleep is not None else asyncio.sleep
@@ -84,6 +121,7 @@ class CachedCatalogProvider:
         self._lock = asyncio.Lock()
         self._key_locks: dict[str, _KeyLockEntry] = {}
         self._in_flight: dict[str, _InFlightEntry] = {}
+        self._cache_write_seq: int = 0
 
     def cache_key(self, intent: SearchIntent) -> str:
         """Return active L1 cache key for intent under this provider's catalog_version."""
@@ -111,15 +149,39 @@ class CachedCatalogProvider:
         ]
         return result.model_copy(update={"offers": stamped_offers, "cache_hit": False})
 
-    def _is_fresh(self, cached_result: CatalogSearchResult) -> bool:
-        timestamps = [
-            offer.fetched_at for offer in cached_result.offers if offer.fetched_at is not None
-        ]
-        if not timestamps:
-            return True
-        oldest = min(timestamps)
-        age_seconds = (self._now_utc() - oldest).total_seconds()
-        return age_seconds <= self._ttl_seconds
+    def _is_fresh(
+        self,
+        cached_result: CatalogSearchResult,
+        *,
+        cached_at: datetime | None = None,
+    ) -> bool:
+        if cached_result.offers:
+            timestamps = [
+                offer.fetched_at for offer in cached_result.offers if offer.fetched_at is not None
+            ]
+            if not timestamps:
+                return True
+            oldest = min(timestamps)
+            age_seconds = (self._now_utc() - oldest).total_seconds()
+            return age_seconds <= self._ttl_seconds
+
+        # Empty L1 entries (offers=[]) MUST carry a timestamp and honor active/negative TTL.
+        if cached_at is None:
+            return False
+        effective_empty_ttl = min(self._ttl_seconds, self._empty_result_ttl_seconds)
+        age_seconds = (self._now_utc() - cached_at.astimezone(UTC)).total_seconds()
+        return age_seconds <= effective_empty_ttl
+
+    def _serialize_for_cache(self, result: CatalogSearchResult) -> tuple[str, int]:
+        cached_payload = result.model_copy(update={"billable_credits": 0})
+        if cached_payload.offers:
+            return cached_payload.model_dump_json(), self._ttl_seconds
+        envelope = {
+            "result": cached_payload.model_dump(mode="json"),
+            "cached_at": self._now_utc().isoformat(),
+        }
+        write_ttl = min(self._ttl_seconds, self._empty_result_ttl_seconds)
+        return json.dumps(envelope, ensure_ascii=False), write_ttl
 
     @asynccontextmanager
     async def _use_key_lock(self, cache_key: str) -> AsyncIterator[None]:
@@ -140,47 +202,80 @@ class CachedCatalogProvider:
                     if entry.waiters <= 0:
                         del self._key_locks[cache_key]
 
-    async def _read_cached_result(self, cache_key: str) -> CatalogSearchResult | None:
+    async def _read_cached_result_with_status(
+        self,
+        cache_key: str,
+    ) -> tuple[CatalogSearchResult | None, bool]:
         try:
             cached_raw = await self._cache.get(cache_key)
         except CacheStoreError as exc:
             logger.warning("Cache read error for key %s; bypassing cache: %s", cache_key, exc)
-            return None
+            return None, True
 
         if cached_raw is None:
-            return None
+            return None, False
 
         try:
-            cached_result = CatalogSearchResult.model_validate_json(
-                cached_raw,
-                context={"allow_verified_google_shopping_from_cache": True},
+            raw_obj = json.loads(cached_raw)
+            cached_at: datetime | None = None
+            if isinstance(raw_obj, dict) and "result" in raw_obj and "cached_at" in raw_obj:
+                raw_ts = raw_obj["cached_at"]
+                if not isinstance(raw_ts, str) or not raw_ts.strip():
+                    raise ValueError("Invalid cached_at timestamp in L1 cache envelope")
+                parsed_ts = datetime.fromisoformat(raw_ts)
+                if parsed_ts.tzinfo is None or parsed_ts.utcoffset() is None:
+                    raise ValueError("cached_at timestamp in L1 cache envelope must be tz-aware")
+                cached_at = parsed_ts.astimezone(UTC)
+                cached_result = CatalogSearchResult.model_validate(
+                    raw_obj["result"],
+                    context={"allow_verified_google_shopping_from_cache": True},
+                )
+            else:
+                cached_result = CatalogSearchResult.model_validate(
+                    raw_obj,
+                    context={"allow_verified_google_shopping_from_cache": True},
+                )
+            if not self._is_fresh(cached_result, cached_at=cached_at):
+                return None, False
+            return (
+                cached_result.model_copy(update={"cache_hit": True, "billable_credits": 0}),
+                False,
             )
-            if not self._is_fresh(cached_result):
-                return None
-            return cached_result.model_copy(update={"cache_hit": True, "billable_credits": 0})
-        except (ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError, TypeError) as exc:
             logger.warning(
                 "Corrupt cache entry for key %s; bypassing cache: %s",
                 cache_key,
                 exc,
             )
-            return None
+            return None, False
+
+    async def _read_cached_result(self, cache_key: str) -> CatalogSearchResult | None:
+        result, _ = await self._read_cached_result_with_status(cache_key)
+        return result
 
     def _lock_key(self, cache_key: str) -> str:
         if not self._lock_key_prefix:
             return cache_key
         return f"{self._lock_key_prefix}:{cache_key}"
 
+    def _independent_lock_timeout(self) -> float:
+        grace = min(0.01, self._lock_operation_timeout_seconds * 0.1)
+        return self._lock_operation_timeout_seconds + grace
+
     def _bounded_lock_timeout(self) -> float | None:
         budget = get_current_deadline_budget()
-        grace = min(0.01, self._lock_operation_timeout_seconds * 0.1)
-        outer_cap = self._lock_operation_timeout_seconds + grace
+        outer_cap = self._independent_lock_timeout()
         if budget is None:
             return outer_cap
         remaining = budget.remaining()
         if remaining <= 0.0:
             return None
         return min(outer_cap, remaining)
+
+    def _jittered_poll_interval(self, base_seconds: float) -> float:
+        if self._poll_jitter_ratio <= 0.0:
+            return base_seconds
+        return base_seconds * random.uniform(1.0, 1.0 + self._poll_jitter_ratio)
 
     def _record_lock_outage(self, cache_key: str, safe_reason: str) -> None:
         if not self._lock_outage_active:
@@ -228,14 +323,10 @@ class CachedCatalogProvider:
         return True, token
 
     async def _release_distributed_lock(self, cache_key: str, lock_key: str, token: str) -> None:
+        """Always attempt distributed lock release with a short independent timeout."""
         assert self._distributed_lock is not None
-        timeout_seconds = self._bounded_lock_timeout()
-        if timeout_seconds is None:
-            logger.warning(
-                "Distributed catalog lock release skipped for key %s: deadline budget exhausted",
-                cache_key,
-            )
-            return
+        timeout_seconds = self._independent_lock_timeout()
+        budget_token = bind_deadline_budget(None)
         try:
             await asyncio.wait_for(
                 self._distributed_lock.release(lock_key, token),
@@ -248,23 +339,40 @@ class CachedCatalogProvider:
                 cache_key,
                 safe_reason,
             )
+        finally:
+            reset_deadline_budget(budget_token)
 
     async def _upstream_fetch_and_store(
         self,
         cache_key: str,
         intent: SearchIntent,
     ) -> CatalogSearchResult:
-        result = await self._provider.search_offers(intent)
+        upstream_token = None
+        if self._upstream_fetch_timeout_seconds is not None:
+            outer_budget = get_current_deadline_budget()
+            outer_rem = outer_budget.remaining() if outer_budget is not None else None
+            effective_cap = (
+                min(self._upstream_fetch_timeout_seconds, outer_rem)
+                if outer_rem is not None and outer_rem > 0.0
+                else self._upstream_fetch_timeout_seconds
+            )
+            upstream_token = bind_deadline_budget(DeadlineBudget(effective_cap, clock=self._clock))
+        try:
+            result = await self._provider.search_offers(intent)
+        finally:
+            if upstream_token is not None:
+                reset_deadline_budget(upstream_token)
         normalized_result = self._ensure_fetched_at(result)
+        serialized_payload, write_ttl = self._serialize_for_cache(normalized_result)
 
         async with self._use_key_lock(cache_key):
             try:
-                cached_payload = normalized_result.model_copy(update={"billable_credits": 0})
                 await self._cache.set(
                     cache_key,
-                    cached_payload.model_dump_json(),
-                    self._ttl_seconds,
+                    serialized_payload,
+                    write_ttl,
                 )
+                self._cache_write_seq += 1
             except CacheStoreError as exc:
                 logger.warning(
                     "Cache write error for key %s; returning fresh result: %s",
@@ -278,9 +386,25 @@ class CachedCatalogProvider:
 
         return normalized_result
 
+    async def _execute_as_lock_holder(
+        self,
+        cache_key: str,
+        lock_key: str,
+        owner_token: str,
+        intent: SearchIntent,
+    ) -> CatalogSearchResult:
+        try:
+            rechecked = await self._read_cached_result(cache_key)
+            if rechecked is not None:
+                return rechecked
+            return await self._upstream_fetch_and_store(cache_key, intent)
+        finally:
+            await self._release_distributed_lock(cache_key, lock_key, owner_token)
+
     async def _wait_for_holder_or_fetch(
         self,
         cache_key: str,
+        lock_key: str,
         intent: SearchIntent,
     ) -> CatalogSearchResult:
         lock_ttl_seconds = self._lock_ttl_ms / 1000.0
@@ -294,8 +418,16 @@ class CachedCatalogProvider:
         else:
             wait_window = lock_ttl_seconds
 
+        cache_errored = False
+        lock_unavailable = False
+        reacquire_interval = min(
+            self._lock_reacquire_interval_ms / 1000.0,
+            max(poll_interval_seconds, lock_ttl_seconds * 0.5),
+        )
         if wait_window > 0.0:
-            poll_deadline = self._clock() + wait_window
+            started_wait = self._clock()
+            last_reacquire_at = started_wait
+            poll_deadline = started_wait + wait_window
             while True:
                 remaining_wait = poll_deadline - self._clock()
                 if budget is not None:
@@ -305,16 +437,72 @@ class CachedCatalogProvider:
                     )
                 if remaining_wait <= 1e-6:
                     break
-                sleep_duration = min(poll_interval_seconds, remaining_wait)
+                sleep_duration = min(
+                    self._jittered_poll_interval(poll_interval_seconds),
+                    remaining_wait,
+                )
                 if sleep_duration > 0.0:
                     await self._sleep(sleep_duration)
-                polled = await self._read_cached_result(cache_key)
+                polled, cache_errored = await self._read_cached_result_with_status(cache_key)
                 if polled is not None:
                     return polled
-                if self._clock() + 1e-6 >= poll_deadline:
+                if cache_errored:
+                    break
+                now_poll = self._clock()
+                if (
+                    self._distributed_lock is not None
+                    and (now_poll - last_reacquire_at) >= reacquire_interval - 1e-6
+                ):
+                    last_reacquire_at = now_poll
+                    lock_usable, owner_token = await self._try_acquire_distributed_lock(
+                        cache_key,
+                        lock_key,
+                    )
+                    if not lock_usable:
+                        lock_unavailable = True
+                        break
+                    if owner_token is not None:
+                        return await self._execute_as_lock_holder(
+                            cache_key,
+                            lock_key,
+                            owner_token,
+                            intent,
+                        )
+                if now_poll + 1e-6 >= poll_deadline:
                     break
 
+        if not cache_errored:
+            polled = await self._read_cached_result(cache_key)
+            if polled is not None:
+                return polled
+
+        if not lock_unavailable and self._distributed_lock is not None:
+            lock_usable, owner_token = await self._try_acquire_distributed_lock(
+                cache_key,
+                lock_key,
+            )
+            if lock_usable and owner_token is not None:
+                return await self._execute_as_lock_holder(
+                    cache_key,
+                    lock_key,
+                    owner_token,
+                    intent,
+                )
+
         return await self._upstream_fetch_and_store(cache_key, intent)
+
+    async def _run_isolated_fetch(
+        self,
+        cache_key: str,
+        intent: SearchIntent,
+    ) -> CatalogSearchResult:
+        """Execute shared single-flight fetch under an independent catalog DeadlineBudget."""
+        fetch_budget = DeadlineBudget(self._fetch_budget_seconds, clock=self._clock)
+        budget_token = bind_deadline_budget(fetch_budget)
+        try:
+            return await self._fetch_and_cache(cache_key, intent)
+        finally:
+            reset_deadline_budget(budget_token)
 
     async def _fetch_and_cache(
         self,
@@ -334,41 +522,44 @@ class CachedCatalogProvider:
                 return await self._upstream_fetch_and_store(cache_key, intent)
 
             if owner_token is not None:
-                try:
-                    rechecked = await self._read_cached_result(cache_key)
-                    if rechecked is not None:
-                        return rechecked
-                    return await self._upstream_fetch_and_store(cache_key, intent)
-                finally:
-                    await self._release_distributed_lock(cache_key, lock_key, owner_token)
+                return await self._execute_as_lock_holder(
+                    cache_key,
+                    lock_key,
+                    owner_token,
+                    intent,
+                )
 
-            return await self._wait_for_holder_or_fetch(cache_key, intent)
+            return await self._wait_for_holder_or_fetch(cache_key, lock_key, intent)
         finally:
             current_task = asyncio.current_task()
             in_flight_entry = self._in_flight.get(cache_key)
             if in_flight_entry is not None and in_flight_entry.task is current_task:
-                async with self._use_key_lock(cache_key):
-                    in_flight_entry = self._in_flight.get(cache_key)
-                    if in_flight_entry is not None and in_flight_entry.task is current_task:
-                        self._in_flight.pop(cache_key, None)
+                self._in_flight.pop(cache_key, None)
 
     async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
-        """Read cached offers for intent without calling the upstream CatalogProvider."""
+        """Read cached offers lock-free without calling the upstream CatalogProvider."""
         cache_key = self.cache_key(intent)
-        async with self._use_key_lock(cache_key):
-            cached_result = await self._read_cached_result(cache_key)
-            if cached_result is None:
-                return None
-            return cached_result.model_copy(update={"offers": list(cached_result.offers)})
+        cached_result = await self._read_cached_result(cache_key)
+        if cached_result is None:
+            return None
+        return cached_result.model_copy(update={"offers": list(cached_result.offers)})
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
-        """Serve cached CatalogSearchResult on hit or coalesce concurrent cold misses."""
+        """Serve lock-free L1 cache hits or coalesce concurrent cold misses."""
         cache_key = self.cache_key(intent)
 
+        # Fast-path L1 read outside per-key mutex so concurrent hot-key hits never serialize.
+        write_seq_before = self._cache_write_seq
+        cached_result = await self._read_cached_result(cache_key)
+        if cached_result is not None:
+            return cached_result.model_copy(update={"offers": list(cached_result.offers)})
+
         async with self._use_key_lock(cache_key):
-            cached_result = await self._read_cached_result(cache_key)
-            if cached_result is not None:
-                return cached_result
+            entry = self._in_flight.get(cache_key)
+            if entry is None and self._cache_write_seq != write_seq_before:
+                cached_result = await self._read_cached_result(cache_key)
+                if cached_result is not None:
+                    return cached_result.model_copy(update={"offers": list(cached_result.offers)})
 
             budget = get_current_deadline_budget()
             if budget is not None and budget.remaining() <= 0.0:
@@ -378,18 +569,30 @@ class CachedCatalogProvider:
                     reason="Catalog request skipped: request deadline budget exhausted",
                 )
 
-            entry = self._in_flight.get(cache_key)
             is_leader = entry is None
             if entry is None:
-                task = asyncio.create_task(self._fetch_and_cache(cache_key, intent))
+                isolated_ctx = contextvars.copy_context()
+                task = asyncio.create_task(
+                    self._run_isolated_fetch(cache_key, intent),
+                    context=isolated_ctx,
+                )
                 task.add_done_callback(_consume_unretrieved_exception)
                 entry = _InFlightEntry(task=task)
                 self._in_flight[cache_key] = entry
+            entry.active_waiters += 1
+
+        def _release_waiter(*, cancel_if_orphaned: bool) -> None:
+            entry.active_waiters = max(0, entry.active_waiters - 1)
+            if cancel_if_orphaned and entry.active_waiters == 0 and not entry.task.done():
+                if self._in_flight.get(cache_key) is entry:
+                    self._in_flight.pop(cache_key, None)
+                entry.task.cancel()
 
         budget = get_current_deadline_budget()
         if budget is not None and budget.remaining() <= 0.0:
             if is_leader:
                 entry.leader_abandoned = True
+            _release_waiter(cancel_if_orphaned=True)
             raise CatalogProviderError(
                 provider="catalog",
                 retriable=True,
@@ -408,6 +611,7 @@ class CachedCatalogProvider:
         except TimeoutError as exc:
             if is_leader:
                 entry.leader_abandoned = True
+            _release_waiter(cancel_if_orphaned=True)
             raise CatalogProviderError(
                 provider="catalog",
                 retriable=True,
@@ -415,6 +619,7 @@ class CachedCatalogProvider:
                 billable_credits=0,
             ) from exc
         except CatalogProviderError as exc:
+            _release_waiter(cancel_if_orphaned=False)
             can_claim = (is_leader or entry.leader_abandoned) and not entry.billing_claimed
             if can_claim:
                 entry.billing_claimed = True
@@ -430,7 +635,10 @@ class CachedCatalogProvider:
         except BaseException:
             if is_leader:
                 entry.leader_abandoned = True
+            _release_waiter(cancel_if_orphaned=True)
             raise
+
+        _release_waiter(cancel_if_orphaned=False)
 
         if result.cache_hit:
             return result.model_copy(

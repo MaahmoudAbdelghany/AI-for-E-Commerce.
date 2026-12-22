@@ -609,3 +609,146 @@ async def test_single_flight_followers_receive_zero_billable_credits_and_cache_h
         item.billable_credits for item in err_results if isinstance(item, CatalogProviderError)
     ]
     assert sorted(err_credits) == [0, 0, 2]
+
+
+async def test_f54_concurrent_hot_key_l1_reads_execute_unlocked_in_parallel() -> None:
+    """F-54 — Hot-key L1 hits in search_offers() and get_cached_offers() never serialize."""
+    seed = SeedCatalogProvider()
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    class _BarrierCache(InMemoryTTLCache):
+        def __init__(self, expected_parallel: int) -> None:
+            super().__init__()
+            self.expected_parallel = expected_parallel
+            self.active_gets = 0
+            self.max_concurrent_gets = 0
+            self.barrier_enabled = False
+            self.all_entered = asyncio.Event()
+
+        def reset_barrier(self, expected_parallel: int) -> None:
+            self.expected_parallel = expected_parallel
+            self.active_gets = 0
+            self.max_concurrent_gets = 0
+            self.all_entered = asyncio.Event()
+            self.barrier_enabled = True
+
+        async def get(self, key: str) -> str | None:
+            if self.barrier_enabled:
+                self.active_gets += 1
+                self.max_concurrent_gets = max(self.max_concurrent_gets, self.active_gets)
+                if self.active_gets >= self.expected_parallel:
+                    self.all_entered.set()
+                try:
+                    await asyncio.wait_for(self.all_entered.wait(), timeout=1.0)
+                finally:
+                    self.active_gets -= 1
+            return await super().get(key)
+
+    cache = _BarrierCache(expected_parallel=5)
+    spy = _SpyCatalogProvider(seed)
+    cached = CachedCatalogProvider(provider=spy, cache=cache, ttl_seconds=1800)
+
+    # Warm L1 once.
+    warmed = await cached.search_offers(intent)
+    assert warmed.cache_hit is False
+    assert spy.call_count == 1
+
+    # 1. 5 concurrent search_offers() L1 hits MUST enter cache.get() simultaneously.
+    cache.reset_barrier(expected_parallel=5)
+    search_hits = await asyncio.gather(*(cached.search_offers(intent) for _ in range(5)))
+    assert cache.max_concurrent_gets == 5
+    assert all(r.cache_hit is True and r.billable_credits == 0 for r in search_hits)
+    assert spy.call_count == 1
+
+    # 2. 5 concurrent get_cached_offers() L1 hits MUST enter cache.get() simultaneously.
+    cache.reset_barrier(expected_parallel=5)
+    cached_only_hits = await asyncio.gather(*(cached.get_cached_offers(intent) for _ in range(5)))
+    assert cache.max_concurrent_gets == 5
+    assert all(r is not None and r.cache_hit is True for r in cached_only_hits)
+    assert spy.call_count == 1
+
+
+async def test_f64_empty_l1_cached_result_honors_is_fresh_and_sale_mode_ttl() -> None:
+    """F-64 — Empty L1 results (offers=[]) honor negative TTL, SALE_MODE TTL, and _is_fresh()."""
+    intent = SearchIntent(query="rare nonexistent item", country=CountryCode.EG, language="en")
+    shared_cache = InMemoryTTLCache()
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    now_holder = [t0]
+
+    class _EmptyLiveProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def search_offers(self, _intent: SearchIntent) -> CatalogSearchResult:
+            self.calls += 1
+            return CatalogSearchResult(
+                offers=[],
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=1,
+            )
+
+    upstream = _EmptyLiveProvider()
+    normal = CachedCatalogProvider(
+        provider=upstream,
+        cache=shared_cache,
+        ttl_seconds=1800,
+        empty_result_ttl_seconds=60,
+        utc_clock=lambda: now_holder[0],
+    )
+
+    first = await normal.search_offers(intent)
+    assert first.offers == []
+    assert first.cache_hit is False
+    assert upstream.calls == 1
+
+    # Within 60s negative TTL -> cache hit.
+    now_holder[0] = t0 + timedelta(seconds=30)
+    hit = await normal.search_offers(intent)
+    assert hit.offers == []
+    assert hit.cache_hit is True
+    assert hit.billable_credits == 0
+    assert upstream.calls == 1
+
+    # Past 60s negative TTL -> stale miss & refetch.
+    now_holder[0] = t0 + timedelta(seconds=61)
+    assert await normal.get_cached_offers(intent) is None
+    refetched = await normal.search_offers(intent)
+    assert refetched.cache_hit is False
+    assert upstream.calls == 2
+
+    # Even with larger empty_result_ttl_seconds=1800, SALE_MODE ttl_seconds=600 MUST expire at 601s.
+    sale_cache = InMemoryTTLCache()
+    now_holder[0] = t0
+    pre_sale = CachedCatalogProvider(
+        provider=upstream,
+        cache=sale_cache,
+        ttl_seconds=1800,
+        empty_result_ttl_seconds=1800,
+        utc_clock=lambda: now_holder[0],
+    )
+    await pre_sale.search_offers(intent)
+    assert upstream.calls == 3
+
+    now_holder[0] = t0 + timedelta(seconds=1500)
+    sale_mode = CachedCatalogProvider(
+        provider=upstream,
+        cache=sale_cache,
+        ttl_seconds=600,
+        empty_result_ttl_seconds=1800,
+        utc_clock=lambda: now_holder[0],
+    )
+    assert await sale_mode.get_cached_offers(intent) is None
+    sale_refetch = await sale_mode.search_offers(intent)
+    assert sale_refetch.cache_hit is False
+    assert upstream.calls == 4
+
+    # Legacy untimestamped empty L1 JSON cannot bypass _is_fresh() either.
+    legacy_empty = CatalogSearchResult(
+        offers=[],
+        source_mode=CatalogSourceMode.LIVE,
+        cache_hit=False,
+        billable_credits=0,
+    )
+    await sale_cache.set(sale_mode.cache_key(intent), legacy_empty.model_dump_json(), 1800)
+    assert await sale_mode.get_cached_offers(intent) is None
