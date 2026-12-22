@@ -6,11 +6,27 @@ from typing import Literal
 
 import structlog
 
+from commerce_ai.config.settings import AppSettings
+from commerce_ai.domain.telemetry import pseudonymize_session_id_for_settings
+
 _TURN_LOGGER = structlog.get_logger("commerce_ai.api.turns")
 
 
 def _to_json_usd(value: Decimal | float | int) -> float:
     return float(round(max(Decimal("0"), Decimal(str(value))), 8))
+
+
+def _resolve_session_hash(
+    *,
+    session_hash: str,
+    session_id: str | None = None,
+    settings: AppSettings | None = None,
+) -> str:
+    if session_hash:
+        return str(session_hash)
+    if session_id is not None and session_id.strip():
+        return pseudonymize_session_id_for_settings(session_id, settings)
+    return ""
 
 
 def emit_chat_turn_completed_log(
@@ -23,6 +39,8 @@ def emit_chat_turn_completed_log(
     latency_ms: float,
     request_id: str,
     session_hash: str = "",
+    session_id: str | None = None,
+    settings: AppSettings | None = None,
     tier: str = "tier1",
     llm_fallback_used: bool = False,
     status: str = "ok",
@@ -47,6 +65,11 @@ def emit_chat_turn_completed_log(
         if breaker_open is not None
         else any(state == "open" for state in normalized_states.values())
     )
+    resolved_session_hash = _resolve_session_hash(
+        session_hash=session_hash,
+        session_id=session_id,
+        settings=settings,
+    )
     _TURN_LOGGER.info(
         "chat_turn_completed",
         endpoint=endpoint,
@@ -56,7 +79,7 @@ def emit_chat_turn_completed_log(
         catalog_version=str(catalog_version),
         latency_ms=round(max(0.0, float(latency_ms)), 3),
         request_id=str(request_id),
-        session_hash=str(session_hash),
+        session_hash=resolved_session_hash,
         tier=str(tier),
         llm_fallback_used=bool(llm_fallback_used),
         status=normalized_status,
@@ -94,13 +117,20 @@ def emit_spend_recorded_log(
 def emit_feedback_recorded_log(
     *,
     request_id: str,
-    session_hash: str,
+    session_hash: str = "",
     rating: str,
+    session_id: str | None = None,
+    settings: AppSettings | None = None,
 ) -> None:
     """Emit sanitized feedback_recorded event containing only request_id, session_hash, rating."""
+    resolved_session_hash = _resolve_session_hash(
+        session_hash=session_hash,
+        session_id=session_id,
+        settings=settings,
+    )
     _TURN_LOGGER.info(
         "feedback_recorded",
         request_id=str(request_id),
-        session_hash=str(session_hash),
+        session_hash=resolved_session_hash,
         rating=str(rating),
     )

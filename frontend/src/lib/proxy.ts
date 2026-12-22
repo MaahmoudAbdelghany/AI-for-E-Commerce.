@@ -13,6 +13,7 @@ const DEFAULT_V1_TIMEOUT_MS = 12_000;
 const MIN_PROXY_TIMEOUT_MS = 1_000;
 const MAX_PROXY_TIMEOUT_MS = 60_000;
 const HEALTH_TIMEOUT_MS = 5_000;
+const SESSION_RESET_TIMEOUT_MS = 5_000;
 const MAX_POST_BODY_BYTES = 65_536;
 
 interface AllowedRouteSpec {
@@ -234,6 +235,51 @@ function resolveCountryFromJsonBody(rawBody: string | undefined): CountryCode {
   return "EG";
 }
 
+async function bestEffortDeleteBackendSession(
+  request: NextRequest,
+  marketToken: string,
+  requestId: string,
+): Promise<void> {
+  const backendBase = resolveBackendApiUrl();
+  let targetUrl: string;
+  try {
+    const parsed = new URL("/api/v1/session", `${backendBase}/`);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return;
+    }
+    targetUrl = parsed.toString();
+  } catch {
+    return;
+  }
+
+  const forwardHeaders = new Headers();
+  forwardHeaders.set("Accept", "application/json");
+  forwardHeaders.set("X-Request-ID", requestId);
+  forwardHeaders.set("X-Session-Token", marketToken);
+
+  const forwardedFor = sanitizeTrustedForwardedFor(request);
+  if (forwardedFor) {
+    forwardHeaders.set("X-Forwarded-For", forwardedFor);
+  }
+
+  const timeoutMs = Math.min(resolveV1TimeoutMs(), SESSION_RESET_TIMEOUT_MS);
+  const { signal, cleanup } = createUpstreamAbortSignal(timeoutMs, request.signal);
+  try {
+    const res = await fetch(targetUrl, {
+      method: "DELETE",
+      headers: forwardHeaders,
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    await res.body?.cancel().catch(() => {});
+  } catch {
+    // Best-effort: cookie clearing must still succeed cleanly even on backend outage/timeout.
+  } finally {
+    cleanup();
+  }
+}
+
 async function handleLocalSessionReset(request: NextRequest, requestId: string): Promise<NextResponse> {
   const bounded = await readBoundedPostBody(request);
   if (!bounded.ok) {
@@ -285,6 +331,11 @@ async function handleLocalSessionReset(request: NextRequest, requestId: string):
   }
 
   const cookieState = parseSessionCookieMap(request.cookies.get(SESSION_COOKIE_NAME)?.value);
+  const marketToken = cookieState.map[country];
+  if (marketToken) {
+    await bestEffortDeleteBackendSession(request, marketToken, requestId);
+  }
+
   const nextMap: Partial<Record<CountryCode, string>> = { ...cookieState.map };
   delete nextMap[country];
 

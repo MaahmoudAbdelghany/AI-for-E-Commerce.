@@ -75,13 +75,30 @@ def test_feedback_settings_and_env_example() -> None:
 
 
 def test_session_hash_and_binding_key_helpers() -> None:
-    """T1.2 — Session hash is deterministic SHA-256 hex digest and never exposes raw session ID."""
+    """T1.2 — Session hash is deterministic 32-hex keyed HMAC, never raw sid or unsalted SHA-256."""
+    from commerce_ai.api.session_tokens import SessionTokenSigner
+
     raw_sid = "0123456789abcdef0123456789abcdef"
-    digest = hash_session_id(raw_sid)
-    assert digest == hashlib.sha256(raw_sid.encode("utf-8")).hexdigest()
-    assert len(digest) == 64
+    signing_secret = "unit-feedback-signing-secret-32-bytes!!"
+    settings = AppSettings(_env_file=None, session_signing_secret=SecretStr(signing_secret))
+
+    digest = hash_session_id(raw_sid, settings=settings)
+    assert len(digest) == 32
+    assert all(ch in "0123456789abcdef" for ch in digest)
+    assert digest == hash_session_id(raw_sid, settings=settings)
     assert digest != raw_sid
     assert raw_sid not in digest
+    unsalted = hashlib.sha256(raw_sid.encode("utf-8")).hexdigest()
+    assert digest != unsalted
+    assert digest != unsalted[:32]
+    assert digest != SessionTokenSigner(signing_secret).sign(raw_sid).split(".")[2]
+
+    # Ephemeral fallback when settings omitted is also 32-hex keyed HMAC (never unsalted SHA-256).
+    fallback_digest = hash_session_id(raw_sid)
+    assert len(fallback_digest) == 32
+    assert fallback_digest == hash_session_id(raw_sid)
+    assert fallback_digest != unsalted[:32]
+    assert fallback_digest != digest
 
     key = build_feedback_binding_key("req-123", key_prefix="commerce_ai:feedback:")
     assert key == "commerce_ai:feedback:req-123"
@@ -192,6 +209,53 @@ async def test_feedback_binding_first_writer_wins_ttl_and_latest_rating_wins(
             rating=FeedbackRating.UP,
             ttl_seconds=86400,
             key_prefix="commerce_ai:feedback",
+        )
+        is False
+    )
+
+    # safe_bind_request_to_session and record_session_feedback share settings-keyed session_hash.
+    keyed_store = InMemoryTTLCache(clock=clock)
+    keyed_settings = AppSettings(
+        _env_file=None,
+        session_signing_secret=SecretStr("feedback-binding-keyed-secret-32-bytes!!"),
+    )
+    assert (
+        await safe_bind_request_to_session(
+            store=keyed_store,
+            request_id="req-keyed-1",
+            session_id=sid_owner,
+            settings=keyed_settings,
+        )
+        is True
+    )
+    keyed_raw = await keyed_store.get(build_feedback_binding_key("req-keyed-1"))
+    assert json.loads(keyed_raw or "{}")["session_hash"] == hash_session_id(
+        sid_owner, settings=keyed_settings
+    )
+    assert (
+        await record_session_feedback(
+            store=keyed_store,
+            request_id="req-keyed-1",
+            session_id=sid_owner,
+            rating=FeedbackRating.UP,
+            ttl_seconds=86400,
+            settings=keyed_settings,
+        )
+        is True
+    )
+    # Different key must not match binding ownership.
+    other_settings = AppSettings(
+        _env_file=None,
+        session_signing_secret=SecretStr("different-binding-keyed-secret-32-bytes!"),
+    )
+    assert (
+        await record_session_feedback(
+            store=keyed_store,
+            request_id="req-keyed-1",
+            session_id=sid_owner,
+            rating=FeedbackRating.DOWN,
+            ttl_seconds=86400,
+            settings=other_settings,
         )
         is False
     )
@@ -395,3 +459,46 @@ def test_standardized_turn_spend_and_feedback_log_events() -> None:
         "rating",
     }
     assert raw_secret not in stream.getvalue()
+
+    # Passing session_id + settings routes through keyed HMAC and never emits raw session_id.
+    keyed_stream = io.StringIO()
+    keyed_settings = AppSettings(
+        _env_file=None,
+        log_json=True,
+        session_signing_secret=SecretStr("turn-log-signing-secret-at-least-32-bytes!"),
+    )
+    raw_sid = "fedcba9876543210fedcba9876543210"
+    configure_logging(keyed_settings, stream=keyed_stream)
+    try:
+        emit_chat_turn_completed_log(
+            endpoint="chat",
+            cache_layer="miss",
+            prompt_version="1",
+            scoring_version="1",
+            catalog_version="1",
+            latency_ms=10.0,
+            request_id="req-keyed-log",
+            session_id=raw_sid,
+            settings=keyed_settings,
+        )
+        emit_feedback_recorded_log(
+            request_id="req-keyed-log",
+            session_id=raw_sid,
+            settings=keyed_settings,
+            rating="up",
+        )
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+    keyed_lines = [
+        json.loads(line) for line in keyed_stream.getvalue().strip().splitlines() if line.strip()
+    ]
+    assert len(keyed_lines) == 2
+    expected_keyed_hash = hash_session_id(raw_sid, settings=keyed_settings)
+    assert len(expected_keyed_hash) == 32
+    assert keyed_lines[0]["session_hash"] == expected_keyed_hash
+    assert keyed_lines[1]["session_hash"] == expected_keyed_hash
+    assert raw_sid not in keyed_stream.getvalue()

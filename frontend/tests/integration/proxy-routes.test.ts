@@ -748,7 +748,9 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           },
         ),
       )
-      // 4. Corrupted cookie ignored on next turn cleanly
+      // 4. DELETE /api/v1/session triggered by POST /api/v1/session-reset for SA
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      // 5. Corrupted cookie ignored on next turn cleanly
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -861,14 +863,14 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(JSON.parse(after401Val)).toEqual({ SA: "v1.0002.sig-sa" });
 
-    // 4. Local POST /api/v1/session-reset resets ONLY SA (empty map -> expires cookie) without touching upstream
-    const callsBeforeReset = fetchMock.mock.calls.length;
+    // 4. POST /api/v1/session-reset forwards DELETE /api/v1/session with SA token before expiring cookie
     const resetRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/session-reset", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Cookie: setCookie3.split(";")[0]!,
+          "X-Request-ID": "req-reset-sa",
         },
         body: JSON.stringify({ country: "SA" }),
       }),
@@ -876,7 +878,20 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(resetRes.status).toBe(200);
     expect(await resetRes.json()).toEqual({ ok: true, country: "SA" });
-    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeReset);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      "http://runtime-backend.internal:8080/api/v1/session",
+      expect.objectContaining({
+        method: "DELETE",
+        cache: "no-store",
+        redirect: "error",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    const deleteHeaders = fetchMock.mock.calls[3]?.[1]?.headers as Headers;
+    expect(deleteHeaders.get("x-session-token")).toBe("v1.0002.sig-sa");
+    expect(deleteHeaders.get("x-request-id")).toBe("req-reset-sa");
+    expect(resetRes.headers.get("x-session-token")).toBeNull();
     expect(resetRes.headers.get("set-cookie")).toContain("Max-Age=0");
 
     // 5. Corrupted cookie is dropped silently before forwarding upstream
@@ -890,8 +905,8 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     });
     const recRes = await v1Post(corruptReq, { params: Promise.resolve({ path: ["chat"] }) });
     expect(recRes.status).toBe(200);
-    const req4Headers = fetchMock.mock.calls[3]?.[1]?.headers as Headers;
-    expect(req4Headers.get("x-session-token")).toBeNull();
+    const req5Headers = fetchMock.mock.calls[4]?.[1]?.headers as Headers;
+    expect(req5Headers.get("x-session-token")).toBeNull();
 
     if (originalNodeEnv !== undefined) {
       vi.stubEnv("NODE_ENV", originalNodeEnv);
@@ -1132,5 +1147,118 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
         .slice(`${SESSION_COOKIE_NAME}=`.length),
     );
     expect(JSON.parse(updatedCookie)).toEqual({ EG: "v1.eg-keep.sig1" });
+  });
+
+  it("POST /api/v1/session-reset forwards DELETE /api/v1/session best-effort before clearing target market cookie (F-11)", async () => {
+    process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
+
+    const callOrder: string[] = [];
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 1. Happy path 204 while preserving sibling market cookie
+      .mockImplementationOnce(async () => {
+        callOrder.push("upstream_delete_ok");
+        return new Response(null, { status: 204 });
+      })
+      // 2. Backend 401 -> still clears cookie cleanly
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error_code: "invalid_session_token" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      // 3. Backend 404 -> still clears cookie cleanly
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      // 4. Network error / timeout -> still clears cookie cleanly without leaking token or backend host
+      .mockRejectedValueOnce(
+        new Error("ECONNREFUSED http://backend-api.internal:8000 token=v1.ae-tok.sig3"),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const multiMarketCookie = encodeURIComponent(
+      JSON.stringify({ EG: "v1.eg-tok.sig1", SA: "v1.sa-tok.sig2", AE: "v1.ae-tok.sig3" }),
+    );
+
+    // 1. Reset EG only: forwards DELETE with EG token, preserves SA & AE in cookie
+    const resEg = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/session-reset", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${multiMarketCookie}`,
+          "X-Session-Token": "v1.spoofed-header.sig",
+          "X-Request-ID": "req-f11-reset-eg",
+        },
+        body: JSON.stringify({ country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["session-reset"] }) },
+    );
+    callOrder.push("cookie_cleared_response");
+    expect(callOrder).toEqual(["upstream_delete_ok", "cookie_cleared_response"]);
+    expect(resEg.status).toBe(200);
+    expect(await resEg.json()).toEqual({ ok: true, country: "EG" });
+    expect(resEg.headers.get("x-session-token")).toBeNull();
+    const h1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/session");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
+    expect(h1.get("x-session-token")).toBe("v1.eg-tok.sig1");
+    expect(h1.get("x-request-id")).toBe("req-f11-reset-eg");
+    const remainingAfterEg = JSON.parse(
+      decodeURIComponent(
+        (resEg.headers.get("set-cookie") ?? "").split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+      ),
+    );
+    expect(remainingAfterEg).toEqual({ SA: "v1.sa-tok.sig2", AE: "v1.ae-tok.sig3" });
+
+    // 2. Backend 401, 404, and network error all still clear cookie cleanly without leaking secrets
+    for (const [country, expectedToken] of [
+      ["SA", "v1.sa-tok.sig2"],
+      ["EG", "v1.eg-tok.sig1"],
+      ["AE", "v1.ae-tok.sig3"],
+    ] as const) {
+      const res = await v1Post(
+        new NextRequest("http://localhost:3000/api/v1/session-reset", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: `${SESSION_COOKIE_NAME}=${multiMarketCookie}`,
+          },
+          body: JSON.stringify({ country }),
+        }),
+        { params: Promise.resolve({ path: ["session-reset"] }) },
+      );
+      expect(res.status).toBe(200);
+      const bodyText = await res.text();
+      expect(JSON.parse(bodyText)).toEqual({ ok: true, country });
+      expect(bodyText).not.toContain(expectedToken);
+      expect(bodyText).not.toContain("backend-api.internal");
+      expect(res.headers.get("x-session-token")).toBeNull();
+      const updated = JSON.parse(
+        decodeURIComponent(
+          (res.headers.get("set-cookie") ?? "")
+            .split(";")[0]!
+            .slice(`${SESSION_COOKIE_NAME}=`.length),
+        ),
+      );
+      expect(updated[country]).toBeUndefined();
+    }
+
+    // 3. No token for target market in cookie (even with spoofed header) -> 0 upstream calls
+    const callsBeforeNoCookie = fetchMock.mock.calls.length;
+    const egOnlyCookie = encodeURIComponent(JSON.stringify({ EG: "v1.eg-only.sig" }));
+    const noTokenRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/session-reset", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=${egOnlyCookie}`,
+          "X-Session-Token": "v1.spoofed-sa.sig",
+        },
+        body: JSON.stringify({ country: "SA" }),
+      }),
+      { params: Promise.resolve({ path: ["session-reset"] }) },
+    );
+    expect(noTokenRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeNoCookie);
   });
 });

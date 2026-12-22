@@ -486,3 +486,108 @@ async def test_spend_ledger_redis_outage_fails_closed_with_alert_log() -> None:
             for h in logging.getLogger().handlers
             if getattr(h, "_commerce_ai_managed", False) is not True
         ]
+
+
+async def test_f11_delete_session_endpoint_auth_idempotency_and_erasure() -> None:
+    """F-11 — DELETE /api/v1/session requires valid token (401 on bad), deletes row (204)."""
+    from commerce_ai.domain.errors import SessionStoreError
+
+    llm = FakeLLMClient(
+        responses=[
+            (
+                '{"action": "search", "query": "Anker earbuds", '
+                '"country": "EG", "store": "both", "language": "en"}'
+            ),
+            "Top verified Anker earbuds in Egypt.",
+            '{"action": "compare", "language": "en"}',
+        ]
+    )
+    app = create_app(_make_settings(), llm_client=llm)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        # OpenAPI exposes DELETE /api/v1/session
+        openapi = (await client.get("/openapi.json")).json()
+        del_op = openapi["paths"]["/api/v1/session"]["delete"]
+        assert {"204", "401"}.issubset(set(del_op["responses"].keys()))
+
+        # Create persisted session via /api/v1/chat
+        t1 = await client.post(
+            "/api/v1/chat",
+            json={"message": "Find Anker earbuds", "country": "EG", "language": "en"},
+        )
+        assert t1.status_code == 200
+        signed_token = t1.headers["X-Session-Token"]
+        sid = app.state.session_signer.verify(signed_token)
+        assert sid is not None
+        assert await app.state.session_repository.get_session(sid) is not None
+
+        # Missing, empty, malformed, and forged tokens -> 401 and row remains intact
+        parts = signed_token.split(".")
+        flipped = "A" if parts[2][0] != "A" else "B"
+        forged = f"{parts[0]}.{parts[1]}.{flipped}{parts[2][1:]}"
+        for bad_headers in (
+            {},
+            {"X-Session-Token": ""},
+            {"X-Session-Token": "not-a-token"},
+            {"X-Session-Token": forged},
+        ):
+            r_401 = await client.delete("/api/v1/session", headers=bad_headers)
+            assert r_401.status_code == 401
+            assert "X-Session-Token" not in r_401.headers
+            assert ErrorResponse.model_validate(r_401.json()).error_code == "invalid_session_token"
+        assert await app.state.session_repository.get_session(sid) is not None
+
+        # Valid token -> 204 No Content and persisted DB row is physically deleted
+        r_del1 = await client.delete(
+            "/api/v1/session",
+            headers={"X-Session-Token": signed_token, "X-Request-ID": "req-del-1"},
+        )
+        assert r_del1.status_code == 204
+        assert r_del1.content == b""
+        assert r_del1.headers["X-Request-ID"] == "req-del-1"
+        assert "X-Session-Token" not in r_del1.headers
+        assert await app.state.session_repository.get_session(sid) is None
+
+        # Idempotent repeat DELETE -> still 204 No Content
+        r_del2 = await client.delete(
+            "/api/v1/session",
+            headers={"X-Session-Token": signed_token, "X-Request-ID": "req-del-2"},
+        )
+        assert r_del2.status_code == 204
+        assert r_del2.content == b""
+
+        # Subsequent COMPARE turn sees no saved offers (transitions to CLARIFY)
+        t_after = await client.post(
+            "/api/v1/chat",
+            json={"message": "compare these", "language": "en"},
+            headers={"X-Session-Token": signed_token},
+        )
+        assert t_after.status_code == 200
+        b_after = ChatResponse.model_validate(t_after.json())
+        assert b_after.action == TurnAction.CLARIFY
+        assert b_after.top_offers == []
+
+        # Outage on session_repository.delete_session -> graceful 503 (never 500 or sid leak)
+        class _FailingDeleteRepo:
+            async def get_session(self, session_id: str) -> Any:
+                return None
+
+            async def save_session(self, state: Any, ttl_seconds: int = 86400) -> None:
+                return None
+
+            async def delete_session(self, session_id: str) -> None:
+                raise SessionStoreError(f"DB offline for {session_id}")
+
+        app.state.session_repository = _FailingDeleteRepo()
+        r_503 = await client.delete(
+            "/api/v1/session",
+            headers={"X-Session-Token": signed_token, "X-Request-ID": "req-del-503"},
+        )
+        assert r_503.status_code == 503
+        err_503 = ErrorResponse.model_validate(r_503.json())
+        assert err_503.error_code == "session_store_unavailable"
+        assert err_503.retriable is True
+        assert sid not in r_503.text

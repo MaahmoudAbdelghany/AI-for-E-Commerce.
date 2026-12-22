@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from typing import Any
@@ -11,16 +10,30 @@ from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
 from commerce_ai.domain.errors import CacheStoreError
 from commerce_ai.domain.models import FeedbackRating
 from commerce_ai.domain.ports import CacheStore
+from commerce_ai.domain.telemetry import (
+    SecretInput,
+    pseudonymize_session_id_for_settings,
+    pseudonymize_session_id_with_secrets,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def hash_session_id(session_id: str) -> str:
-    """Return the deterministic SHA-256 hex digest of a verified session identifier."""
-    cleaned = session_id.strip()
-    if not cleaned:
-        raise ValueError("session_id must not be empty")
-    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+def hash_session_id(
+    session_id: str,
+    *,
+    settings: AppSettings | None = None,
+    telemetry_hmac_key: SecretInput = None,
+    session_signing_secret: SecretInput = None,
+) -> str:
+    """Return the 32-hex domain-separated keyed HMAC pseudonym for a verified session ID."""
+    if telemetry_hmac_key is not None or session_signing_secret is not None:
+        return pseudonymize_session_id_with_secrets(
+            session_id,
+            telemetry_hmac_key=telemetry_hmac_key,
+            session_signing_secret=session_signing_secret,
+        )
+    return pseudonymize_session_id_for_settings(session_id, settings)
 
 
 def build_feedback_binding_key(
@@ -56,12 +69,13 @@ async def bind_request_to_session(
     session_id: str,
     ttl_seconds: int,
     key_prefix: str = "commerce_ai:feedback",
+    settings: AppSettings | None = None,
 ) -> bool:
     """Bind request_id to session_hash with first-writer-wins ownership protection.
 
     Returns True when owned/bound by this session, or False if another session already owns it.
     """
-    session_hash = hash_session_id(session_id)
+    session_hash = hash_session_id(session_id, settings=settings)
     key = build_feedback_binding_key(request_id, key_prefix=key_prefix)
 
     existing_raw = await store.get(key)
@@ -95,6 +109,7 @@ async def safe_bind_request_to_session(
             session_id=session_id,
             ttl_seconds=settings.feedback_binding_ttl_seconds,
             key_prefix=settings.feedback_key_prefix,
+            settings=settings,
         )
         if not bound:
             logger.warning(
@@ -120,12 +135,13 @@ async def record_session_feedback(
     rating: FeedbackRating,
     ttl_seconds: int,
     key_prefix: str = "commerce_ai:feedback",
+    settings: AppSettings | None = None,
 ) -> bool:
     """Update latest feedback rating when request_id exists and is owned by session_id.
 
     Raises CacheStoreError when the backing store fails so callers can return 503.
     """
-    session_hash = hash_session_id(session_id)
+    session_hash = hash_session_id(session_id, settings=settings)
     key = build_feedback_binding_key(request_id, key_prefix=key_prefix)
 
     raw = await store.get(key)

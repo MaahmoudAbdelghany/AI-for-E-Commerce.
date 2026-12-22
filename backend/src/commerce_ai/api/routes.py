@@ -4,7 +4,7 @@ import logging
 import time
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -54,7 +54,7 @@ from commerce_ai.api.turn_logging import (
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.errors import CacheStoreError
+from commerce_ai.domain.errors import CacheStoreError, SessionStoreError
 from commerce_ai.domain.models import (
     ChatTurnResult,
     CostBreakdown,
@@ -69,6 +69,7 @@ from commerce_ai.domain.ports import (
     CacheStore,
     CatalogProvider,
     DailyQuotaStore,
+    SessionRepository,
     SpendLedger,
     TelemetryTracer,
 )
@@ -126,9 +127,25 @@ _FEEDBACK_RESPONSES: dict[int | str, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
 
+_SESSION_DELETE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    204: {"description": "Session erased (idempotent)"},
+    401: {"model": ErrorResponse, "description": "Missing, invalid, or forged X-Session-Token"},
+    429: {"model": ErrorResponse, "description": "Per-client rate limit exceeded"},
+    503: {"model": ErrorResponse, "description": "Session storage temporarily unavailable"},
+    500: {"model": ErrorResponse, "description": "Unexpected internal error"},
+}
+
 _DEFAULT_RESPONSES: dict[int | str, dict[str, Any]] = {
     500: {"model": ErrorResponse, "description": "Unexpected internal error"},
 }
+
+
+def _get_session_repository(request: Request) -> SessionRepository:
+    """Return the SessionRepository attached to app.state."""
+    repo = getattr(request.app.state, "session_repository", None)
+    if repo is None:
+        raise RuntimeError("SessionRepository is not initialized on app.state")
+    return cast(SessionRepository, repo)
 
 
 def _resolve_error_language(
@@ -354,7 +371,7 @@ async def _finalize_chat_turn(
         catalog_version=settings.catalog_version,
         latency_ms=turn_result.telemetry.latency_ms,
         request_id=request_id,
-        session_hash=hash_session_id(session_id),
+        session_hash=hash_session_id(session_id, settings=settings),
         tier=resolved_tier,
         llm_fallback_used=turn_result.llm_fallback_used,
         status=turn_result.status.value,
@@ -682,6 +699,7 @@ async def submit_feedback(
             rating=payload.rating,
             ttl_seconds=settings.feedback_binding_ttl_seconds,
             key_prefix=settings.feedback_key_prefix,
+            settings=settings,
         )
     except CacheStoreError as exc:
         logger.warning(
@@ -715,7 +733,7 @@ async def submit_feedback(
             request_id=request_id,
         )
 
-    session_hash = hash_session_id(verified_sid)
+    session_hash = hash_session_id(verified_sid, settings=settings)
     record = FeedbackRecord(
         request_id=payload.request_id,
         session_hash=session_hash,
@@ -738,6 +756,76 @@ async def submit_feedback(
         request_id=payload.request_id,
         rating=payload.rating,
         status="recorded",
+    )
+
+
+@router.delete(
+    "/api/v1/session",
+    status_code=204,
+    tags=["chat"],
+    summary="Delete persisted session state for the authenticated session",
+    responses=_SESSION_DELETE_RESPONSES,
+)
+async def delete_session(
+    request: Request,
+    settings: Annotated[AppSettings, Depends(get_settings)],
+    session_signer: Annotated[SessionTokenSigner, Depends(get_session_signer)],
+    session_repository: Annotated[SessionRepository, Depends(_get_session_repository)],
+    request_id: Annotated[str, Depends(get_request_id)],
+) -> Response:
+    """Authenticate X-Session-Token and idempotently delete persisted session state."""
+    accept_lang = (request.headers.get("accept-language") or "").strip().lower()
+    error_language: Literal["ar", "en"] = "en" if accept_lang.startswith("en") else "ar"
+
+    raw_token = request.headers.get("x-session-token")
+    verified_sid = session_signer.verify(raw_token) if raw_token is not None else None
+    if verified_sid is None:
+        msg = (
+            "جلسة غير صالحة أو منتهية. يرجى بدء محادثة جديدة."
+            if error_language == "ar"
+            else "Invalid or expired session token. Please start a new session."
+        )
+        return _error_json_response(
+            status_code=401,
+            error_code="invalid_session_token",
+            message=msg,
+            retriable=False,
+            request_id=request_id,
+        )
+
+    try:
+        await session_repository.delete_session(verified_sid)
+    except SessionStoreError as exc:
+        safe_exc = scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings)
+        if verified_sid in safe_exc:
+            safe_exc = safe_exc.replace(
+                verified_sid,
+                f"session_hash={hash_session_id(verified_sid, settings=settings)}",
+            )
+        logger.warning(
+            "Session deletion failed cleanly (request_id=%s): %s",
+            request_id,
+            safe_exc,
+        )
+        unavailable_msg = (
+            "تعذّر مسح بيانات الجلسة مؤقتاً. يرجى المحاولة لاحقاً."
+            if error_language == "ar"
+            else "Session storage is temporarily unavailable. Please try again shortly."
+        )
+        return _error_json_response(
+            status_code=503,
+            error_code="session_store_unavailable",
+            message=unavailable_msg,
+            retriable=True,
+            request_id=request_id,
+        )
+
+    return Response(
+        status_code=204,
+        headers={
+            "X-Request-ID": request_id,
+            "Cache-Control": "no-store",
+        },
     )
 
 

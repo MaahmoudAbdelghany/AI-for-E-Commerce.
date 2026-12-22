@@ -374,7 +374,9 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
         ]
         trace_evt = events[0]["body"]
         assert trace_evt["id"] == "req-obs-001"
-        assert trace_evt["sessionId"] == "sess-obs-001"
+        assert trace_evt["sessionId"] != "sess-obs-001"
+        assert len(trace_evt["sessionId"]) == 32
+        assert all(ch in "0123456789abcdef" for ch in trace_evt["sessionId"])
         assert trace_evt["metadata"]["cost_usd"] == pytest.approx(0.000809)
 
         gen0 = events[1]["body"]
@@ -1055,3 +1057,206 @@ def test_f05_short_secrets_and_acl_redis_user_preserve_valid_json_and_metric_fie
         assert "commerce:***@db.internal:5432/commerce_ai" in raw_output
         assert "password=***" in raw_output
         assert "token=***" in raw_output
+
+
+async def test_f11_telemetry_hmac_key_derivation_anti_forgery_and_pii_masking() -> None:
+    """INV-02 / INV-09 / F-11 — Pure stdlib telemetry HMAC, anti-forgery, & Langfuse PII mask."""
+    import hashlib
+    import hmac as hmac_mod
+    from types import SimpleNamespace
+
+    from commerce_ai.api.feedback import hash_session_id
+    from commerce_ai.api.session_tokens import SessionTokenSigner
+    from commerce_ai.domain.telemetry import (
+        derive_telemetry_hmac_key,
+        mask_telemetry_pii,
+        pseudonymize_session_id,
+        pseudonymize_session_id_for_settings,
+    )
+
+    # 1. Pure stdlib AST boundary: domain/telemetry.py imports zero third-party or commerce_ai mods.
+    telemetry_file = BACKEND_DIR / "src" / "commerce_ai" / "domain" / "telemetry.py"
+    tree = ast.parse(telemetry_file.read_text(encoding="utf-8"), filename=str(telemetry_file))
+    allowed_stdlib = {"__future__", "hashlib", "hmac", "re", "secrets", "typing"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] in allowed_stdlib, alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            assert node.module.split(".")[0] in allowed_stdlib, node.module
+
+    # 2. Key derivation priority & domain separation (anti-forgery trap #7 P2).
+    signing_secret = "unit-signing-secret-at-least-32-bytes!!"
+    explicit_tel_key = "dedicated-telemetry-hmac-key-32-bytes!!"
+    raw_sid = "0123456789abcdef0123456789abcdef"
+
+    key_explicit = derive_telemetry_hmac_key(explicit_tel_key, signing_secret)
+    assert key_explicit == explicit_tel_key.encode("utf-8")
+
+    key_derived = derive_telemetry_hmac_key(None, signing_secret)
+    expected_derived = hmac_mod.new(
+        signing_secret.encode("utf-8"),
+        b"commerce-ai:telemetry-key:v1",
+        hashlib.sha256,
+    ).digest()
+    assert key_derived == expected_derived
+    assert key_derived != signing_secret.encode("utf-8")
+
+    # Ephemeral fallback is a 32-byte process-local random key (stable, never unsalted).
+    key_ephemeral_1 = derive_telemetry_hmac_key(None, None)
+    key_ephemeral_2 = derive_telemetry_hmac_key("   ", "   ")
+    assert len(key_ephemeral_1) == 32
+    assert key_ephemeral_1 == key_ephemeral_2
+
+    # Pseudonym properties: 32 lowercase hex, != raw sid, != unsalted sha256, != bearer token sig.
+    signer = SessionTokenSigner(signing_secret)
+    token_sig = signer.sign(raw_sid).split(".")[2]
+    token_raw_hmac_hex = hmac_mod.new(
+        signing_secret.encode("utf-8"),
+        f"v1.{raw_sid}".encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+    unsalted_sha256 = hashlib.sha256(raw_sid.encode("utf-8")).hexdigest()
+
+    for key in (key_explicit, key_derived, key_ephemeral_1):
+        sid_hash = pseudonymize_session_id(raw_sid, key=key)
+        assert len(sid_hash) == 32
+        assert all(ch in "0123456789abcdef" for ch in sid_hash)
+        assert sid_hash != raw_sid
+        assert sid_hash != unsalted_sha256
+        assert sid_hash != unsalted_sha256[:32]
+        assert sid_hash != token_sig
+        assert sid_hash != token_raw_hmac_hex[:32]
+
+    # Settings with optional telemetry_hmac_key vs signing-secret fallback match hash_session_id.
+    settings_with_tel_key = SimpleNamespace(
+        telemetry_hmac_key=SecretStr(explicit_tel_key),
+        session_signing_secret=SecretStr(signing_secret),
+    )
+    settings_signing_only = _make_settings(session_signing_secret=SecretStr(signing_secret))
+    assert pseudonymize_session_id_for_settings(
+        raw_sid, settings_with_tel_key
+    ) == pseudonymize_session_id(raw_sid, key=key_explicit)
+    assert hash_session_id(
+        raw_sid, settings=settings_signing_only
+    ) == pseudonymize_session_id_for_settings(raw_sid, settings_signing_only)
+
+    # 3. PII masking: emails + EG/SA/AE/intl phones masked, product prices/specs/models preserved.
+    masked_contacts = mask_telemetry_pii(
+        "Email ahmed.ali+shop@gmail.com or user@sub.domain.eg; "
+        "EG +20 10 1234 5678 / 01012345678 / 015-9876-5432 / ٠١٠١٢٣٤٥٦٧٨; "
+        "SA +966 50 123 4567 / 0501234567; "
+        "AE +971 52 987 6543 / 055-222-3333; "
+        "US (415) 555-2671 and 00966 55 111 2222"
+    )
+    for leaked in (
+        "ahmed.ali+shop@gmail.com",
+        "user@sub.domain.eg",
+        "1234 5678",
+        "01012345678",
+        "9876-5432",
+        "٠١٠١٢٣٤٥٦٧٨",
+        "123 4567",
+        "0501234567",
+        "987 6543",
+        "222-3333",
+        "555-2671",
+        "111 2222",
+    ):
+        assert leaked not in masked_contacts
+    assert masked_contacts.count("[REDACTED_EMAIL]") == 2
+    assert masked_contacts.count("[REDACTED_PHONE]") >= 10
+    # Idempotency check
+    assert mask_telemetry_pii(masked_contacts) == masked_contacts
+
+    safe_shopping_texts = (
+        "iPhone 16 Pro Max 256GB under 5000 EGP",
+        "Samsung Galaxy S24 Ultra 512GB 2500 SAR 1500 AED",
+        "عايز باور بانك انكر 20000mAh بسعر أقل من 2500 جنيه",
+        "Sony WH-1000XM5 Bluetooth 5.3 headphones 12999.00 EGP",
+        "iPhone 16 256 5000 EGP",
+    )
+    for shopping_text in safe_shopping_texts:
+        assert mask_telemetry_pii(shopping_text) == shopping_text
+
+    # 4. LangfuseTracer exports keyed sessionId & masks chat + direct search PII.
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(207, json={"successes": [{"id": "1"}], "errors": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-f11-pub"),
+            secret_key=SecretStr("sk-lf-f11-sec"),
+            host="https://cloud.langfuse.com",
+            http_client=hc,
+            settings=settings_signing_only,
+        )
+        await tracer.record_chat_turn(
+            _sample_turn_trace(
+                session_id=raw_sid,
+                user_input=(
+                    "عايز iPhone 16 Pro Max 256GB تحت 5000 EGP "
+                    "وابعتلي على shopper@example.com أو 01012345678"
+                ),
+                intent=SearchIntent(
+                    query="iPhone 16 Pro Max 256GB shopper@example.com +966 50 123 4567",
+                    country=CountryCode.SA,
+                    language="en",
+                ),
+            )
+        )
+        await tracer.record_direct_search(
+            SearchTraceRecord(
+                request_id="req-search-pii-1",
+                intent=SearchIntent(
+                    query="Anker earbuds 2500 SAR contact test@mail.ae +971 50 123 4567",
+                    country=CountryCode.AE,
+                    language="en",
+                    exclude_keywords=("spam@bad.com", "case"),
+                ),
+                source_mode=CatalogSourceMode.SEED,
+                cache_hit=False,
+                total_candidates=3,
+                returned_offers_count=3,
+                latency_ms=10.0,
+            )
+        )
+
+    assert len(captured) == 2
+    chat_body = captured[0]["batch"][0]["body"]
+    assert chat_body["sessionId"] == hash_session_id(raw_sid, settings=settings_signing_only)
+    assert chat_body["sessionId"] != raw_sid
+    assert "[REDACTED_EMAIL]" in chat_body["input"]["message"]
+    assert "[REDACTED_PHONE]" in chat_body["input"]["message"]
+    assert "iPhone 16 Pro Max 256GB" in chat_body["input"]["message"]
+    assert "5000 EGP" in chat_body["input"]["message"]
+    assert "shopper@example.com" not in json.dumps(captured[0])
+    assert "01012345678" not in json.dumps(captured[0])
+    assert "+966 50 123 4567" not in json.dumps(captured[0])
+    assert "[REDACTED_EMAIL]" in chat_body["metadata"]["intent_query"]
+    assert "[REDACTED_PHONE]" in chat_body["metadata"]["intent_query"]
+
+    search_body = captured[1]["batch"][0]["body"]
+    assert "test@mail.ae" not in json.dumps(captured[1])
+    assert "+971 50 123 4567" not in json.dumps(captured[1])
+    assert "spam@bad.com" not in json.dumps(captured[1])
+    assert "[REDACTED_EMAIL]" in search_body["input"]["query"]
+    assert "[REDACTED_PHONE]" in search_body["input"]["query"]
+    assert "Anker earbuds 2500 SAR" in search_body["input"]["query"]
+    assert "case" in search_body["input"]["exclude_keywords"]
+
+    # 5. graph.py warning logs scrub raw session_id if a custom repo embeds it in an error.
+    from commerce_ai.agent.graph import _scrub_log_text
+
+    scrubbed_err = _scrub_log_text(
+        f"session load failed for {raw_sid}",
+        settings=settings_signing_only,
+        session_id=raw_sid,
+    )
+    assert raw_sid not in scrubbed_err
+    assert (
+        f"session_hash={hash_session_id(raw_sid, settings=settings_signing_only)}" in scrubbed_err
+    )

@@ -270,19 +270,62 @@ async def test_sqlalchemy_session_expiry_and_corrupt_payload(tmp_path: Path) -> 
         ).scalar_one()
     assert row_count == 0
 
-    # Inject corrupt JSON directly into commerce_sessions and confirm SessionStoreError.
+    # Inject corrupt JSON directly; confirm SessionDataError omits raw session_id.
+    raw_corrupt_sid = "bad1bad1bad1bad1bad1bad1bad1bad1"
     async with repo._engine.begin() as conn:
         await conn.execute(
             text(
                 "INSERT INTO commerce_sessions "
                 "(session_id, market, payload_json, expires_at_epoch, updated_at_epoch) "
-                "VALUES ('bad-1', 'EG', '{corrupt-json', 9999999999.0, 1000.0)"
-            )
+                "VALUES (:sid, 'EG', '{corrupt-json', 9999999999.0, 1000.0)"
+            ),
+            {"sid": raw_corrupt_sid},
         )
-    with pytest.raises(SessionStoreError, match="Corrupt session payload"):
-        await repo.get_session("bad-1")
+    with pytest.raises(SessionDataError, match="Corrupt session payload") as corrupt_exc:
+        await repo.get_session(raw_corrupt_sid)
+    assert raw_corrupt_sid not in str(corrupt_exc.value)
+    assert "session_hash=" in str(corrupt_exc.value)
 
     await repo.close()
+
+
+async def test_f11_sqlalchemy_purge_expired_sessions_independent_of_save(tmp_path: Path) -> None:
+    """F-11 — purge_expired_sessions() removes expired rows without calling save_session()."""
+    clock = _FakeClock(initial=2000.0)
+    for db_url in (
+        "sqlite+aiosqlite:///:memory:",
+        f"sqlite+aiosqlite:///{(tmp_path / 'purge.db').as_posix()}",
+    ):
+        repo = SQLAlchemySessionRepository(
+            database_url=db_url,
+            max_turns=4,
+            wall_clock=clock,
+            cleanup_interval_seconds=3600.0,
+        )
+        await repo.initialize()
+
+        await repo.save_session(_make_session_state("exp-a"), ttl_seconds=10)
+        await repo.save_session(_make_session_state("exp-b"), ttl_seconds=20)
+        await repo.save_session(_make_session_state("active-c"), ttl_seconds=300)
+
+        # Nothing expired yet -> 0 rows deleted.
+        assert await repo.purge_expired_sessions() == 0
+
+        # Advance past exp-a and exp-b TTLs without calling save_session().
+        clock.advance(25.0)
+        deleted = await repo.purge_expired_sessions()
+        assert deleted == 2
+
+        # Second call is idempotent and returns 0.
+        assert await repo.purge_expired_sessions() == 0
+
+        async with repo._session_factory() as db_sess:
+            remaining_ids = list(
+                (await db_sess.execute(text("SELECT session_id FROM commerce_sessions"))).scalars()
+            )
+        assert remaining_ids == ["active-c"]
+        assert await repo.get_session("active-c") is not None
+        await repo.close()
 
 
 async def test_sqlalchemy_error_redacts_credentials(

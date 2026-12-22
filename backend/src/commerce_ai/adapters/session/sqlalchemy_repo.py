@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 from commerce_ai.config.settings import redact_url_password
 from commerce_ai.domain.errors import SessionStoreError
 from commerce_ai.domain.models import SessionState
+from commerce_ai.domain.telemetry import pseudonymize_session_id_for_settings
 
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]*):([^\s/?#]+)@")
 _QUERY_SECRET_RE = re.compile(
@@ -117,6 +118,7 @@ class SQLAlchemySessionRepository:
         echo: bool = False,
         wall_clock: Callable[[], float] | None = None,
         cleanup_interval_seconds: float = 60.0,
+        settings: object | None = None,
     ) -> None:
         if max_turns < 2:
             raise ValueError("max_turns must be at least 2")
@@ -130,6 +132,7 @@ class SQLAlchemySessionRepository:
         self._clock: Callable[[], float] = wall_clock if wall_clock is not None else time.time
         self._cleanup_interval_seconds = max(0.0, cleanup_interval_seconds)
         self._last_cleanup_epoch: float | None = None
+        self._settings = settings
 
         try:
             parsed_url = make_url(database_url)
@@ -201,14 +204,26 @@ class SQLAlchemySessionRepository:
         async with self._memory_lock:
             yield
 
+    def _pseudonymize_session_id(self, session_id: str) -> str:
+        cleaned = session_id.strip()
+        if not cleaned:
+            return "<redacted>"
+        return pseudonymize_session_id_for_settings(cleaned, self._settings)
+
     def _wrap_error(
         self,
         operation: str,
         exc: Exception,
         *,
         data_error: bool = False,
+        session_id: str | None = None,
     ) -> SessionStoreError:
         sanitized = sanitize_db_text(str(exc), self._secret_password, raw_url=self._raw_url)
+        if session_id and len(session_id.strip()) >= 4:
+            sanitized = sanitized.replace(
+                session_id,
+                f"session_hash={self._pseudonymize_session_id(session_id)}",
+            )
         cls: type[SessionStoreError] = SessionDataError if data_error else SessionStoreError
         return cls(f"Session store {operation} failed ({self._redacted_url}): {sanitized}")
 
@@ -240,7 +255,7 @@ class SQLAlchemySessionRepository:
                     return None
                 payload_json = row.payload_json
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:
-            raise self._wrap_error("get_session", exc) from exc
+            raise self._wrap_error("get_session", exc, session_id=session_id) from exc
 
         try:
             return SessionState.model_validate_json(
@@ -248,8 +263,9 @@ class SQLAlchemySessionRepository:
                 context={"allow_verified_google_shopping_from_cache": True},
             )
         except (ValidationError, InvalidOperation, ValueError) as exc:
+            safe_sid_hash = self._pseudonymize_session_id(session_id)
             raise SessionDataError(
-                f"Corrupt session payload for {session_id!r} ({self._redacted_url})"
+                f"Corrupt session payload for session_hash={safe_sid_hash} ({self._redacted_url})"
             ) from exc
 
     async def save_session(self, state: SessionState, ttl_seconds: int = 86400) -> None:
@@ -315,9 +331,14 @@ class SQLAlchemySessionRepository:
                 if should_cleanup:
                     self._last_cleanup_epoch = now
         except (IntegrityError, DataError) as exc:
-            raise self._wrap_error("save_session", exc, data_error=True) from exc
+            raise self._wrap_error(
+                "save_session",
+                exc,
+                data_error=True,
+                session_id=state.session_id,
+            ) from exc
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:
-            raise self._wrap_error("save_session", exc) from exc
+            raise self._wrap_error("save_session", exc, session_id=state.session_id) from exc
 
     async def delete_session(self, session_id: str) -> None:
         """Idempotently delete a persisted session row if it exists."""
@@ -328,4 +349,19 @@ class SQLAlchemySessionRepository:
                 )
                 await session.commit()
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:
-            raise self._wrap_error("delete_session", exc) from exc
+            raise self._wrap_error("delete_session", exc, session_id=session_id) from exc
+
+    async def purge_expired_sessions(self) -> int:
+        """Delete all expired rows independently of save_session() and return deleted row count."""
+        now = self._clock()
+        try:
+            async with self._maybe_memory_lock(), self._session_factory() as session:
+                result = await session.execute(
+                    delete(CommerceSessionRow).where(CommerceSessionRow.expires_at_epoch <= now)
+                )
+                await session.commit()
+                self._last_cleanup_epoch = now
+                raw_count = getattr(result, "rowcount", 0)
+                return max(0, int(raw_count)) if isinstance(raw_count, int) else 0
+        except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:
+            raise self._wrap_error("purge_expired_sessions", exc) from exc

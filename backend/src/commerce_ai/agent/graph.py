@@ -78,13 +78,26 @@ from commerce_ai.domain.resilience import (
     get_current_deadline_budget,
     reset_deadline_budget,
 )
+from commerce_ai.domain.telemetry import (
+    mask_telemetry_pii,
+    pseudonymize_session_id_for_settings,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _scrub_log_text(text: str, *, settings: AppSettings | None = None) -> str:
-    """Mask connection-string passwords, API keys, and secret tokens before logging."""
-    return scrub_sensitive_text(text, settings=settings)
+def _scrub_log_text(
+    text: str,
+    *,
+    settings: AppSettings | None = None,
+    session_id: str | None = None,
+) -> str:
+    """Mask connection-string passwords, API keys, secret tokens, and raw session IDs."""
+    scrubbed = scrub_sensitive_text(text, settings=settings)
+    if session_id and len(session_id.strip()) >= 4 and session_id in scrubbed:
+        session_hash = pseudonymize_session_id_for_settings(session_id, settings)
+        scrubbed = scrubbed.replace(session_id, f"session_hash={session_hash}")
+    return scrubbed
 
 
 def _append_reason(reasons: list[str], reason: str | None) -> list[str]:
@@ -517,7 +530,7 @@ class ShoppingAssistantWorkflow:
         except SessionStoreError as exc:
             logger.warning(
                 "Session load failed cleanly: %s",
-                _scrub_log_text(str(exc), settings=self._settings),
+                _scrub_log_text(str(exc), settings=self._settings, session_id=session_id),
             )
             _append_reason(reasons, "session_load_error")
 
@@ -1067,7 +1080,7 @@ class ShoppingAssistantWorkflow:
         except SessionStoreError as exc:
             logger.warning(
                 "Session save failed cleanly: %s",
-                _scrub_log_text(str(exc), settings=self._settings),
+                _scrub_log_text(str(exc), settings=self._settings, session_id=loaded.session_id),
             )
             _append_reason(reasons, "session_save_error")
 
@@ -1191,8 +1204,23 @@ class ShoppingAssistantWorkflow:
         )
 
         if self._telemetry_tracer is not None:
+            raw_trace_input = final_state.get("sanitized_message") or message
             safe_user_input = (
-                "[REDACTED_REFUSED_INPUT]" if status == TurnStatus.REFUSED else message
+                "[REDACTED_REFUSED_INPUT]"
+                if status == TurnStatus.REFUSED
+                else mask_telemetry_pii(raw_trace_input)
+            )
+            safe_trace_intent = (
+                active_intent.model_copy(
+                    update={
+                        "query": mask_telemetry_pii(active_intent.query),
+                        "exclude_keywords": tuple(
+                            mask_telemetry_pii(kw) for kw in active_intent.exclude_keywords
+                        ),
+                    }
+                )
+                if active_intent is not None
+                else None
             )
             trace_record = TurnTraceRecord(
                 request_id=effective_request_id,
@@ -1204,7 +1232,7 @@ class ShoppingAssistantWorkflow:
                 tier_used=final_state.get("tier_used"),
                 language=final_state["language"],
                 country=active_intent.country if active_intent is not None else default_country,
-                intent=active_intent,
+                intent=safe_trace_intent,
                 llm_calls=llm_call_usages,
                 catalog_called=telemetry.catalog_called,
                 catalog_cache_hit=telemetry.catalog_cache_hit,

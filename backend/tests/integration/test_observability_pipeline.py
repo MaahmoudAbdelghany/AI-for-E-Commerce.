@@ -469,3 +469,224 @@ async def test_langfuse_outage_does_not_fail_chat_or_search(
             for h in logging.getLogger().handlers
             if getattr(h, "_commerce_ai_managed", False) is not True
         ]
+
+
+async def test_f11_e2e_unified_keyed_session_hash_and_langfuse_pii_masking() -> None:
+    """F-11 — Langfuse sessionId == CloudWatch session_hash (32-hex HMAC) & PII masked E2E."""
+    import hashlib
+
+    from commerce_ai.api.feedback import hash_session_id
+
+    ingested_batches: list[dict[str, Any]] = []
+
+    def _langfuse_handler(request: httpx.Request) -> httpx.Response:
+        ingested_batches.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(207, json={"successes": [{"id": "ok"}], "errors": []})
+
+    lf_http = httpx.AsyncClient(transport=httpx.MockTransport(_langfuse_handler))
+    signing_secret = "f11-e2e-session-signing-secret-32-bytes!!"
+    settings = _make_settings(
+        langfuse_public_key=SecretStr("pk-lf-f11-e2e"),
+        langfuse_secret_key=SecretStr("sk-lf-f11-e2e"),
+        langfuse_host="https://langfuse.test",
+        session_signing_secret=SecretStr(signing_secret),
+        explain_mode="template",
+    )
+    tracer = LangfuseTracer(
+        public_key=SecretStr("pk-lf-f11-e2e"),
+        secret_key=SecretStr("sk-lf-f11-e2e"),
+        host="https://langfuse.test",
+        http_client=lf_http,
+        settings=settings,
+    )
+    llm = FakeLLMClient(
+        responses=[
+            LLMResponse(
+                content=(
+                    '{"action": "search", "query": "Anker earbuds 256GB '
+                    'buyer@example.com +20 10 1234 5678", '
+                    '"country": "EG", "store": "both", "language": "en"}'
+                ),
+                provider="gemini",
+                model="gemini-2.5-flash",
+                input_tokens=100,
+                output_tokens=30,
+                latency_ms=20.0,
+            ),
+        ]
+    )
+
+    app = create_app(settings, llm_client=llm, telemetry_tracer=tracer)
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            chat_res = await client.post(
+                "/api/v1/chat",
+                json={
+                    "message": (
+                        "Anker earbuds under 5000 EGP email buyer@example.com "
+                        "phone +20 10 1234 5678 or 0501234567"
+                    ),
+                    "country": "EG",
+                    "language": "en",
+                },
+                headers={"X-Request-ID": "req-f11-chat-1"},
+            )
+            assert chat_res.status_code == 200
+            token = chat_res.headers["X-Session-Token"]
+            raw_sid = app.state.session_signer.verify(token)
+            assert raw_sid is not None
+            token_sig = token.split(".")[2]
+
+            fb_res = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-f11-chat-1", "rating": "up", "country": "EG"},
+                headers={"X-Session-Token": token},
+            )
+            assert fb_res.status_code == 200
+
+            search_res = await client.post(
+                "/api/v1/search",
+                json={
+                    "query": "Anker earbuds 2500 SAR +971 50 123 4567 test@shop.ae",
+                    "country": "AE",
+                    "language": "en",
+                },
+                headers={"X-Request-ID": "req-f11-search-1"},
+            )
+            assert search_res.status_code == 200
+
+        logs = [
+            json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+        ]
+        turn_log = next(
+            e
+            for e in logs
+            if e.get("event") == "chat_turn_completed" and e.get("request_id") == "req-f11-chat-1"
+        )
+        fb_log = next(
+            e
+            for e in logs
+            if e.get("event") == "feedback_recorded" and e.get("request_id") == "req-f11-chat-1"
+        )
+        chat_lf_trace = ingested_batches[0]["batch"][0]["body"]
+        search_lf_trace = ingested_batches[2]["batch"][0]["body"]
+
+        expected_hash = hash_session_id(raw_sid, settings=settings)
+        unsalted_sha256 = hashlib.sha256(raw_sid.encode("utf-8")).hexdigest()
+
+        assert len(expected_hash) == 32
+        assert chat_lf_trace["sessionId"] == expected_hash
+        assert turn_log["session_hash"] == expected_hash
+        assert fb_log["session_hash"] == expected_hash
+        assert expected_hash != raw_sid
+        assert expected_hash != unsalted_sha256
+        assert expected_hash != unsalted_sha256[:32]
+        assert expected_hash != token_sig
+
+        # Raw session_id and incidental PII never appear in Langfuse or CloudWatch logs.
+        all_lf_json = json.dumps(ingested_batches)
+        assert raw_sid not in all_lf_json
+        assert raw_sid not in log_stream.getvalue()
+        for pii in (
+            "buyer@example.com",
+            "+20 10 1234 5678",
+            "0501234567",
+            "+971 50 123 4567",
+            "test@shop.ae",
+        ):
+            assert pii not in all_lf_json
+        assert "[REDACTED_EMAIL]" in chat_lf_trace["input"]["message"]
+        assert "[REDACTED_PHONE]" in chat_lf_trace["input"]["message"]
+        assert "5000 EGP" in chat_lf_trace["input"]["message"]
+        assert "[REDACTED_EMAIL]" in chat_lf_trace["metadata"]["intent_query"]
+        assert "[REDACTED_PHONE]" in chat_lf_trace["metadata"]["intent_query"]
+        assert "256GB" in chat_lf_trace["metadata"]["intent_query"]
+        assert "[REDACTED_EMAIL]" in search_lf_trace["input"]["query"]
+        assert "[REDACTED_PHONE]" in search_lf_trace["input"]["query"]
+        assert "Anker earbuds 2500 SAR" in search_lf_trace["input"]["query"]
+
+        # Verify explicit telemetry_hmac_key takes priority identically across both sinks.
+        class _SettingsWithTelemetryKey(AppSettings):
+            telemetry_hmac_key: SecretStr | None = None
+
+        explicit_key = "explicit-f11-telemetry-hmac-key-32-bytes!"
+        explicit_settings = _SettingsWithTelemetryKey(
+            _env_file=None,
+            database_url=_IN_MEMORY_SQLITE_URL,
+            catalog_mode="seed",
+            llm_mode="fake",
+            explain_mode="template",
+            observability_mode="auto",
+            log_json=True,
+            rate_limit_rpm=0,
+            session_signing_secret=SecretStr(signing_secret),
+            telemetry_hmac_key=SecretStr(explicit_key),
+            langfuse_public_key=SecretStr("pk-lf-f11-exp"),
+            langfuse_secret_key=SecretStr("sk-lf-f11-exp"),
+        )
+        explicit_batches: list[dict[str, Any]] = []
+        exp_http = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: (
+                    explicit_batches.append(json.loads(req.content.decode("utf-8")))
+                    or httpx.Response(207, json={"successes": [{"id": "ok"}], "errors": []})
+                )
+            )
+        )
+        exp_tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-f11-exp"),
+            secret_key=SecretStr("sk-lf-f11-exp"),
+            host="https://langfuse.test",
+            http_client=exp_http,
+            settings=explicit_settings,
+        )
+        exp_app = create_app(
+            explicit_settings, llm_client=FakeLLMClient(), telemetry_tracer=exp_tracer
+        )
+        exp_log_stream = io.StringIO()
+        configure_logging(explicit_settings, stream=exp_log_stream)
+        try:
+            async with (
+                exp_app.router.lifespan_context(exp_app),
+                httpx.AsyncClient(
+                    transport=ASGITransport(app=exp_app), base_url="http://test"
+                ) as exp_client,
+            ):
+                exp_res = await exp_client.post(
+                    "/api/v1/chat",
+                    json={"message": "Anker earbuds", "country": "EG", "language": "en"},
+                    headers={"X-Request-ID": "req-f11-explicit-key"},
+                )
+                assert exp_res.status_code == 200
+                exp_sid = exp_app.state.session_signer.verify(exp_res.headers["X-Session-Token"])
+                assert exp_sid is not None
+            exp_logs = [
+                json.loads(line)
+                for line in exp_log_stream.getvalue().strip().splitlines()
+                if line.strip()
+            ]
+            exp_turn_log = next(
+                e
+                for e in exp_logs
+                if e.get("request_id") == "req-f11-explicit-key"
+                and e.get("event") == "chat_turn_completed"
+            )
+            exp_lf_sid = explicit_batches[0]["batch"][0]["body"]["sessionId"]
+            assert exp_lf_sid == exp_turn_log["session_hash"]
+            assert exp_lf_sid == hash_session_id(exp_sid, settings=explicit_settings)
+            assert exp_lf_sid != hash_session_id(exp_sid, settings=settings)
+        finally:
+            await exp_http.aclose()
+    finally:
+        await lf_http.aclose()
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]

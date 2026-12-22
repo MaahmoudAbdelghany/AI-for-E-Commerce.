@@ -25,6 +25,11 @@ from commerce_ai.domain.models import (
     TurnStatus,
     TurnTraceRecord,
 )
+from commerce_ai.domain.telemetry import (
+    mask_telemetry_pii,
+    mask_telemetry_pii_in_obj,
+    pseudonymize_session_id_for_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +103,17 @@ class LangfuseTracer:
         now = datetime.now(UTC)
         trace_id = trace.request_id or str(uuid.uuid4())
         safe_input = (
-            _REDACTED_REFUSED_INPUT if trace.status == TurnStatus.REFUSED else trace.user_input
+            _REDACTED_REFUSED_INPUT
+            if trace.status == TurnStatus.REFUSED
+            else mask_telemetry_pii(trace.user_input)
+        )
+        pseudonymized_session_id = (
+            pseudonymize_session_id_for_settings(trace.session_id, self._settings)
+            if trace.session_id and trace.session_id.strip()
+            else ""
+        )
+        safe_intent_query = (
+            mask_telemetry_pii(trace.intent.query) if trace.intent is not None else None
         )
 
         trace_event: dict[str, Any] = {
@@ -109,7 +124,7 @@ class LangfuseTracer:
                 "id": trace_id,
                 "timestamp": _iso_utc(now),
                 "name": "shopping_chat_turn",
-                "sessionId": trace.session_id,
+                "sessionId": pseudonymized_session_id,
                 "input": {
                     "message": safe_input,
                     "country": trace.country.value,
@@ -127,7 +142,7 @@ class LangfuseTracer:
                     "status": trace.status.value,
                     "country": trace.country.value,
                     "language": trace.language,
-                    "intent_query": trace.intent.query if trace.intent is not None else None,
+                    "intent_query": safe_intent_query,
                     "used_rule_intent_fallback": trace.used_rule_intent_fallback,
                     "used_template_summary": trace.used_template_summary,
                     "guardrail_reason_code": trace.guardrail_reason_code,
@@ -245,7 +260,7 @@ class LangfuseTracer:
                     "id": trace_id,
                     "timestamp": _iso_utc(now),
                     "name": "direct_search",
-                    "input": trace.intent.model_dump(mode="json"),
+                    "input": mask_telemetry_pii_in_obj(trace.intent.model_dump(mode="json")),
                     "output": {
                         "returned_offers_count": trace.returned_offers_count,
                         "degraded_fewer_than_k": trace.degraded_fewer_than_k,

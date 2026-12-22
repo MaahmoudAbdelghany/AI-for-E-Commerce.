@@ -510,7 +510,8 @@ async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search() 
             tok = r_chat.headers["X-Session-Token"]
             sid = app.state.session_signer.verify(tok)
             assert sid is not None
-            expected_hash = hash_session_id(sid)
+            expected_hash = hash_session_id(sid, settings=settings)
+            assert len(expected_hash) == 32
 
             async with client.stream(
                 "POST",
