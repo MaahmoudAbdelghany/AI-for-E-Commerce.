@@ -26,6 +26,34 @@ function canonicalizeCommonjsResult(result: unknown, searchRoot: string): unknow
   return result;
 }
 
+const IMAGE_CDN_SOURCES = [
+  "https://*.nooncdn.com",
+  "https://m.media-amazon.com",
+  "https://*.ssl-images-amazon.com",
+  "https://*.gstatic.com",
+  "https://*.googleusercontent.com",
+].join(" ");
+
+export function buildContentSecurityPolicy(nodeEnv: string | undefined = process.env.NODE_ENV): string {
+  const scriptSrc =
+    nodeEnv === "production"
+      ? "script-src 'self' 'unsafe-inline'"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+
+  return [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+    "connect-src 'self'",
+    `img-src 'self' data: ${IMAGE_CDN_SOURCES}`,
+    "font-src 'self' data:",
+    "style-src 'self' 'unsafe-inline'",
+    scriptSrc,
+  ].join("; ");
+}
+
 const nextConfig: NextConfig = {
   output: "standalone",
   reactStrictMode: true,
@@ -38,7 +66,18 @@ const nextConfig: NextConfig = {
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-          { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+          {
+            key: "Strict-Transport-Security",
+            value: "max-age=31536000; includeSubDomains",
+          },
+          {
+            key: "Permissions-Policy",
+            value: "camera=(), microphone=(), geolocation=(), payment=()",
+          },
+          {
+            key: "Content-Security-Policy",
+            value: buildContentSecurityPolicy(process.env.NODE_ENV),
+          },
         ],
       },
     ];

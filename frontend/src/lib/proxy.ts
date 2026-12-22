@@ -1,18 +1,35 @@
 import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 
+import {
+  BETA_ACCESS_COOKIE_NAME,
+  isBetaAccessEnabled,
+  verifyBetaAccessCookieValue,
+} from "@/lib/beta-access";
 import type { CountryCode, ErrorResponse } from "@/lib/contracts";
 
 export const SESSION_COOKIE_NAME = "commerce_ai_sessions";
+export const FRONTEND_APP_VERSION = "0.1.0-rc3";
+
 const SESSION_COOKIE_MAX_AGE_SECONDS = 86_400;
 const VALID_MARKETS = new Set<CountryCode>(["EG", "SA", "AE"]);
+const ALL_MARKETS_LIST: CountryCode[] = ["EG", "SA", "AE"];
+const BETA_PROTECTED_V1_ROUTES = new Set([
+  "chat",
+  "chat/stream",
+  "search",
+  "feedback",
+  "session-reset",
+]);
 
 const DEFAULT_BACKEND_API_URL = "http://127.0.0.1:8000";
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const DEFAULT_V1_TIMEOUT_MS = 12_000;
 const MIN_PROXY_TIMEOUT_MS = 1_000;
 const MAX_PROXY_TIMEOUT_MS = 60_000;
-const HEALTH_TIMEOUT_MS = 5_000;
+const HEALTH_TIMEOUT_MS = 3_500;
+const HEALTH_CACHE_TTL_MS = 5_000;
+const HEALTH_ERROR_CACHE_TTL_MS = 1_000;
 const SESSION_RESET_TIMEOUT_MS = 5_000;
 const MAX_POST_BODY_BYTES = 65_536;
 
@@ -30,6 +47,21 @@ const ALLOWED_V1_ROUTES: Record<string, AllowedRouteSpec> = {
   feedback: { method: "POST", upstreamPath: "/api/v1/feedback" },
   "session-reset": { method: "POST", upstreamPath: "" },
 };
+
+interface CachedDeepHealthResult {
+  status: number;
+  body: string;
+  cacheControl: string;
+  expiresAtMs: number;
+}
+
+const deepHealthCacheByKey = new Map<string, CachedDeepHealthResult>();
+const deepHealthInFlightByKey = new Map<string, Promise<CachedDeepHealthResult>>();
+
+export function resetHealthCacheForTests(): void {
+  deepHealthCacheByKey.clear();
+  deepHealthInFlightByKey.clear();
+}
 
 export function resolveBackendApiUrl(): string {
   const raw = process.env.BACKEND_API_URL;
@@ -49,17 +81,17 @@ export function resolveV1TimeoutMs(): number {
   return Math.min(MAX_PROXY_TIMEOUT_MS, Math.max(MIN_PROXY_TIMEOUT_MS, Math.trunc(parsed)));
 }
 
-function resolveRequestId(request: NextRequest): string {
-  const incoming = request.headers.get("x-request-id")?.trim();
-  if (incoming && REQUEST_ID_RE.test(incoming)) {
-    return incoming;
-  }
+/**
+ * Always mint a fresh server-side UUIDv4 (ignoring browser-supplied X-Request-ID)
+ * so external clients cannot spoof feedback binding keys (`F-21`).
+ */
+function resolveRequestId(): string {
   return crypto.randomUUID();
 }
 
 function jsonErrorResponse(
   status: number,
-  error: ErrorResponse,
+  error: ErrorResponse & { code?: string },
   extraHeaders?: Record<string, string>,
 ): NextResponse {
   return new NextResponse(JSON.stringify(error), {
@@ -82,7 +114,12 @@ function sanitizeHeaderValue(value: string | null): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-function sanitizeTrustedForwardedFor(request: NextRequest): string | null {
+/**
+ * Walk `X-Forwarded-For` right-to-left and stop at the first non-IP/untrusted hop (`F-07`).
+ * Preserves trusted proxy-appended client IPs even when an attacker prepends garbage on the left,
+ * and never trusts spoofed entries to the left of an invalid hop.
+ */
+export function sanitizeTrustedForwardedFor(request: NextRequest): string | null {
   if (process.env.TRUST_PROXY_HEADERS !== "true") {
     return null;
   }
@@ -90,14 +127,19 @@ function sanitizeTrustedForwardedFor(request: NextRequest): string | null {
   if (!cleaned) {
     return null;
   }
-  const hops = cleaned
-    .split(",")
-    .map((hop) => hop.trim())
-    .filter((hop) => hop.length > 0);
-  if (hops.length === 0 || !hops.every((hop) => isIP(hop) !== 0)) {
+  const hops = cleaned.split(",").map((hop) => hop.trim());
+  const validTrailingHops: string[] = [];
+  for (let i = hops.length - 1; i >= 0; i -= 1) {
+    const hop = hops[i];
+    if (!hop || isIP(hop) === 0) {
+      break;
+    }
+    validTrailingHops.unshift(hop);
+  }
+  if (validTrailingHops.length === 0) {
     return null;
   }
-  return hops.join(", ");
+  return validTrailingHops.join(", ");
 }
 
 function isJsonContentType(rawContentType: string | null): boolean {
@@ -140,7 +182,7 @@ function applySessionCookieUpdate(
   }
 }
 
-function shouldUseSecureCookie(request: NextRequest): boolean {
+export function shouldUseSecureCookie(request: NextRequest): boolean {
   if (process.env.NODE_ENV === "production") {
     return true;
   }
@@ -239,6 +281,7 @@ async function bestEffortDeleteBackendSession(
   request: NextRequest,
   marketToken: string,
   requestId: string,
+  verifiedBetaInviteCode: string | null = null,
 ): Promise<void> {
   const backendBase = resolveBackendApiUrl();
   let targetUrl: string;
@@ -256,6 +299,9 @@ async function bestEffortDeleteBackendSession(
   forwardHeaders.set("Accept", "application/json");
   forwardHeaders.set("X-Request-ID", requestId);
   forwardHeaders.set("X-Session-Token", marketToken);
+  if (verifiedBetaInviteCode) {
+    forwardHeaders.set("X-Beta-Invite-Code", verifiedBetaInviteCode);
+  }
 
   const forwardedFor = sanitizeTrustedForwardedFor(request);
   if (forwardedFor) {
@@ -280,7 +326,11 @@ async function bestEffortDeleteBackendSession(
   }
 }
 
-async function handleLocalSessionReset(request: NextRequest, requestId: string): Promise<NextResponse> {
+async function handleLocalSessionReset(
+  request: NextRequest,
+  requestId: string,
+  verifiedBetaInviteCode: string | null = null,
+): Promise<NextResponse> {
   const bounded = await readBoundedPostBody(request);
   if (!bounded.ok) {
     return jsonErrorResponse(413, {
@@ -293,6 +343,7 @@ async function handleLocalSessionReset(request: NextRequest, requestId: string):
   }
 
   let country: CountryCode = "EG";
+  let allMarkets = false;
   const trimmed = bounded.body.trim();
   if (trimmed.length > 0) {
     try {
@@ -306,7 +357,20 @@ async function handleLocalSessionReset(request: NextRequest, requestId: string):
           details: null,
         });
       }
-      const rawCountry = (parsed as Record<string, unknown>).country;
+      const record = parsed as Record<string, unknown>;
+      if (record.all_markets !== undefined) {
+        if (typeof record.all_markets !== "boolean") {
+          return jsonErrorResponse(422, {
+            error_code: "validation_error",
+            message: "all_markets must be a boolean.",
+            retriable: false,
+            request_id: requestId,
+            details: null,
+          });
+        }
+        allMarkets = record.all_markets;
+      }
+      const rawCountry = record.country;
       if (rawCountry !== undefined) {
         if (typeof rawCountry !== "string" || !VALID_MARKETS.has(rawCountry as CountryCode)) {
           return jsonErrorResponse(422, {
@@ -331,9 +395,45 @@ async function handleLocalSessionReset(request: NextRequest, requestId: string):
   }
 
   const cookieState = parseSessionCookieMap(request.cookies.get(SESSION_COOKIE_NAME)?.value);
+
+  if (allMarkets) {
+    const tokensToDelete = Object.values(cookieState.map).filter(
+      (token): token is string => typeof token === "string" && token.length > 0,
+    );
+    if (tokensToDelete.length > 0) {
+      await Promise.allSettled(
+        tokensToDelete.map((token) =>
+          bestEffortDeleteBackendSession(
+            request,
+            token,
+            crypto.randomUUID(),
+            verifiedBetaInviteCode,
+          ),
+        ),
+      );
+    }
+
+    const response = new NextResponse(
+      JSON.stringify({ ok: true, all_markets: true, cleared_markets: ALL_MARKETS_LIST }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Request-ID": requestId,
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+    if (cookieState.hadCookie) {
+      writeSessionCookie(response, request, {});
+    }
+    return response;
+  }
+
   const marketToken = cookieState.map[country];
   if (marketToken) {
-    await bestEffortDeleteBackendSession(request, marketToken, requestId);
+    await bestEffortDeleteBackendSession(request, marketToken, requestId, verifiedBetaInviteCode);
   }
 
   const nextMap: Partial<Record<CountryCode, string>> = { ...cookieState.map };
@@ -391,7 +491,7 @@ function createUpstreamAbortSignal(
   };
 }
 
-async function readBoundedPostBody(
+export async function readBoundedPostBody(
   request: NextRequest,
 ): Promise<{ ok: true; body: string } | { ok: false }> {
   const rawLength = request.headers.get("content-length")?.trim();
@@ -476,6 +576,7 @@ async function forwardToBackend(
     manageSessionCookie?: boolean;
     allowSessionCookieWrite?: boolean;
     allowSse?: boolean;
+    verifiedBetaInviteCode?: string | null;
   } = {},
 ): Promise<NextResponse> {
   const backendBase = resolveBackendApiUrl();
@@ -499,6 +600,13 @@ async function forwardToBackend(
   const forwardHeaders = new Headers();
   forwardHeaders.set("Accept", sanitizeHeaderValue(request.headers.get("accept")) ?? "application/json");
   forwardHeaders.set("X-Request-ID", requestId);
+
+  // Strip any client-spoofed beta headers; inject strictly from server-verified cookie.
+  forwardHeaders.delete("X-Beta-Invite-Code");
+  forwardHeaders.delete("X-Beta-Access-Token");
+  if (options.verifiedBetaInviteCode) {
+    forwardHeaders.set("X-Beta-Invite-Code", options.verifiedBetaInviteCode);
+  }
 
   const forwardedFor = sanitizeTrustedForwardedFor(request);
   if (forwardedFor) {
@@ -607,7 +715,7 @@ async function forwardToBackend(
 
       const sseHeaders = new Headers();
       sseHeaders.set("Content-Type", "text/event-stream; charset=utf-8");
-      sseHeaders.set("Cache-Control", "no-cache, no-transform");
+      sseHeaders.set("Cache-Control", "no-cache, no-store, no-transform");
       sseHeaders.set("X-Accel-Buffering", "no");
       sseHeaders.set("X-Content-Type-Options", "nosniff");
       sseHeaders.set("X-Request-ID", effectiveRequestId);
@@ -713,7 +821,7 @@ export async function proxyV1Request(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
 ): Promise<NextResponse> {
-  const requestId = resolveRequestId(request);
+  const requestId = resolveRequestId();
   const resolvedParams = await context.params;
   const segments = resolvedParams.path ?? [];
 
@@ -761,22 +869,199 @@ export async function proxyV1Request(
     );
   }
 
+  let verifiedBetaInviteCode: string | null = null;
+  if (isBetaAccessEnabled() && BETA_PROTECTED_V1_ROUTES.has(routeKey)) {
+    const betaCookie = request.cookies.get(BETA_ACCESS_COOKIE_NAME)?.value;
+    const verification = verifyBetaAccessCookieValue(betaCookie);
+    if (!verification.valid || !verification.matchedCode) {
+      return jsonErrorResponse(403, {
+        code: "beta_invite_required",
+        error_code: "beta_invite_required",
+        message: "A valid closed-beta invite code is required to access this service.",
+        retriable: false,
+        request_id: requestId,
+        details: null,
+      });
+    }
+    verifiedBetaInviteCode = verification.matchedCode;
+  }
+
   if (routeKey === "session-reset") {
-    return handleLocalSessionReset(request, requestId);
+    return handleLocalSessionReset(request, requestId, verifiedBetaInviteCode);
   }
 
   return forwardToBackend(request, routeSpec.upstreamPath, resolveV1TimeoutMs(), requestId, {
     manageSessionCookie:
-      routeKey === "chat" || routeKey === "chat/stream" || routeKey === "feedback",
+      routeKey === "chat" ||
+      routeKey === "chat/stream" ||
+      routeKey === "search" ||
+      routeKey === "feedback",
     allowSessionCookieWrite: routeKey !== "feedback",
     allowSse: routeSpec.allowSse === true,
+    verifiedBetaInviteCode,
   });
 }
 
+function isDeepHealthRequested(request: NextRequest): boolean {
+  if (request.nextUrl?.searchParams?.get("deep") === "1") {
+    return true;
+  }
+  try {
+    return new URL(request.url).searchParams.get("deep") === "1";
+  } catch {
+    return false;
+  }
+}
+
+async function fetchDeepHealthCached(
+  requestId: string,
+): Promise<CachedDeepHealthResult> {
+  const isProd = process.env.NODE_ENV === "production";
+  const backendBase = resolveBackendApiUrl();
+  const cacheKey = `${backendBase}|${isProd ? "prod" : "dev"}`;
+  const nowMs = Date.now();
+
+  const cached = deepHealthCacheByKey.get(cacheKey);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached;
+  }
+
+  const existingInFlight = deepHealthInFlightByKey.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const probePromise = (async (): Promise<CachedDeepHealthResult> => {
+    let targetUrl: string;
+    try {
+      const parsed = new URL("/health", `${backendBase}/`);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("Invalid upstream protocol");
+      }
+      targetUrl = parsed.toString();
+    } catch {
+      const errorEntry: CachedDeepHealthResult = {
+        status: 503,
+        body: JSON.stringify({
+          error_code: "backend_unreachable",
+          message: "Backend service is temporarily unavailable.",
+          retriable: true,
+          request_id: requestId,
+          details: null,
+        }),
+        cacheControl: "no-store",
+        expiresAtMs: Date.now() + HEALTH_ERROR_CACHE_TTL_MS,
+      };
+      deepHealthCacheByKey.set(cacheKey, errorEntry);
+      return errorEntry;
+    }
+
+    const { signal, cleanup } = createUpstreamAbortSignal(HEALTH_TIMEOUT_MS);
+    try {
+      const upstreamResponse = await fetch(targetUrl, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "X-Request-ID": requestId,
+        },
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+
+      const responseText = await upstreamResponse.text();
+      let parsedBody: unknown = null;
+      if (isJsonContentType(upstreamResponse.headers.get("content-type"))) {
+        try {
+          parsedBody = JSON.parse(responseText);
+        } catch {
+          parsedBody = null;
+        }
+      }
+
+      if (
+        !upstreamResponse.ok ||
+        typeof parsedBody !== "object" ||
+        parsedBody === null ||
+        Array.isArray(parsedBody)
+      ) {
+        const errorStatus = upstreamResponse.status >= 500 ? upstreamResponse.status : 503;
+        const errorEntry: CachedDeepHealthResult = {
+          status: errorStatus,
+          body: JSON.stringify({
+            error_code: "backend_unreachable",
+            message: "Backend service is temporarily unavailable.",
+            retriable: true,
+            request_id: requestId,
+            details: null,
+          }),
+          cacheControl: "no-store",
+          expiresAtMs: Date.now() + HEALTH_ERROR_CACHE_TTL_MS,
+        };
+        deepHealthCacheByKey.set(cacheKey, errorEntry);
+        return errorEntry;
+      }
+
+      const record = parsedBody as Record<string, unknown>;
+      const safeStatus = record.status === "ok" ? "ok" : "degraded";
+      const safeVersion =
+        typeof record.version === "string" && record.version.trim().length > 0
+          ? record.version.trim()
+          : FRONTEND_APP_VERSION;
+
+      const sanitizedPayload = isProd
+        ? {
+            status: safeStatus,
+            version: safeVersion,
+          }
+        : {
+            ...record,
+            status: safeStatus,
+            version: safeVersion,
+          };
+
+      const okEntry: CachedDeepHealthResult = {
+        status: 200,
+        body: JSON.stringify(sanitizedPayload),
+        cacheControl: "public, max-age=5",
+        expiresAtMs: Date.now() + HEALTH_CACHE_TTL_MS,
+      };
+      deepHealthCacheByKey.set(cacheKey, okEntry);
+      return okEntry;
+    } catch {
+      const errorEntry: CachedDeepHealthResult = {
+        status: 503,
+        body: JSON.stringify({
+          error_code: "backend_unreachable",
+          message: "Backend service is temporarily unavailable.",
+          retriable: true,
+          request_id: requestId,
+          details: null,
+        }),
+        cacheControl: "no-store",
+        expiresAtMs: Date.now() + HEALTH_ERROR_CACHE_TTL_MS,
+      };
+      deepHealthCacheByKey.set(cacheKey, errorEntry);
+      return errorEntry;
+    } finally {
+      cleanup();
+    }
+  })();
+
+  deepHealthInFlightByKey.set(cacheKey, probePromise);
+  try {
+    return await probePromise;
+  } finally {
+    if (deepHealthInFlightByKey.get(cacheKey) === probePromise) {
+      deepHealthInFlightByKey.delete(cacheKey);
+    }
+  }
+}
+
 export async function proxyHealthRequest(request: NextRequest): Promise<NextResponse> {
-  const requestId = resolveRequestId(request);
+  const requestId = resolveRequestId();
   const method = request.method.toUpperCase();
-  if (method !== "GET") {
+  if (method !== "GET" && method !== "HEAD") {
     return jsonErrorResponse(
       405,
       {
@@ -786,9 +1071,68 @@ export async function proxyHealthRequest(request: NextRequest): Promise<NextResp
         request_id: requestId,
         details: null,
       },
-      { Allow: "GET" },
+      { Allow: "GET, HEAD" },
     );
   }
 
-  return forwardToBackend(request, "/health", HEALTH_TIMEOUT_MS, requestId);
+  // Static lightweight cached response by default — zero unbounded backend fan-out (`F-75`/`F-82`).
+  if (!isDeepHealthRequested(request)) {
+    const headers = {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "X-Request-ID": requestId,
+      "Cache-Control": "public, max-age=5",
+    };
+    if (method === "HEAD") {
+      return new NextResponse(null, { status: 200, headers });
+    }
+    return new NextResponse(
+      JSON.stringify({ status: "ok", version: FRONTEND_APP_VERSION }),
+      { status: 200, headers },
+    );
+  }
+
+  const result = await fetchDeepHealthCached(requestId);
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "X-Request-ID": requestId,
+    "Cache-Control": result.cacheControl,
+  };
+  if (method === "HEAD") {
+    return new NextResponse(null, { status: result.status, headers });
+  }
+  return new NextResponse(result.body, { status: result.status, headers });
+}
+
+export async function handleLivezRequest(request: NextRequest): Promise<NextResponse> {
+  const requestId = resolveRequestId();
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return jsonErrorResponse(
+      405,
+      {
+        error_code: "method_not_allowed",
+        message: `Method ${method} is not allowed on this route.`,
+        retriable: false,
+        request_id: requestId,
+        details: null,
+      },
+      { Allow: "GET, HEAD" },
+    );
+  }
+
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "X-Request-ID": requestId,
+    "Cache-Control": "no-store",
+  };
+  if (method === "HEAD") {
+    return new NextResponse(null, { status: 200, headers });
+  }
+  return new NextResponse(
+    JSON.stringify({ status: "ok", version: FRONTEND_APP_VERSION }),
+    { status: 200, headers },
+  );
 }

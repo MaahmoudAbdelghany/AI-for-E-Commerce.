@@ -8,18 +8,6 @@ export async function GET(request: NextRequest) {
   return proxyHealthRequest(request);
 }
 
-export async function POST(request: NextRequest) {
-  return proxyHealthRequest(request);
-}
-
-export async function PUT(request: NextRequest) {
-  return proxyHealthRequest(request);
-}
-
-export async function PATCH(request: NextRequest) {
-  return proxyHealthRequest(request);
-}
-
-export async function DELETE(request: NextRequest) {
+export async function HEAD(request: NextRequest) {
   return proxyHealthRequest(request);
 }

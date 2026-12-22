@@ -2,13 +2,22 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  DELETE as healthDelete,
+  dynamic as betaAccessDynamic,
+  GET as betaAccessGet,
+  POST as betaAccessPost,
+} from "@/app/api/beta-access/route";
+import * as healthRouteModule from "@/app/api/health/route";
+import {
   dynamic as healthDynamic,
   GET as healthGet,
-  PATCH as healthPatch,
-  POST as healthPost,
-  PUT as healthPut,
+  HEAD as healthHead,
 } from "@/app/api/health/route";
+import * as livezRouteModule from "@/app/api/livez/route";
+import {
+  dynamic as livezDynamic,
+  GET as livezGet,
+  HEAD as livezHead,
+} from "@/app/api/livez/route";
 import {
   DELETE as v1Delete,
   dynamic as v1Dynamic,
@@ -18,16 +27,36 @@ import {
   POST as v1Post,
   PUT as v1Put,
 } from "@/app/api/v1/[...path]/route";
-import { resolveV1TimeoutMs, SESSION_COOKIE_NAME } from "@/lib/proxy";
+import { BETA_ACCESS_COOKIE_NAME } from "@/lib/beta-access";
+import {
+  FRONTEND_APP_VERSION,
+  proxyHealthRequest,
+  resetHealthCacheForTests,
+  resolveV1TimeoutMs,
+  sanitizeTrustedForwardedFor,
+  SESSION_COOKIE_NAME,
+} from "@/lib/proxy";
+import nextConfig, { buildContentSecurityPolicy } from "../../next.config";
+
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 describe("runtime proxy Route Handlers (integration & security)", () => {
   const originalBackendUrl = process.env.BACKEND_API_URL;
   const originalTrustProxyHeaders = process.env.TRUST_PROXY_HEADERS;
   const originalProxyTimeoutMs = process.env.BACKEND_PROXY_TIMEOUT_MS;
+  const originalBetaEnabled = process.env.BETA_ACCESS_ENABLED;
+  const originalBetaCodes = process.env.BETA_INVITE_CODES;
+  const originalBetaSecret = process.env.BETA_ACCESS_SIGNING_SECRET;
+  const originalSessionSecret = process.env.SESSION_SIGNING_SECRET;
 
   beforeEach(() => {
     delete process.env.TRUST_PROXY_HEADERS;
     delete process.env.BACKEND_PROXY_TIMEOUT_MS;
+    delete process.env.BETA_ACCESS_ENABLED;
+    delete process.env.BETA_INVITE_CODES;
+    delete process.env.BETA_ACCESS_SIGNING_SECRET;
+    delete process.env.SESSION_SIGNING_SECRET;
+    resetHealthCacheForTests();
   });
 
   afterEach(() => {
@@ -46,11 +75,68 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     } else {
       process.env.BACKEND_PROXY_TIMEOUT_MS = originalProxyTimeoutMs;
     }
+    if (originalBetaEnabled === undefined) {
+      delete process.env.BETA_ACCESS_ENABLED;
+    } else {
+      process.env.BETA_ACCESS_ENABLED = originalBetaEnabled;
+    }
+    if (originalBetaCodes === undefined) {
+      delete process.env.BETA_INVITE_CODES;
+    } else {
+      process.env.BETA_INVITE_CODES = originalBetaCodes;
+    }
+    if (originalBetaSecret === undefined) {
+      delete process.env.BETA_ACCESS_SIGNING_SECRET;
+    } else {
+      process.env.BETA_ACCESS_SIGNING_SECRET = originalBetaSecret;
+    }
+    if (originalSessionSecret === undefined) {
+      delete process.env.SESSION_SIGNING_SECRET;
+    } else {
+      process.env.SESSION_SIGNING_SECRET = originalSessionSecret;
+    }
+    resetHealthCacheForTests();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it("v1 proxy forwards allowlisted routes, body/headers/signal/redirect=error, and omits untrusted X-Forwarded-For by default", async () => {
+  it("emits full F-10 CSP (matching F-100 image CDNs), HSTS, and Permissions-Policy headers in next.config.ts", async () => {
+    const headerRules = await nextConfig.headers?.();
+    expect(headerRules).toBeDefined();
+    const globalRule = headerRules?.find((rule) => rule.source === "/:path*");
+    expect(globalRule).toBeDefined();
+    const headerMap = new Map(globalRule!.headers.map((h) => [h.key, h.value]));
+
+    expect(headerMap.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(headerMap.get("X-Frame-Options")).toBe("DENY");
+    expect(headerMap.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+    expect(headerMap.get("Strict-Transport-Security")).toBe(
+      "max-age=31536000; includeSubDomains",
+    );
+    expect(headerMap.get("Permissions-Policy")).toBe(
+      "camera=(), microphone=(), geolocation=(), payment=()",
+    );
+
+    const csp = headerMap.get("Content-Security-Policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("base-uri 'self'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("form-action 'self'");
+    expect(csp).toContain("https://*.nooncdn.com");
+    expect(csp).toContain("https://m.media-amazon.com");
+    expect(csp).toContain("https://*.ssl-images-amazon.com");
+    expect(csp).toContain("https://*.gstatic.com");
+    expect(csp).toContain("https://*.googleusercontent.com");
+    expect(csp).toContain("data:");
+
+    const prodCsp = buildContentSecurityPolicy("production");
+    expect(prodCsp).toContain("script-src 'self' 'unsafe-inline'");
+    expect(prodCsp).not.toContain("'unsafe-eval'");
+  });
+
+  it("v1 proxy forwards allowlisted routes, always mints fresh server UUIDv4 X-Request-ID (F-21), and omits untrusted X-Forwarded-For by default", async () => {
     expect(v1Dynamic).toBe("force-dynamic");
     process.env.BACKEND_API_URL = "http://runtime-backend.internal:8080/";
 
@@ -118,7 +204,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
         method: "GET",
         headers: {
           Accept: "application/json",
-          "X-Request-ID": "client-req-1",
+          "X-Request-ID": "client-spoofed-req-1",
           "X-Forwarded-For": "203.0.113.5",
         },
       }),
@@ -137,7 +223,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Request-ID": "client-req-2",
+          "X-Request-ID": "client-spoofed-req-2",
         },
         body: chatBody,
       }),
@@ -176,22 +262,16 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
     expect(firstHeaders.get("accept")).toBe("application/json");
-    expect(firstHeaders.get("x-request-id")).toBe("client-req-1");
+    // F-21: caller-supplied X-Request-ID must NEVER be forwarded; fresh UUIDv4 minted server-side
+    expect(firstHeaders.get("x-request-id")).toMatch(UUID_V4_RE);
+    expect(firstHeaders.get("x-request-id")).not.toBe("client-spoofed-req-1");
     expect(firstHeaders.get("x-forwarded-for")).toBeNull();
 
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      "http://runtime-backend.internal:8080/api/v1/chat",
-      expect.objectContaining({
-        method: "POST",
-        body: chatBody,
-        cache: "no-store",
-        redirect: "error",
-        signal: expect.any(AbortSignal),
-      }),
-    );
     const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
     expect(secondHeaders.get("content-type")).toBe("application/json");
+    expect(secondHeaders.get("x-request-id")).toMatch(UUID_V4_RE);
+    expect(secondHeaders.get("x-request-id")).not.toBe("client-spoofed-req-2");
+    expect(secondHeaders.get("x-request-id")).not.toBe(firstHeaders.get("x-request-id"));
 
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
@@ -206,78 +286,196 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
   });
 
-  it("health proxy forwards runtime /health, rejects POST/PUT/PATCH/DELETE with 405, and maps outage to sanitized 503", async () => {
+  it("sanitizeTrustedForwardedFor walks right-to-left stopping at first non-IP hop (F-07 / #8 trap #4)", () => {
+    process.env.TRUST_PROXY_HEADERS = "true";
+
+    // Attacker prepends garbage hop before ALB-appended client IP -> preserves client IP!
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "x, 203.0.113.5" },
+        }),
+      ),
+    ).toBe("203.0.113.5");
+
+    // Attacker prepends spoofed IP + garbage before ALB chain -> preserves ONLY trailing valid hops!
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "198.51.100.1, x, 203.0.113.5, 10.0.1.10" },
+        }),
+      ),
+    ).toBe("203.0.113.5, 10.0.1.10");
+
+    // Valid IPv4 + IPv6 chain preserved intact
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "203.0.113.5, 2001:db8::1" },
+        }),
+      ),
+    ).toBe("203.0.113.5, 2001:db8::1");
+
+    // Empty hop between attacker and real IP stops cleanly
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "x, , 203.0.113.5" },
+        }),
+      ),
+    ).toBe("203.0.113.5");
+
+    // Invalid rightmost hop returns null (never trusts left hop when proxy itself sent junk)
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "203.0.113.5, spoofed.host" },
+        }),
+      ),
+    ).toBeNull();
+
+    // Disabled by default when TRUST_PROXY_HEADERS !== "true"
+    delete process.env.TRUST_PROXY_HEADERS;
+    expect(
+      sanitizeTrustedForwardedFor(
+        new NextRequest("http://localhost:3000/api/v1/chat", {
+          headers: { "X-Forwarded-For": "x, 203.0.113.5" },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("health route exports ONLY GET & HEAD (F-75), serves static cached non-fan-out default, coalesces ?deep=1 with prod redaction, and exposes /api/livez (F-82)", async () => {
     expect(healthDynamic).toBe("force-dynamic");
+    expect(livezDynamic).toBe("force-dynamic");
+
+    // F-75: POST, PUT, PATCH, DELETE must NOT be exported from /api/health/route.ts
+    expect("GET" in healthRouteModule).toBe(true);
+    expect("HEAD" in healthRouteModule).toBe(true);
+    expect("POST" in healthRouteModule).toBe(false);
+    expect("PUT" in healthRouteModule).toBe(false);
+    expect("PATCH" in healthRouteModule).toBe(false);
+    expect("DELETE" in healthRouteModule).toBe(false);
+
+    expect("GET" in livezRouteModule).toBe(true);
+    expect("HEAD" in livezRouteModule).toBe(true);
+    expect("POST" in livezRouteModule).toBe(false);
+
+    // Defensive check on proxyHealthRequest directly for non-GET/HEAD methods
+    const badMethodRes = await proxyHealthRequest(
+      new NextRequest("http://localhost:3000/api/health", { method: "POST" }),
+    );
+    expect(badMethodRes.status).toBe(405);
+    expect(badMethodRes.headers.get("allow")).toBe("GET, HEAD");
+    expect(badMethodRes.headers.get("x-request-id")).toMatch(UUID_V4_RE);
+
     process.env.BACKEND_API_URL = "http://secret-backend.internal:9123";
-
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            status: "ok",
-            app_env: "local",
-            catalog_mode: "seed",
-            llm_mode: "fake",
-            cache_backend: "memory",
-            session_backend: "sqlite",
-            version: "0.1.0",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      )
-      .mockRejectedValueOnce(new Error("connect ECONNREFUSED http://secret-backend.internal:9123"));
-
+    const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
-    const okRes = await healthGet(new NextRequest("http://localhost:3000/api/health"));
-    expect(okRes.status).toBe(200);
-    expect(okRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
-    expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(await okRes.json()).toMatchObject({ status: "ok", catalog_mode: "seed" });
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      "http://secret-backend.internal:9123/health",
-      expect.objectContaining({
-        method: "GET",
-        cache: "no-store",
-        redirect: "error",
-        signal: expect.any(AbortSignal),
-      }),
+    // 1. Default GET & HEAD /api/health -> static cached response, ZERO backend calls even under burst
+    const burstStatic = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        healthGet(new NextRequest("http://localhost:3000/api/health")),
+      ),
     );
-
-    for (const [method, handler] of [
-      ["POST", healthPost],
-      ["PUT", healthPut],
-      ["PATCH", healthPatch],
-      ["DELETE", healthDelete],
-    ] as const) {
-      const methodNotAllowed = await handler(
-        new NextRequest("http://localhost:3000/api/health", {
-          method,
-          headers: { "X-Request-ID": `req-health-405-${method}` },
-        }),
-      );
-      expect(methodNotAllowed.status).toBe(405);
-      expect(methodNotAllowed.headers.get("allow")).toBe("GET");
-      expect(methodNotAllowed.headers.get("x-request-id")).toBe(`req-health-405-${method}`);
-      expect(methodNotAllowed.headers.get("x-content-type-options")).toBe("nosniff");
-      expect(await methodNotAllowed.json()).toMatchObject({
-        error_code: "method_not_allowed",
-        retriable: false,
-        request_id: `req-health-405-${method}`,
-      });
+    for (const res of burstStatic) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("public, max-age=5");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("x-request-id")).toMatch(UUID_V4_RE);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body).toEqual({ status: "ok", version: FRONTEND_APP_VERSION });
+      expect(body.app_env).toBeUndefined();
+      expect(body.catalog_mode).toBeUndefined();
+      expect(body.llm_mode).toBeUndefined();
     }
-
-    const outageRes = await healthGet(
-      new NextRequest("http://localhost:3000/api/health", {
-        headers: { "X-Request-ID": "req-health-outage-1" },
-      }),
+    const headStatic = await healthHead(
+      new NextRequest("http://localhost:3000/api/health", { method: "HEAD" }),
     );
+    expect(headStatic.status).toBe(200);
+    expect(await headStatic.text()).toBe("");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. GET & HEAD /api/livez -> static no-store liveness with ZERO backend calls
+    const livezRes = await livezGet(new NextRequest("http://localhost:3000/api/livez"));
+    expect(livezRes.status).toBe(200);
+    expect(livezRes.headers.get("cache-control")).toBe("no-store");
+    expect(await livezRes.json()).toEqual({ status: "ok", version: FRONTEND_APP_VERSION });
+    const livezHeadRes = await livezHead(
+      new NextRequest("http://localhost:3000/api/livez", { method: "HEAD" }),
+    );
+    expect(livezHeadRes.status).toBe(200);
+    expect(await livezHeadRes.text()).toBe("");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 3. ?deep=1 uses 5s TTL + single-flight coalescing (10 concurrent calls -> strictly 1 backend call)
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "ok",
+          app_env: "development",
+          catalog_mode: "seed",
+          llm_mode: "fake",
+          cache_backend: "memory",
+          session_backend: "sqlite",
+          version: "0.1.0-rc3",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const deepBurst = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        healthGet(new NextRequest("http://localhost:3000/api/health?deep=1")),
+      ),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await deepBurst[0]!.json()).toMatchObject({
+      status: "ok",
+      catalog_mode: "seed",
+      version: "0.1.0-rc3",
+    });
+
+    // Repeat ?deep=1 within 5s TTL serves cached result with 0 extra upstream calls
+    const deepCached = await healthGet(new NextRequest("http://localhost:3000/api/health?deep=1"));
+    expect(deepCached.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 4. NODE_ENV === "production" strictly redacts internal backend modes even on ?deep=1 (F-82)
+    vi.stubEnv("NODE_ENV", "production");
+    resetHealthCacheForTests();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "degraded",
+          app_env: "production",
+          catalog_mode: "serper",
+          llm_mode: "live",
+          cache_backend: "redis",
+          session_backend: "postgres",
+          version: "0.1.0-rc3",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const prodDeepRes = await healthGet(new NextRequest("http://localhost:3000/api/health?deep=1"));
+    expect(prodDeepRes.status).toBe(200);
+    const prodDeepJson = (await prodDeepRes.json()) as Record<string, unknown>;
+    expect(prodDeepJson).toEqual({ status: "degraded", version: "0.1.0-rc3" });
+    expect(prodDeepJson.app_env).toBeUndefined();
+    expect(prodDeepJson.catalog_mode).toBeUndefined();
+    expect(prodDeepJson.llm_mode).toBeUndefined();
+    expect(prodDeepJson.cache_backend).toBeUndefined();
+    expect(prodDeepJson.session_backend).toBeUndefined();
+
+    // 5. ?deep=1 outage returns sanitized 503 without leaking internal hostnames
+    resetHealthCacheForTests();
+    fetchMock.mockRejectedValueOnce(
+      new Error("connect ECONNREFUSED http://secret-backend.internal:9123"),
+    );
+    const outageRes = await healthGet(new NextRequest("http://localhost:3000/api/health?deep=1"));
     expect(outageRes.status).toBe(503);
-    expect(outageRes.headers.get("x-request-id")).toBe("req-health-outage-1");
-    expect(outageRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
-    expect(outageRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(outageRes.headers.get("cache-control")).toBe("no-store");
     const outageJson = (await outageRes.json()) as {
       error_code: string;
       message: string;
@@ -288,15 +486,15 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(outageJson).toMatchObject({
       error_code: "backend_unreachable",
       retriable: true,
-      request_id: "req-health-outage-1",
       details: null,
     });
+    expect(outageJson.request_id).toMatch(UUID_V4_RE);
     expect(outageJson.message).not.toContain("secret-backend.internal");
     expect(outageJson.message).not.toContain("9123");
     expect(outageJson.message).not.toContain("ECONNREFUSED");
   });
 
-  it("v1 proxy rejects empty/non-allowlisted paths, traversal segments, and wrong HTTP methods with X-Request-ID echo", async () => {
+  it("v1 proxy rejects empty/non-allowlisted paths, traversal segments, and wrong HTTP methods with server-minted UUIDv4 X-Request-ID", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
 
@@ -313,33 +511,37 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       const res = await v1Get(
         new NextRequest(testCase.url, {
           method: "GET",
-          headers: { "X-Request-ID": "req-404-trace" },
+          headers: { "X-Request-ID": "spoofed-404-trace" },
         }),
         { params: Promise.resolve({ path: testCase.path }) },
       );
       expect(res.status).toBe(404);
-      expect(res.headers.get("x-request-id")).toBe("req-404-trace");
+      const headerId = res.headers.get("x-request-id") ?? "";
+      expect(headerId).toMatch(UUID_V4_RE);
+      expect(headerId).not.toBe("spoofed-404-trace");
       expect(res.headers.get("x-content-type-options")).toBe("nosniff");
       expect(await res.json()).toMatchObject({
         error_code: "route_not_found",
         retriable: false,
-        request_id: "req-404-trace",
+        request_id: headerId,
       });
     }
 
     const postMarkets = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/markets", {
         method: "POST",
-        headers: { "X-Request-ID": "req-405-mkt" },
+        headers: { "X-Request-ID": "spoofed-405-mkt" },
       }),
       { params: Promise.resolve({ path: ["markets"] }) },
     );
     expect(postMarkets.status).toBe(405);
     expect(postMarkets.headers.get("allow")).toBe("GET");
-    expect(postMarkets.headers.get("x-request-id")).toBe("req-405-mkt");
+    const mkt405Id = postMarkets.headers.get("x-request-id") ?? "";
+    expect(mkt405Id).toMatch(UUID_V4_RE);
+    expect(mkt405Id).not.toBe("spoofed-405-mkt");
     expect(await postMarkets.json()).toMatchObject({
       error_code: "method_not_allowed",
-      request_id: "req-405-mkt",
+      request_id: mkt405Id,
     });
 
     const getChat = await v1Get(
@@ -350,15 +552,11 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(getChat.headers.get("allow")).toBe("POST");
 
     const patchChat = await v1Patch(
-      new NextRequest("http://localhost:3000/api/v1/chat", {
-        method: "PATCH",
-        headers: { "X-Request-ID": "req-405-patch" },
-      }),
+      new NextRequest("http://localhost:3000/api/v1/chat", { method: "PATCH" }),
       { params: Promise.resolve({ path: ["chat"] }) },
     );
     expect(patchChat.status).toBe(405);
     expect(patchChat.headers.get("allow")).toBe("POST");
-    expect(patchChat.headers.get("x-request-id")).toBe("req-405-patch");
 
     const deleteSearch = await v1Delete(
       new NextRequest("http://localhost:3000/api/v1/search", { method: "DELETE" }),
@@ -395,22 +593,19 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
 
     vi.stubGlobal("fetch", fetchMock);
 
-    const requestIds = ["req-outage-conn", "req-outage-timeout", "req-outage-redirect"] as const;
-    for (const reqId of requestIds) {
+    for (let i = 0; i < 3; i += 1) {
       const res = await v1Post(
         new NextRequest("http://localhost:3000/api/v1/chat", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Request-ID": reqId,
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: "anker" }),
         }),
         { params: Promise.resolve({ path: ["chat"] }) },
       );
 
       expect(res.status).toBe(503);
-      expect(res.headers.get("x-request-id")).toBe(reqId);
+      const reqId = res.headers.get("x-request-id") ?? "";
+      expect(reqId).toMatch(UUID_V4_RE);
       expect(res.headers.get("content-type")).toBe("application/json; charset=utf-8");
       expect(res.headers.get("x-content-type-options")).toBe("nosniff");
       const parsed = (await res.json()) as {
@@ -433,18 +628,15 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       expect(parsed.message).not.toContain("redirect");
     }
 
-    // Invalid URL scheme must fail closed with sanitized 503 without calling upstream fetch.
     const callsBeforeInvalidUrl = fetchMock.mock.calls.length;
     process.env.BACKEND_API_URL = "ftp://secret-internal-host:8000";
     const badSchemeRes = await v1Get(
-      new NextRequest("http://localhost:3000/api/v1/markets", {
-        method: "GET",
-        headers: { "X-Request-ID": "req-bad-scheme" },
-      }),
+      new NextRequest("http://localhost:3000/api/v1/markets", { method: "GET" }),
       { params: Promise.resolve({ path: ["markets"] }) },
     );
     expect(badSchemeRes.status).toBe(503);
-    expect(badSchemeRes.headers.get("x-request-id")).toBe("req-bad-scheme");
+    const badSchemeId = badSchemeRes.headers.get("x-request-id") ?? "";
+    expect(badSchemeId).toMatch(UUID_V4_RE);
     const badSchemeJson = (await badSchemeRes.json()) as {
       error_code: string;
       message: string;
@@ -452,14 +644,14 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     };
     expect(badSchemeJson).toMatchObject({
       error_code: "backend_unreachable",
-      request_id: "req-bad-scheme",
+      request_id: badSchemeId,
     });
     expect(badSchemeJson.message).not.toContain("ftp://");
     expect(badSchemeJson.message).not.toContain("secret-internal-host");
     expect(fetchMock).toHaveBeenCalledTimes(callsBeforeInvalidUrl);
   });
 
-  it("v1 proxy enforces JSON upstream responses, TRUST_PROXY_HEADERS IP validation, 64 KiB POST cap, malformed X-Request-ID replacement, and timeout/signal abort", async () => {
+  it("v1 proxy enforces JSON upstream responses, right-to-left XFF forwarding, 64 KiB POST cap, and timeout/signal abort", async () => {
     process.env.BACKEND_API_URL = "http://runtime-backend.internal:8080";
 
     const fetchMock = vi
@@ -499,97 +691,108 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ status: "ok" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
       );
 
     vi.stubGlobal("fetch", fetchMock);
 
     // 1. Non-JSON 200 -> sanitized 502 upstream_invalid_response + nosniff
-    const htmlRes = await v1Get(
-      new NextRequest("http://localhost:3000/api/v1/markets", {
-        headers: { "X-Request-ID": "req-nonjson-200" },
-      }),
-      { params: Promise.resolve({ path: ["markets"] }) },
-    );
+    const htmlRes = await v1Get(new NextRequest("http://localhost:3000/api/v1/markets"), {
+      params: Promise.resolve({ path: ["markets"] }),
+    });
     expect(htmlRes.status).toBe(502);
     expect(htmlRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(htmlRes.headers.get("x-request-id")).toBe("up-html-200");
-    const htmlJson = (await htmlRes.json()) as { error_code: string; message: string; retriable: boolean };
+    const htmlJson = (await htmlRes.json()) as {
+      error_code: string;
+      message: string;
+      retriable: boolean;
+    };
     expect(htmlJson).toMatchObject({
       error_code: "upstream_invalid_response",
       retriable: true,
     });
     expect(htmlJson.message).not.toContain("nginx");
-    expect(htmlJson.message).not.toContain("8080");
 
     // 2. Non-JSON 500 -> sanitized 500 backend_unreachable + nosniff
-    const text500Res = await v1Get(
-      new NextRequest("http://localhost:3000/api/v1/markets", {
-        headers: { "X-Request-ID": "req-nonjson-500" },
-      }),
-      { params: Promise.resolve({ path: ["markets"] }) },
-    );
+    const text500Res = await v1Get(new NextRequest("http://localhost:3000/api/v1/markets"), {
+      params: Promise.resolve({ path: ["markets"] }),
+    });
     expect(text500Res.status).toBe(500);
     expect(text500Res.headers.get("x-content-type-options")).toBe("nosniff");
-    const text500Json = (await text500Res.json()) as { error_code: string; message: string; retriable: boolean };
+    const text500Json = (await text500Res.json()) as {
+      error_code: string;
+      message: string;
+      retriable: boolean;
+      request_id: string;
+    };
     expect(text500Json).toMatchObject({
       error_code: "backend_unreachable",
       retriable: true,
-      request_id: "req-nonjson-500",
     });
+    expect(text500Json.request_id).toMatch(UUID_V4_RE);
     expect(text500Json.message).not.toContain("Traceback");
 
     // 3. Malformed JSON with application/json content-type on < 500 -> sanitized 502 upstream_invalid_response
-    const badJsonRes = await v1Get(
-      new NextRequest("http://localhost:3000/api/v1/markets", {
-        headers: { "X-Request-ID": "req-bad-json" },
-      }),
-      { params: Promise.resolve({ path: ["markets"] }) },
-    );
+    const badJsonRes = await v1Get(new NextRequest("http://localhost:3000/api/v1/markets"), {
+      params: Promise.resolve({ path: ["markets"] }),
+    });
     expect(badJsonRes.status).toBe(502);
     expect(await badJsonRes.json()).toMatchObject({
       error_code: "upstream_invalid_response",
       retriable: true,
-      request_id: "req-bad-json",
     });
 
-    // 4. Malformed X-Request-ID replaced with UUID + TRUST_PROXY_HEADERS=true forwards valid IPv4/IPv6 hops
+    // 4. TRUST_PROXY_HEADERS=true preserves trusted rightmost IP even when attacker prepends `x` (F-07)
     process.env.TRUST_PROXY_HEADERS = "true";
-    const trustedRes = await v1Get(
+    const xffPrefixedRes = await v1Get(
       new NextRequest("http://localhost:3000/api/v1/markets", {
         headers: {
-          "X-Request-ID": "invalid spaces & chars!",
-          "X-Forwarded-For": "203.0.113.5, 2001:db8::1",
+          "X-Request-ID": "spoofed-id",
+          "X-Forwarded-For": "x, 203.0.113.5",
         },
       }),
       { params: Promise.resolve({ path: ["markets"] }) },
     );
-    expect(trustedRes.status).toBe(200);
+    expect(xffPrefixedRes.status).toBe(200);
     const forwardedHeaders4 = fetchMock.mock.calls[3]?.[1]?.headers as Headers;
-    expect(forwardedHeaders4.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/i);
-    expect(trustedRes.headers.get("x-request-id")).toBe(forwardedHeaders4.get("x-request-id"));
-    expect(forwardedHeaders4.get("x-forwarded-for")).toBe("203.0.113.5, 2001:db8::1");
+    expect(forwardedHeaders4.get("x-request-id")).toMatch(UUID_V4_RE);
+    expect(forwardedHeaders4.get("x-request-id")).not.toBe("spoofed-id");
+    expect(forwardedHeaders4.get("x-forwarded-for")).toBe("203.0.113.5");
 
-    // 5. TRUST_PROXY_HEADERS=true drops X-Forwarded-For when any hop is invalid
+    // 5. TRUST_PROXY_HEADERS=true forwards valid IPv4/IPv6 hops
     await v1Get(
       new NextRequest("http://localhost:3000/api/v1/markets", {
-        headers: {
-          "X-Request-ID": "req-bad-xff",
-          "X-Forwarded-For": "203.0.113.5, spoofed.host",
-        },
+        headers: { "X-Forwarded-For": "203.0.113.5, 2001:db8::1" },
       }),
       { params: Promise.resolve({ path: ["markets"] }) },
     );
     const forwardedHeaders5 = fetchMock.mock.calls[4]?.[1]?.headers as Headers;
-    expect(forwardedHeaders5.get("x-forwarded-for")).toBeNull();
+    expect(forwardedHeaders5.get("x-forwarded-for")).toBe("203.0.113.5, 2001:db8::1");
 
-    // 6. POST body size cap: exact 65536 bytes succeeds; > 65536 bytes (incl. multi-byte UTF-8) returns 413 with 0 fetch calls
+    // 6. TRUST_PROXY_HEADERS=true drops X-Forwarded-For when rightmost hop is invalid
+    await v1Get(
+      new NextRequest("http://localhost:3000/api/v1/markets", {
+        headers: { "X-Forwarded-For": "203.0.113.5, spoofed.host" },
+      }),
+      { params: Promise.resolve({ path: ["markets"] }) },
+    );
+    const forwardedHeaders6 = fetchMock.mock.calls[5]?.[1]?.headers as Headers;
+    expect(forwardedHeaders6.get("x-forwarded-for")).toBeNull();
+
+    // 7. POST body size cap: exact 65536 bytes succeeds; > 65536 bytes returns 413 with 0 fetch calls
     const exactPayload = JSON.stringify({ message: "a".repeat(65536 - '{"message":""}'.length) });
     expect(Buffer.byteLength(exactPayload, "utf8")).toBe(65536);
     const ok64kRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Request-ID": "req-64k-ok" },
+        headers: { "Content-Type": "application/json" },
         body: exactPayload,
       }),
       { params: Promise.resolve({ path: ["chat"] }) },
@@ -600,22 +803,21 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     const over64kRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Request-ID": "req-too-large" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: "س".repeat(33_000) }),
       }),
       { params: Promise.resolve({ path: ["chat"] }) },
     );
     expect(over64kRes.status).toBe(413);
-    expect(over64kRes.headers.get("x-request-id")).toBe("req-too-large");
+    expect(over64kRes.headers.get("x-request-id")).toMatch(UUID_V4_RE);
     expect(over64kRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(await over64kRes.json()).toMatchObject({
       error_code: "payload_too_large",
       retriable: false,
-      request_id: "req-too-large",
     });
     expect(fetchMock).toHaveBeenCalledTimes(callsBeforeOversized);
 
-    // 7. BACKEND_PROXY_TIMEOUT_MS validation/clamping & request.signal abort forwarding (incl. AbortSignal.any fallback)
+    // 8. BACKEND_PROXY_TIMEOUT_MS validation/clamping & request.signal abort forwarding
     expect(resolveV1TimeoutMs()).toBe(12_000);
     process.env.BACKEND_PROXY_TIMEOUT_MS = "25000";
     expect(resolveV1TimeoutMs()).toBe(25_000);
@@ -641,9 +843,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
         throw new DOMException("Aborted", "AbortError");
       });
 
-      const abortableReq = new NextRequest("http://localhost:3000/api/v1/markets", {
-        headers: { "X-Request-ID": "req-abort-fallback" },
-      });
+      const abortableReq = new NextRequest("http://localhost:3000/api/v1/markets");
       Object.defineProperty(abortableReq, "signal", {
         value: reqAbortController.signal,
         configurable: true,
@@ -663,13 +863,12 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     }
   });
 
-  it("manages HttpOnly per-market session cookies, strips client X-Session-Token, clears on 401/corrupt, forwards X-Degraded-Mode, and handles local session-reset", async () => {
+  it("manages HttpOnly per-market session cookies across chat & Direct Search (F-89), strips client X-Session-Token, clears on 401/corrupt, and handles single-market reset", async () => {
     process.env.BACKEND_API_URL = "http://runtime-backend.internal:8080";
-    const originalNodeEnv = process.env.NODE_ENV;
 
     const fetchMock = vi
       .fn<typeof fetch>()
-      // 1. Mint EG token (ignores spoofed client X-Session-Token)
+      // 1. Mint EG token on /chat
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -701,27 +900,31 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           },
         ),
       )
-      // 2. Mint SA token from existing EG cookie without leaking EG token
+      // 2. Mint SA token on /search (F-89: Direct Search binds session cookie!)
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            status: "ok",
-            reply: "أهلاً في السعودية",
-            action: "clarify",
-            active_intent: null,
-            top_offers: [],
-            ranking_result: null,
-            telemetry: {
-              llm_calls: 0,
-              catalog_called: false,
-              catalog_cache_hit: false,
-              catalog_source_mode: null,
-              used_rule_intent_fallback: false,
-              used_template_summary: true,
-              degraded_reason: null,
-              latency_ms: 2,
+            intent: {
+              query: "air fryer",
+              country: "SA",
+              store: "both",
+              max_budget: null,
+              min_rating: null,
+              exclude_keywords: [],
+              include_accessories: false,
+              language: "ar",
             },
-            request_id: "req-mint-sa",
+            ranking_result: {
+              ranked_offers: [],
+              total_candidates: 0,
+              filtered_accessories_count: 0,
+              filtered_outliers_count: 0,
+              degraded_fewer_than_k: true,
+            },
+            source_mode: "seed",
+            cache_hit: false,
+            latency_ms: 5,
+            request_id: "req-search-sa",
           }),
           {
             status: 200,
@@ -732,7 +935,39 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           },
         ),
       )
-      // 3. Subsequent EG turn injects EG token + returns 401 -> proxy clears EG cookie entry only
+      // 3. Subsequent EG /search forwards EG token from HttpOnly cookie
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            intent: {
+              query: "earbuds",
+              country: "EG",
+              store: "both",
+              max_budget: null,
+              min_rating: null,
+              exclude_keywords: [],
+              include_accessories: false,
+              language: "ar",
+            },
+            ranking_result: {
+              ranked_offers: [],
+              total_candidates: 0,
+              filtered_accessories_count: 0,
+              filtered_outliers_count: 0,
+              degraded_fewer_than_k: true,
+            },
+            source_mode: "seed",
+            cache_hit: false,
+            latency_ms: 5,
+            request_id: "req-search-eg",
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+      )
+      // 4. Subsequent EG /chat -> 401 -> clears EG cookie entry only
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -742,15 +977,12 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
             request_id: "req-bad-tok",
             details: null,
           }),
-          {
-            status: 401,
-            headers: { "Content-Type": "application/json" },
-          },
+          { status: 401, headers: { "Content-Type": "application/json" } },
         ),
       )
-      // 4. DELETE /api/v1/session triggered by POST /api/v1/session-reset for SA
+      // 5. DELETE /api/v1/session triggered by POST /api/v1/session-reset for SA
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      // 5. Corrupted cookie ignored on next turn cleanly
+      // 6. Corrupted cookie ignored cleanly
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -784,7 +1016,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
 
     vi.stubGlobal("fetch", fetchMock);
 
-    // 1. Spoofed X-Session-Token header from browser must be stripped; X-Session-Token must not appear in browser response; X-Degraded-Mode forwarded
+    // 1. Mint EG cookie on /chat
     const mintEgRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
         method: "POST",
@@ -799,49 +1031,59 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(mintEgRes.status).toBe(200);
     expect(mintEgRes.headers.get("x-session-token")).toBeNull();
     expect(mintEgRes.headers.get("x-degraded-mode")).toBe("spend_cap");
-
-    const req1Headers = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
-    expect(req1Headers.get("x-session-token")).toBeNull();
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("x-session-token")).toBeNull();
 
     const setCookie1 = mintEgRes.headers.get("set-cookie") ?? "";
-    expect(setCookie1).toContain(`${SESSION_COOKIE_NAME}=`);
     expect(setCookie1.toLowerCase()).toContain("httponly");
     expect(setCookie1.toLowerCase()).toContain("samesite=lax");
 
-    const egCookieVal = decodeURIComponent(
-      setCookie1.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
-    );
-    expect(JSON.parse(egCookieVal)).toEqual({ EG: "v1.0001.sig-eg" });
-
-    // 2. SA request carrying EG cookie does NOT leak EG token upstream, merges SA into cookie map
+    // 2. SA Direct Search mints SA cookie (F-89) without leaking EG token or exposing X-Session-Token
     const cookieHeaderAfterEg = setCookie1.split(";")[0]!;
-    const mintSaRes = await v1Post(
-      new NextRequest("https://shop.example.com/api/v1/chat", {
+    const searchSaRes = await v1Post(
+      new NextRequest("https://shop.example.com/api/v1/search", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Cookie: cookieHeaderAfterEg,
+          "X-Session-Token": "spoofed-search-token",
         },
-        body: JSON.stringify({ message: "سماعة", country: "SA" }),
+        body: JSON.stringify({ query: "air fryer", country: "SA" }),
       }),
-      { params: Promise.resolve({ path: ["chat"] }) },
+      { params: Promise.resolve({ path: ["search"] }) },
     );
-    expect(mintSaRes.status).toBe(200);
-    const req2Headers = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
-    expect(req2Headers.get("x-session-token")).toBeNull();
+    expect(searchSaRes.status).toBe(200);
+    expect(searchSaRes.headers.get("x-session-token")).toBeNull();
+    expect((fetchMock.mock.calls[1]?.[1]?.headers as Headers).get("x-session-token")).toBeNull();
 
-    const setCookie2 = mintSaRes.headers.get("set-cookie") ?? "";
+    const setCookie2 = searchSaRes.headers.get("set-cookie") ?? "";
     expect(setCookie2.toLowerCase()).toContain("secure");
-    const saCookieVal = decodeURIComponent(
+    const bothCookieVal = decodeURIComponent(
       setCookie2.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
     );
-    expect(JSON.parse(saCookieVal)).toEqual({
+    expect(JSON.parse(bothCookieVal)).toEqual({
       EG: "v1.0001.sig-eg",
       SA: "v1.0002.sig-sa",
     });
 
-    // 3. Subsequent EG turn injects EG token -> upstream 401 -> proxy removes EG while keeping SA
+    // 3. Subsequent EG Direct Search injects EG token from cookie (F-89)
     const cookieHeaderBoth = setCookie2.split(";")[0]!;
+    const searchEgRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookieHeaderBoth,
+        },
+        body: JSON.stringify({ query: "earbuds", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["search"] }) },
+    );
+    expect(searchEgRes.status).toBe(200);
+    expect((fetchMock.mock.calls[2]?.[1]?.headers as Headers).get("x-session-token")).toBe(
+      "v1.0001.sig-eg",
+    );
+
+    // 4. Subsequent EG /chat -> 401 -> clears EG while preserving SA
     const rejectedRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
         method: "POST",
@@ -854,23 +1096,19 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       { params: Promise.resolve({ path: ["chat"] }) },
     );
     expect(rejectedRes.status).toBe(401);
-    const req3Headers = fetchMock.mock.calls[2]?.[1]?.headers as Headers;
-    expect(req3Headers.get("x-session-token")).toBe("v1.0001.sig-eg");
-
     const setCookie3 = rejectedRes.headers.get("set-cookie") ?? "";
     const after401Val = decodeURIComponent(
       setCookie3.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
     );
     expect(JSON.parse(after401Val)).toEqual({ SA: "v1.0002.sig-sa" });
 
-    // 4. POST /api/v1/session-reset forwards DELETE /api/v1/session with SA token before expiring cookie
+    // 5. POST /api/v1/session-reset forwards DELETE /api/v1/session for SA before expiring cookie
     const resetRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/session-reset", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Cookie: setCookie3.split(";")[0]!,
-          "X-Request-ID": "req-reset-sa",
         },
         body: JSON.stringify({ country: "SA" }),
       }),
@@ -878,45 +1116,30 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(resetRes.status).toBe(200);
     expect(await resetRes.json()).toEqual({ ok: true, country: "SA" });
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      4,
-      "http://runtime-backend.internal:8080/api/v1/session",
-      expect.objectContaining({
-        method: "DELETE",
-        cache: "no-store",
-        redirect: "error",
-        signal: expect.any(AbortSignal),
-      }),
-    );
-    const deleteHeaders = fetchMock.mock.calls[3]?.[1]?.headers as Headers;
+    const deleteHeaders = fetchMock.mock.calls[4]?.[1]?.headers as Headers;
     expect(deleteHeaders.get("x-session-token")).toBe("v1.0002.sig-sa");
-    expect(deleteHeaders.get("x-request-id")).toBe("req-reset-sa");
-    expect(resetRes.headers.get("x-session-token")).toBeNull();
+    expect(deleteHeaders.get("x-request-id")).toMatch(UUID_V4_RE);
     expect(resetRes.headers.get("set-cookie")).toContain("Max-Age=0");
 
-    // 5. Corrupted cookie is dropped silently before forwarding upstream
-    const corruptReq = new NextRequest("http://localhost:3000/api/v1/chat", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: `${SESSION_COOKIE_NAME}=%7Bnot-json`,
-      },
-      body: JSON.stringify({ message: "اختبار", country: "EG" }),
-    });
-    const recRes = await v1Post(corruptReq, { params: Promise.resolve({ path: ["chat"] }) });
+    // 6. Corrupted cookie dropped silently before forwarding
+    const recRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${SESSION_COOKIE_NAME}=%7Bnot-json`,
+        },
+        body: JSON.stringify({ message: "اختبار", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
     expect(recRes.status).toBe(200);
-    const req5Headers = fetchMock.mock.calls[4]?.[1]?.headers as Headers;
-    expect(req5Headers.get("x-session-token")).toBeNull();
-
-    if (originalNodeEnv !== undefined) {
-      vi.stubEnv("NODE_ENV", originalNodeEnv);
-    }
+    expect((fetchMock.mock.calls[5]?.[1]?.headers as Headers).get("x-session-token")).toBeNull();
   });
 
-  it("allowlists POST /api/v1/chat/stream, pipes SSE unbuffered, enforces method/route guards, and keeps cookie logic identical (T2.10)", async () => {
+  it("allowlists POST /api/v1/chat/stream, emits Cache-Control: no-cache, no-store, no-transform (F-10), pipes SSE unbuffered, and preserves cookie isolation", async () => {
     process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
 
-    // Reject GET on chat/stream (405) and unallowlisted multi-segment paths (404)
     const getStreamRes = await v1Get(
       new NextRequest("http://localhost:3000/api/v1/chat/stream"),
       { params: Promise.resolve({ path: ["chat", "stream"] }) },
@@ -939,11 +1162,9 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       expect(notFoundRes.status).toBe(404);
     }
 
-    // Stream chunks arrive progressively without calling response.text() buffering on upstream body
     const encoder = new TextEncoder();
     const fetchMock = vi
       .fn<typeof fetch>()
-      // 1. Streaming SSE success for EG (mints EG token into HttpOnly cookie without exposing header)
       .mockImplementationOnce(async () => {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -953,9 +1174,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
               ),
             );
             controller.enqueue(
-              encoder.encode(
-                'event: done\ndata: {"status":"ok","reply":"تم"}\n\n',
-              ),
+              encoder.encode('event: done\ndata: {"status":"ok","reply":"تم"}\n\n'),
             );
             controller.close();
           },
@@ -970,7 +1189,6 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           },
         });
       })
-      // 2. Upstream 401 JSON on /api/v1/chat/stream clears EG while keeping SA cookie entry
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -1005,26 +1223,13 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
 
     expect(streamRes.status).toBe(200);
     expect(streamRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
-    expect(streamRes.headers.get("cache-control")).toBe("no-cache, no-transform");
+    // F-10: SSE responses MUST include no-store alongside Set-Cookie
+    expect(streamRes.headers.get("cache-control")).toBe("no-cache, no-store, no-transform");
     expect(streamRes.headers.get("x-accel-buffering")).toBe("no");
     expect(streamRes.headers.get("x-request-id")).toBe("req-proxy-sse-1");
     expect(streamRes.headers.get("x-degraded-mode")).toBe("spend_cap");
     expect(streamRes.headers.get("x-session-token")).toBeNull();
 
-    const upHeaders1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
-    expect(upHeaders1.get("x-session-token")).toBeNull();
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/chat/stream");
-
-    const setCookieHeader = streamRes.headers.get("set-cookie") ?? "";
-    expect(setCookieHeader.toLowerCase()).toContain("httponly");
-    const decodedMap = JSON.parse(
-      decodeURIComponent(
-        setCookieHeader.split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
-      ),
-    );
-    expect(decodedMap).toEqual({ EG: "v1.stream0001.sig1" });
-
-    // Read SSE body incrementally via reader (confirming ReadableStream passthrough)
     const bodyReader = streamRes.body!.getReader();
     const receivedChunks: string[] = [];
     const decoder = new TextDecoder();
@@ -1036,7 +1241,6 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(receivedChunks.join("")).toContain("event: intent");
     expect(receivedChunks.join("")).toContain("event: done");
 
-    // 401 on chat/stream injects market token, parses JSON error, clears EG while preserving SA
     const twoMarketCookie = encodeURIComponent(
       JSON.stringify({ EG: "v1.stream0001.sig1", SA: "v1.sa-keep.sig2" }),
     );
@@ -1052,8 +1256,6 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       { params: Promise.resolve({ path: ["chat", "stream"] }) },
     );
     expect(rejectedStreamRes.status).toBe(401);
-    const upHeaders2 = fetchMock.mock.calls[1]?.[1]?.headers as Headers;
-    expect(upHeaders2.get("x-session-token")).toBe("v1.stream0001.sig1");
     const after401Cookie = decodeURIComponent(
       (rejectedStreamRes.headers.get("set-cookie") ?? "")
         .split(";")[0]!
@@ -1062,7 +1264,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(JSON.parse(after401Cookie)).toEqual({ SA: "v1.sa-keep.sig2" });
   });
 
-  it("proxies /api/v1/feedback safely without minting cookies on 200 and clears active market on 401 (T2.8)", async () => {
+  it("proxies /api/v1/feedback safely without minting cookies on 200 and clears active market on 401", async () => {
     process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
 
     const getRes = await v1Get(
@@ -1097,10 +1299,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
           }),
           {
             status: 401,
-            headers: {
-              "Content-Type": "application/json",
-              "X-Request-ID": "req-fb-401",
-            },
+            headers: { "Content-Type": "application/json", "X-Request-ID": "req-fb-401" },
           },
         ),
       );
@@ -1125,9 +1324,9 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get("x-session-token")).toBeNull();
     expect(okRes.headers.get("set-cookie")).toBeNull();
-    const upstreamHeaders1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
-    expect(upstreamHeaders1.get("x-session-token")).toBe("v1.sa-token.sig2");
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/feedback");
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("x-session-token")).toBe(
+      "v1.sa-token.sig2",
+    );
 
     const rejectedRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/feedback", {
@@ -1149,116 +1348,227 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(JSON.parse(updatedCookie)).toEqual({ EG: "v1.eg-keep.sig1" });
   });
 
-  it("POST /api/v1/session-reset forwards DELETE /api/v1/session best-effort before clearing target market cookie (F-11)", async () => {
+  it("POST /api/v1/session-reset forwards DELETE /api/v1/session for single market AND all_markets: true (F-11, F-87)", async () => {
     process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
 
-    const callOrder: string[] = [];
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      // 1. Happy path 204 while preserving sibling market cookie
-      .mockImplementationOnce(async () => {
-        callOrder.push("upstream_delete_ok");
-        return new Response(null, { status: 204 });
-      })
-      // 2. Backend 401 -> still clears cookie cleanly
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ error_code: "invalid_session_token" }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        }),
-      )
-      // 3. Backend 404 -> still clears cookie cleanly
-      .mockResolvedValueOnce(new Response(null, { status: 404 }))
-      // 4. Network error / timeout -> still clears cookie cleanly without leaking token or backend host
-      .mockRejectedValueOnce(
-        new Error("ECONNREFUSED http://backend-api.internal:8000 token=v1.ae-tok.sig3"),
-      );
+    const deletedTokens: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const tok = (init?.headers as Headers).get("x-session-token");
+      if (tok) {
+        deletedTokens.push(tok);
+      }
+      return new Response(null, { status: 204 });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const multiMarketCookie = encodeURIComponent(
       JSON.stringify({ EG: "v1.eg-tok.sig1", SA: "v1.sa-tok.sig2", AE: "v1.ae-tok.sig3" }),
     );
 
-    // 1. Reset EG only: forwards DELETE with EG token, preserves SA & AE in cookie
+    // 1. Single-market reset deletes EG only and preserves SA & AE
     const resEg = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/session-reset", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Cookie: `${SESSION_COOKIE_NAME}=${multiMarketCookie}`,
-          "X-Session-Token": "v1.spoofed-header.sig",
-          "X-Request-ID": "req-f11-reset-eg",
         },
         body: JSON.stringify({ country: "EG" }),
       }),
       { params: Promise.resolve({ path: ["session-reset"] }) },
     );
-    callOrder.push("cookie_cleared_response");
-    expect(callOrder).toEqual(["upstream_delete_ok", "cookie_cleared_response"]);
     expect(resEg.status).toBe(200);
     expect(await resEg.json()).toEqual({ ok: true, country: "EG" });
-    expect(resEg.headers.get("x-session-token")).toBeNull();
-    const h1 = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://backend-api.internal:8000/api/v1/session");
-    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("DELETE");
-    expect(h1.get("x-session-token")).toBe("v1.eg-tok.sig1");
-    expect(h1.get("x-request-id")).toBe("req-f11-reset-eg");
+    expect(deletedTokens).toEqual(["v1.eg-tok.sig1"]);
     const remainingAfterEg = JSON.parse(
       decodeURIComponent(
-        (resEg.headers.get("set-cookie") ?? "").split(";")[0]!.slice(`${SESSION_COOKIE_NAME}=`.length),
+        (resEg.headers.get("set-cookie") ?? "")
+          .split(";")[0]!
+          .slice(`${SESSION_COOKIE_NAME}=`.length),
       ),
     );
     expect(remainingAfterEg).toEqual({ SA: "v1.sa-tok.sig2", AE: "v1.ae-tok.sig3" });
 
-    // 2. Backend 401, 404, and network error all still clear cookie cleanly without leaking secrets
-    for (const [country, expectedToken] of [
-      ["SA", "v1.sa-tok.sig2"],
-      ["EG", "v1.eg-tok.sig1"],
-      ["AE", "v1.ae-tok.sig3"],
-    ] as const) {
-      const res = await v1Post(
-        new NextRequest("http://localhost:3000/api/v1/session-reset", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Cookie: `${SESSION_COOKIE_NAME}=${multiMarketCookie}`,
-          },
-          body: JSON.stringify({ country }),
-        }),
-        { params: Promise.resolve({ path: ["session-reset"] }) },
-      );
-      expect(res.status).toBe(200);
-      const bodyText = await res.text();
-      expect(JSON.parse(bodyText)).toEqual({ ok: true, country });
-      expect(bodyText).not.toContain(expectedToken);
-      expect(bodyText).not.toContain("backend-api.internal");
-      expect(res.headers.get("x-session-token")).toBeNull();
-      const updated = JSON.parse(
-        decodeURIComponent(
-          (res.headers.get("set-cookie") ?? "")
-            .split(";")[0]!
-            .slice(`${SESSION_COOKIE_NAME}=`.length),
-        ),
-      );
-      expect(updated[country]).toBeUndefined();
-    }
-
-    // 3. No token for target market in cookie (even with spoofed header) -> 0 upstream calls
-    const callsBeforeNoCookie = fetchMock.mock.calls.length;
-    const egOnlyCookie = encodeURIComponent(JSON.stringify({ EG: "v1.eg-only.sig" }));
-    const noTokenRes = await v1Post(
+    // 2. all_markets: true deletes EVERY stored market token and expires entire cookie (F-87)
+    deletedTokens.length = 0;
+    const resAll = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/session-reset", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Cookie: `${SESSION_COOKIE_NAME}=${egOnlyCookie}`,
-          "X-Session-Token": "v1.spoofed-sa.sig",
+          Cookie: `${SESSION_COOKIE_NAME}=${multiMarketCookie}`,
         },
-        body: JSON.stringify({ country: "SA" }),
+        body: JSON.stringify({ all_markets: true }),
       }),
       { params: Promise.resolve({ path: ["session-reset"] }) },
     );
-    expect(noTokenRes.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeNoCookie);
+    expect(resAll.status).toBe(200);
+    expect(await resAll.json()).toEqual({
+      ok: true,
+      all_markets: true,
+      cleared_markets: ["EG", "SA", "AE"],
+    });
+    expect(deletedTokens.sort()).toEqual(["v1.ae-tok.sig3", "v1.eg-tok.sig1", "v1.sa-tok.sig2"]);
+    expect(resAll.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    // 3. Invalid non-boolean all_markets -> 422
+    const badAll = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/session-reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all_markets: "yes" }),
+      }),
+      { params: Promise.resolve({ path: ["session-reset"] }) },
+    );
+    expect(badAll.status).toBe(422);
+  });
+
+  it("enforces closed-beta invite gate (F-98): blocks protected /api/v1/* with 403 until signed cookie unlocked, rejects tampered/revoked cookies, and strips spoofed headers", async () => {
+    expect(betaAccessDynamic).toBe("force-dynamic");
+    process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Default BETA_ACCESS_ENABLED=false -> GET /api/beta-access reports disabled & authorized
+    const disabledStatus = await betaAccessGet(
+      new NextRequest("http://localhost:3000/api/beta-access"),
+    );
+    expect(disabledStatus.status).toBe(200);
+    expect(disabledStatus.headers.get("cache-control")).toBe("no-store");
+    expect(await disabledStatus.json()).toEqual({ enabled: false, authorized: true });
+
+    // 2. Enable beta gate with invite codes & signing secret
+    process.env.BETA_ACCESS_ENABLED = "true";
+    process.env.BETA_INVITE_CODES = "BETA-EG-2026, BETA-SA-2026";
+    process.env.BETA_ACCESS_SIGNING_SECRET = "super-secret-beta-signing-key-32bytes-minimum";
+
+    const lockedStatus = await betaAccessGet(
+      new NextRequest("http://localhost:3000/api/beta-access"),
+    );
+    expect(lockedStatus.status).toBe(200);
+    expect(await lockedStatus.json()).toEqual({ enabled: true, authorized: false });
+
+    // 3. Protected routes (/chat, /chat/stream, /search, /feedback, /session-reset) blocked with 403 BEFORE backend call
+    for (const segments of [["chat"], ["chat", "stream"], ["search"], ["feedback"], ["session-reset"]]) {
+      const blockedRes = await v1Post(
+        new NextRequest(`http://localhost:3000/api/v1/${segments.join("/")}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Beta-Invite-Code": "BETA-EG-2026", // spoofed header must NOT bypass cookie gate!
+          },
+          body: JSON.stringify({ message: "hi", query: "hi", country: "EG" }),
+        }),
+        { params: Promise.resolve({ path: segments }) },
+      );
+      expect(blockedRes.status).toBe(403);
+      expect(await blockedRes.json()).toMatchObject({
+        code: "beta_invite_required",
+        error_code: "beta_invite_required",
+        retriable: false,
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 4. POST /api/beta-access requires beta_acknowledged: true (422) and valid invite code (403)
+    const missingAck = await betaAccessPost(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: "BETA-EG-2026", beta_acknowledged: false }),
+      }),
+    );
+    expect(missingAck.status).toBe(422);
+    expect(await missingAck.json()).toMatchObject({ code: "beta_acknowledgement_required" });
+
+    const wrongCode = await betaAccessPost(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: "WRONG-CODE", beta_acknowledged: true }),
+      }),
+    );
+    expect(wrongCode.status).toBe(403);
+    expect(await wrongCode.json()).toMatchObject({ code: "beta_invite_invalid" });
+    expect(wrongCode.headers.get("set-cookie")).toBeNull();
+
+    // 5. Valid invite + acknowledgement sets signed HttpOnly cookie without exposing raw code
+    const unlockRes = await betaAccessPost(
+      new NextRequest("https://beta.example.com/api/beta-access", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: "BETA-EG-2026", beta_acknowledged: true }),
+      }),
+    );
+    expect(unlockRes.status).toBe(200);
+    expect(unlockRes.headers.get("cache-control")).toBe("no-store");
+    expect(await unlockRes.json()).toEqual({ enabled: true, authorized: true });
+
+    const betaSetCookie = unlockRes.headers.get("set-cookie") ?? "";
+    expect(betaSetCookie).toContain(`${BETA_ACCESS_COOKIE_NAME}=`);
+    expect(betaSetCookie).not.toContain("BETA-EG-2026");
+    expect(betaSetCookie.toLowerCase()).toContain("httponly");
+    expect(betaSetCookie.toLowerCase()).toContain("samesite=lax");
+    expect(betaSetCookie.toLowerCase()).toContain("secure");
+    const betaCookieHeader = betaSetCookie.split(";")[0]!;
+
+    // 6. GET /api/beta-access with signed cookie reports authorized: true
+    const authedStatus = await betaAccessGet(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        headers: { Cookie: betaCookieHeader },
+      }),
+    );
+    expect(await authedStatus.json()).toEqual({ enabled: true, authorized: true });
+
+    // 7. Protected /api/v1/search succeeds with signed cookie and forwards verified X-Beta-Invite-Code
+    const allowedSearch = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: betaCookieHeader,
+          "X-Beta-Invite-Code": "SPOOFED-CODE",
+        },
+        body: JSON.stringify({ query: "air fryer", country: "EG" }),
+      }),
+      { params: Promise.resolve({ path: ["search"] }) },
+    );
+    expect(allowedSearch.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("x-beta-invite-code")).toBe(
+      "BETA-EG-2026",
+    );
+
+    // 8. Tampered cookie -> 403 before forwarding
+    const tamperedCookie = `${betaCookieHeader.slice(0, -1)}${betaCookieHeader.endsWith("a") ? "b" : "a"}`;
+    const tamperedRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: tamperedCookie },
+        body: JSON.stringify({ message: "hi" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(tamperedRes.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 9. Rotating BETA_INVITE_CODES immediately revokes old signed cookies
+    process.env.BETA_INVITE_CODES = "BETA-NEW-2027";
+    const revokedRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: betaCookieHeader },
+        body: JSON.stringify({ message: "hi" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(revokedRes.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,5 +1,7 @@
 import {
   MAX_BUDGET_LIMIT,
+  type BetaAccessStatus,
+  type BetaAccessUnlockRequest,
   type ChatRequest,
   type ChatResponse,
   type ChatStreamEvent,
@@ -81,12 +83,11 @@ function parseRetryAfter(rawHeader: string | null): number | null {
 }
 
 function isErrorResponsePayload(value: unknown): value is Partial<ErrorResponse> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
-    typeof (value as Record<string, unknown>).error_code === "string"
-  );
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return typeof record.error_code === "string" || typeof record.code === "string";
 }
 
 function sanitizeOutgoingMaxBudget(
@@ -157,7 +158,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
     if (isErrorResponsePayload(parsed)) {
       throw new ApiClientError({
         status: response.status,
-        errorCode: parsed.error_code ?? "http_error",
+        errorCode: parsed.error_code ?? parsed.code ?? "http_error",
         message:
           typeof parsed.message === "string" && parsed.message.length > 0
             ? parsed.message
@@ -237,7 +238,7 @@ export interface StreamChatTurnHandlers {
   onEvent?: (event: ChatStreamEvent) => void;
 }
 
-const NON_FALLBACK_STREAM_STATUSES = new Set([401, 413, 422, 429]);
+const FALLBACK_UNSUPPORTED_STREAM_STATUSES = new Set([404, 405, 406, 501]);
 
 function attachDegradedMode(target: unknown, degradedMode: string | null): void {
   if (degradedMode && typeof target === "object" && target !== null) {
@@ -259,7 +260,7 @@ function buildHttpApiError(
   if (isErrorResponsePayload(parsed)) {
     return new ApiClientError({
       status,
-      errorCode: parsed.error_code ?? "http_error",
+      errorCode: parsed.error_code ?? parsed.code ?? "http_error",
       message:
         typeof parsed.message === "string" && parsed.message.length > 0
           ? parsed.message
@@ -346,7 +347,13 @@ export async function streamChatTurn(
     if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw err;
     }
-    return sendChatTurn(bodyPayload, signal);
+    // F-55: never auto-re-submit non-idempotent POST /api/v1/chat on transport errors/timeouts.
+    throw new ApiClientError({
+      status: 0,
+      errorCode: "network_error",
+      message: "Unable to reach the service. Please check your connection and retry.",
+      retriable: true,
+    });
   }
 
   const headerRequestId = response.headers.get("x-request-id") ?? "";
@@ -354,34 +361,40 @@ export async function streamChatTurn(
   const degradedMode = response.headers.get("x-degraded-mode")?.trim() || null;
 
   if (!response.ok) {
-    if (NON_FALLBACK_STREAM_STATUSES.has(response.status)) {
-      const rawBody = await response.text();
-      let parsed: unknown = null;
-      if (rawBody.length > 0) {
-        try {
-          parsed = JSON.parse(rawBody);
-        } catch {
-          parsed = null;
-        }
-      }
-      throw buildHttpApiError(
-        response.status,
-        parsed,
-        headerRequestId,
-        retryAfterSeconds,
-        degradedMode,
-      );
+    if (FALLBACK_UNSUPPORTED_STREAM_STATUSES.has(response.status)) {
+      await response.body?.cancel?.().catch(() => {});
+      return sendChatTurn(bodyPayload, signal);
     }
-    await response.body?.cancel?.().catch(() => {});
-    return sendChatTurn(bodyPayload, signal);
+    const rawBody = await response.text();
+    let parsed: unknown = null;
+    if (rawBody.length > 0) {
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        parsed = null;
+      }
+    }
+    throw buildHttpApiError(
+      response.status,
+      parsed,
+      headerRequestId,
+      retryAfterSeconds,
+      degradedMode,
+    );
   }
 
   if (!isSseContentType(response.headers.get("content-type")) || response.body === null) {
     await response.body?.cancel?.().catch(() => {});
-    return sendChatTurn(bodyPayload, signal);
+    throw new ApiClientError({
+      status: 502,
+      errorCode: "stream_invalid_response",
+      message: "Streaming response was invalid or unavailable. Please retry.",
+      retriable: true,
+      requestId: headerRequestId,
+      degradedMode,
+    });
   }
 
-  let eventCount = 0;
   let doneResponse: ChatResponse | null = null;
   let serverError: ErrorResponse | null = null;
 
@@ -395,7 +408,6 @@ export async function streamChatTurn(
         } catch {
           throw new Error("invalid_sse_json");
         }
-        eventCount += 1;
 
         if (frame.event === "intent") {
           const evt: ChatStreamEvent = {
@@ -432,9 +444,7 @@ export async function streamChatTurn(
     if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw err;
     }
-    if (eventCount === 0) {
-      return sendChatTurn(bodyPayload, signal);
-    }
+    // F-55: never double-submit REST fallback on stream disconnects (even at 0 events).
     throw new ApiClientError({
       status: 0,
       errorCode: "stream_interrupted",
@@ -460,10 +470,6 @@ export async function streamChatTurn(
 
   if (doneResponse !== null) {
     return doneResponse;
-  }
-
-  if (eventCount === 0) {
-    return sendChatTurn(bodyPayload, signal);
   }
 
   throw new ApiClientError({
@@ -501,6 +507,39 @@ export async function resetMarketSession(
   return requestJson<{ ok: boolean; country: CountryCode }>(`${base}/api/v1/session-reset`, {
     method: "POST",
     body: JSON.stringify({ country }),
+    signal,
+  });
+}
+
+export async function resetAllMarketSessions(
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; all_markets: boolean; cleared_markets: CountryCode[] }> {
+  const base = resolveApiBaseUrl();
+  return requestJson<{ ok: boolean; all_markets: boolean; cleared_markets: CountryCode[] }>(
+    `${base}/api/v1/session-reset`,
+    {
+      method: "POST",
+      body: JSON.stringify({ all_markets: true }),
+      signal,
+    },
+  );
+}
+
+export async function fetchBetaAccessStatus(signal?: AbortSignal): Promise<BetaAccessStatus> {
+  return requestJson<BetaAccessStatus>("/api/beta-access", {
+    method: "GET",
+    cache: "no-store",
+    signal,
+  });
+}
+
+export async function unlockBetaAccess(
+  payload: BetaAccessUnlockRequest,
+  signal?: AbortSignal,
+): Promise<BetaAccessStatus> {
+  return requestJson<BetaAccessStatus>("/api/beta-access", {
+    method: "POST",
+    body: JSON.stringify(payload),
     signal,
   });
 }

@@ -4,10 +4,15 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  GET as betaAccessGet,
+  POST as betaAccessPost,
+} from "@/app/api/beta-access/route";
+import {
   dynamic as healthDynamic,
   GET as healthGet,
-  POST as healthPost,
+  HEAD as healthHead,
 } from "@/app/api/health/route";
+import { resetHealthCacheForTests } from "@/lib/proxy";
 import {
   DELETE as v1Delete,
   dynamic as v1Dynamic,
@@ -328,10 +333,17 @@ function installFullStackRouteBridge(upstreamDispatcher: UpstreamDispatcher) {
     });
 
     if (parsed.pathname === "/api/health") {
-      if (method === "GET") {
-        return healthGet(nextReq);
+      if (method === "HEAD") {
+        return healthHead(nextReq);
       }
-      return healthPost(nextReq);
+      return healthGet(nextReq);
+    }
+
+    if (parsed.pathname === "/api/beta-access") {
+      if (method === "POST") {
+        return applySetCookies(await betaAccessPost(nextReq));
+      }
+      return betaAccessGet(nextReq);
     }
 
     if (parsed.pathname.startsWith("/api/v1/")) {
@@ -1058,15 +1070,21 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     expect(document.body.textContent ?? "").not.toContain("upstream-fastapi.internal");
     expect(document.body.textContent ?? "").not.toContain("ECONNREFUSED");
 
-    // Verify /api/health proxy also maps outage to offline badge cleanly
+    // Static /api/health stays healthy with 0 backend fan-out during backend outage, while ?deep=1 detects outage/recovery (F-75)
+    resetHealthCacheForTests();
+    const deepOutageRes = await healthGet(new NextRequest("http://localhost:3000/api/health?deep=1"));
+    expect(deepOutageRes.status).toBe(503);
+
     await user.click(screen.getByRole("button", { name: arDict.shell.health.refreshAria }));
     await waitFor(() => {
-      expect(screen.getByRole("status", { name: /حالة الخدمة/ })).toHaveTextContent("غير متصل");
+      expect(screen.getByRole("status", { name: /حالة الخدمة/ })).toHaveTextContent("متصل");
     });
 
     // Attempt 3 (Retry) -> upstream recovers to 200 OK
     healthDown = false;
-    await user.click(screen.getByRole("button", { name: arDict.shell.health.refreshAria }));
+    resetHealthCacheForTests();
+    const deepRecoveredRes = await healthGet(new NextRequest("http://localhost:3000/api/health?deep=1"));
+    expect(deepRecoveredRes.status).toBe(200);
     await user.click(screen.getByRole("button", { name: arDict.workspace.banners.retryButton }));
 
     await waitFor(() => {

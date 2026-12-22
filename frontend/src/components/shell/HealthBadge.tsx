@@ -26,6 +26,12 @@ export function HealthBadge() {
   const { healthStatus, health, refreshHealth, t } = useShopSession();
   const style = STATUS_BADGE_STYLES[healthStatus];
   const label = t.shell.health[healthStatus];
+  const tooltip =
+    process.env.NODE_ENV !== "production" && health?.catalog_mode && health?.llm_mode
+      ? `${health.catalog_mode} / ${health.llm_mode}`
+      : health?.version
+        ? `${label} (${health.version})`
+        : label;
 
   return (
     <div className="inline-flex items-center gap-1.5">
@@ -33,7 +39,7 @@ export function HealthBadge() {
         role="status"
         aria-live="polite"
         aria-label={`${t.shell.health.label}: ${label}`}
-        title={health ? `${health.catalog_mode} / ${health.llm_mode}` : label}
+        title={tooltip}
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${style.badge}`}
       >
         <span aria-hidden="true" className={`h-2 w-2 rounded-full ${style.dot}`} />

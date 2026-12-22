@@ -151,15 +151,26 @@ export interface MarketsResponse {
 
 export interface HealthResponse {
   status: "ok" | "degraded";
-  app_env: string;
-  catalog_mode: string;
-  llm_mode: string;
-  cache_backend: string;
-  session_backend: string;
+  app_env?: string;
+  catalog_mode?: string;
+  llm_mode?: string;
+  cache_backend?: string;
+  session_backend?: string;
   version: string;
 }
 
+export interface BetaAccessStatus {
+  enabled: boolean;
+  authorized: boolean;
+}
+
+export interface BetaAccessUnlockRequest {
+  invite_code: string;
+  beta_acknowledged: boolean;
+}
+
 export interface ErrorResponse {
+  code?: string;
   error_code: string;
   message: string;
   retriable: boolean;

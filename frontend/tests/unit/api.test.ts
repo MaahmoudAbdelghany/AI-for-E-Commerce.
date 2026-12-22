@@ -3,14 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiClientError,
   extractDegradedMode,
+  fetchBetaAccessStatus,
   fetchHealth,
   fetchMarkets,
   isChatStreamingEnabled,
+  resetAllMarketSessions,
   resetMarketSession,
   searchOffers,
   sendChatTurn,
   sendFeedback,
   streamChatTurn,
+  unlockBetaAccess,
 } from "@/lib/api";
 import type {
   ChatResponse,
@@ -535,7 +538,7 @@ describe("api client (unit & edge)", () => {
     );
   });
 
-  it("streamChatTurn emits progressive events, falls back once pre-first-event, and honors kill switch & non-fallback errors (T3.1/T3.2)", async () => {
+  it("streamChatTurn emits progressive events, falls back ONLY on explicit unsupported statuses (404/405/406/501) or kill switch, and NEVER double-submits on 5xx/timeout/disconnect (F-55)", async () => {
     const sampleDone: ChatResponse = {
       status: "ok",
       reply: "تم العثور على أفضل العروض.",
@@ -582,18 +585,22 @@ describe("api client (unit & edge)", () => {
     expect(streamed.telemetry.cache_layer).toBe("l2");
     expect(extractDegradedMode(streamed)).toBe("spend_cap");
 
-    // 2. Pre-first-event failure falls back ONCE to /api/v1/chat across all allowed causes
-    const fallbackTriggers: Array<() => Promise<Response>> = [
-      () => Promise.reject(new TypeError("network down")),
-      () => Promise.resolve(jsonResponse({ error_code: "bad_gw", message: "502", retriable: true, request_id: "r", details: null }, 502)),
-      () => Promise.resolve(jsonResponse({ error_code: "not_found", message: "404", retriable: false, request_id: "r", details: null }, 404)),
-      () => Promise.resolve(jsonResponse({ status: "ok" }, 200)), // non-SSE content-type
-      () => Promise.resolve(sseResponse([], 200)), // clean EOF with zero events
-    ];
-    for (const makeFailure of fallbackTriggers) {
+    // 2. Automatic REST fallback allowed ONLY when streaming is explicitly unsupported (404/405/406/501)
+    for (const unsupportedStatus of [404, 405, 406, 501]) {
       const fbMock = vi
         .fn<typeof fetch>()
-        .mockImplementationOnce(makeFailure)
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              error_code: "not_supported",
+              message: `status ${unsupportedStatus}`,
+              retriable: false,
+              request_id: `r-${unsupportedStatus}`,
+              details: null,
+            },
+            unsupportedStatus,
+          ),
+        )
         .mockResolvedValueOnce(jsonResponse(sampleDone, 200));
       vi.stubGlobal("fetch", fbMock);
       const res = await streamChatTurn({ message: "Anker" });
@@ -603,14 +610,14 @@ describe("api client (unit & edge)", () => {
       expect(fbMock.mock.calls[1]![0]).toBe("/api/v1/chat");
     }
 
-    // 3. NO fallback on 401, 413, 422, 429
-    for (const status of [401, 413, 422, 429]) {
+    // 3. F-55: ZERO automatic REST fallback on 401/403/413/422/429 AND 500/502/503/504 (no double-spend!)
+    for (const status of [401, 403, 413, 422, 429, 500, 502, 503, 504]) {
       const noFbMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
         jsonResponse(
           {
-            error_code: `err_${status}`,
+            error_code: status === 503 ? "backend_unreachable" : `err_${status}`,
             message: `blocked ${status}`,
-            retriable: status === 429,
+            retriable: status === 429 || status >= 500,
             request_id: `r-${status}`,
             details: null,
           },
@@ -621,12 +628,45 @@ describe("api client (unit & edge)", () => {
       await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
         name: "ApiClientError",
         status,
-        errorCode: `err_${status}`,
+        errorCode: status === 503 ? "backend_unreachable" : `err_${status}`,
       });
       expect(noFbMock).toHaveBeenCalledTimes(1);
     }
 
-    // 4. Mid-stream drop AFTER first event -> NO fallback, throws retriable stream_interrupted
+    // 4. F-55: ZERO REST fallback on network error / proxy timeout, non-SSE 200, or 0-event disconnect
+    const netErrMock = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError("network down"));
+    vi.stubGlobal("fetch", netErrMock);
+    await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 0,
+      errorCode: "network_error",
+      retriable: true,
+    });
+    expect(netErrMock).toHaveBeenCalledTimes(1);
+
+    const nonSseMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ status: "ok" }, 200));
+    vi.stubGlobal("fetch", nonSseMock);
+    await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 502,
+      errorCode: "stream_invalid_response",
+      retriable: true,
+    });
+    expect(nonSseMock).toHaveBeenCalledTimes(1);
+
+    const zeroEventEofMock = vi.fn<typeof fetch>().mockResolvedValueOnce(sseResponse([], 200));
+    vi.stubGlobal("fetch", zeroEventEofMock);
+    await expect(streamChatTurn({ message: "Anker" })).rejects.toMatchObject({
+      name: "ApiClientError",
+      status: 0,
+      errorCode: "stream_interrupted",
+      retriable: true,
+    });
+    expect(zeroEventEofMock).toHaveBeenCalledTimes(1);
+
+    // 5. Mid-stream drop AFTER first event -> NO fallback, throws retriable stream_interrupted
     const midDropMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
       sseResponse([
         'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"en","tier_used":"tier1"}\n\n',
@@ -640,7 +680,7 @@ describe("api client (unit & edge)", () => {
     });
     expect(midDropMock).toHaveBeenCalledTimes(1);
 
-    // 5. SSE error event maps to ApiClientError without REST fallback
+    // 6. SSE error event maps to ApiClientError without REST fallback
     const sseErrMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
       sseResponse([
         'event: intent\ndata: {"action":"search","status":null,"intent":null,"language":"en","tier_used":"tier1"}\n\n',
@@ -656,7 +696,7 @@ describe("api client (unit & edge)", () => {
     });
     expect(sseErrMock).toHaveBeenCalledTimes(1);
 
-    // 6. Kill switch NEXT_PUBLIC_CHAT_STREAMING=false skips /api/v1/chat/stream directly
+    // 7. Kill switch NEXT_PUBLIC_CHAT_STREAMING=false skips /api/v1/chat/stream directly
     process.env.NEXT_PUBLIC_CHAT_STREAMING = "false";
     expect(isChatStreamingEnabled()).toBe(false);
     const killMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse(sampleDone, 200));
@@ -664,6 +704,54 @@ describe("api client (unit & edge)", () => {
     await streamChatTurn({ message: "Anker" });
     expect(killMock).toHaveBeenCalledTimes(1);
     expect(killMock.mock.calls[0]![0]).toBe("/api/v1/chat");
+  });
+
+  it("supports all-markets session reset (F-87) and closed-beta access status/unlock helpers (F-98)", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, all_markets: true, cleared_markets: ["EG", "SA", "AE"] }, 200),
+      )
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, authorized: false }, 200))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, authorized: true }, 200));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const allReset = await resetAllMarketSessions();
+    expect(allReset).toEqual({
+      ok: true,
+      all_markets: true,
+      cleared_markets: ["EG", "SA", "AE"],
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/session-reset",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ all_markets: true }),
+      }),
+    );
+
+    const status = await fetchBetaAccessStatus();
+    expect(status).toEqual({ enabled: true, authorized: false });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/beta-access",
+      expect.objectContaining({ method: "GET", cache: "no-store" }),
+    );
+
+    const unlocked = await unlockBetaAccess({
+      invite_code: "BETA-EG-2026",
+      beta_acknowledged: true,
+    });
+    expect(unlocked).toEqual({ enabled: true, authorized: true });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/beta-access",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ invite_code: "BETA-EG-2026", beta_acknowledged: true }),
+      }),
+    );
   });
 
   it("posts turn feedback and maps API failures cleanly (T1.10)", async () => {
