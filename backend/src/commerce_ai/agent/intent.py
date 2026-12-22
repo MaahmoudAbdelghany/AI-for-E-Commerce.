@@ -172,6 +172,7 @@ def _parse_with_rules(
     degraded_reason: str | None,
     llm_calls_used: int,
     llm_usage: LLMCallUsage | None = None,
+    failed_attempts_usage: tuple[LLMCallUsage, ...] = (),
 ) -> IntentExtractionResult:
     language: Literal["ar", "en"] = language_hint or detect_message_language(message)
     folded = normalize_digits_and_arabic(message)
@@ -193,6 +194,7 @@ def _parse_with_rules(
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
             llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -207,6 +209,7 @@ def _parse_with_rules(
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
             llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -239,6 +242,7 @@ def _parse_with_rules(
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
             llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -294,6 +298,7 @@ def _parse_with_rules(
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
             llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -330,6 +335,7 @@ def _parse_with_rules(
             used_rule_fallback=True,
             llm_calls_used=llm_calls_used,
             llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -344,6 +350,7 @@ def _parse_with_rules(
         used_rule_fallback=True,
         llm_calls_used=llm_calls_used,
         llm_usage=llm_usage,
+        failed_attempts_usage=failed_attempts_usage,
         degraded_reason=degraded_reason,
     )
 
@@ -519,8 +526,10 @@ async def extract_turn_intent(
             degraded_reason=f"llm_provider_error:{exc.provider}",
             llm_calls_used=1,
             llm_usage=None,
+            failed_attempts_usage=exc.all_usages(),
         )
 
+    prior_failed_usage = response.failed_attempts_usage
     call_usage = LLMCallUsage(
         task_name=request.task_name,
         provider=response.provider,
@@ -528,6 +537,7 @@ async def extract_turn_intent(
         input_tokens=response.input_tokens,
         cached_input_tokens=min(response.input_tokens, response.cached_input_tokens),
         output_tokens=response.output_tokens,
+        reasoning_tokens=response.reasoning_tokens,
         latency_ms=response.latency_ms,
         used_fallback_model=response.used_fallback_model,
         guardrail_fallback=False,
@@ -550,6 +560,7 @@ async def extract_turn_intent(
             degraded_reason="llm_invalid_intent_json",
             llm_calls_used=1,
             llm_usage=call_usage,
+            failed_attempts_usage=prior_failed_usage,
         )
 
     detected_lang = detect_message_language(message)
@@ -573,6 +584,7 @@ async def extract_turn_intent(
             used_rule_fallback=False,
             llm_calls_used=1,
             llm_usage=call_usage,
+            failed_attempts_usage=prior_failed_usage,
         )
 
     if action == TurnAction.SEARCH:
@@ -594,6 +606,7 @@ async def extract_turn_intent(
                 degraded_reason="llm_invalid_search_intent",
                 llm_calls_used=1,
                 llm_usage=call_usage,
+                failed_attempts_usage=prior_failed_usage,
             )
 
         if merged_intent is None:
@@ -607,6 +620,7 @@ async def extract_turn_intent(
                 degraded_reason="llm_missing_search_query",
                 llm_calls_used=1,
                 llm_usage=call_usage,
+                failed_attempts_usage=prior_failed_usage,
             )
 
         final_intent = apply_overrides(
@@ -624,6 +638,7 @@ async def extract_turn_intent(
             used_rule_fallback=False,
             llm_calls_used=1,
             llm_usage=call_usage,
+            failed_attempts_usage=prior_failed_usage,
         )
 
     if action == TurnAction.COMPARE:
@@ -642,6 +657,7 @@ async def extract_turn_intent(
             used_rule_fallback=False,
             llm_calls_used=1,
             llm_usage=call_usage,
+            failed_attempts_usage=prior_failed_usage,
         )
 
     if action == TurnAction.CLARIFY:
@@ -676,6 +692,7 @@ async def extract_turn_intent(
             used_rule_fallback=False,
             llm_calls_used=1,
             llm_usage=clarify_usage,
+            failed_attempts_usage=prior_failed_usage,
             degraded_reason=degraded_reason,
         )
 
@@ -688,6 +705,7 @@ async def extract_turn_intent(
         used_rule_fallback=False,
         llm_calls_used=1,
         llm_usage=call_usage,
+        failed_attempts_usage=prior_failed_usage,
     )
 
 

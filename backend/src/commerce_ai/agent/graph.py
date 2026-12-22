@@ -81,6 +81,7 @@ from commerce_ai.domain.resilience import (
 from commerce_ai.domain.telemetry import (
     mask_telemetry_pii,
     pseudonymize_session_id_for_settings,
+    pseudonymize_session_id_with_secrets,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,14 @@ def _scrub_log_text(
     """Mask connection-string passwords, API keys, secret tokens, and raw session IDs."""
     scrubbed = scrub_sensitive_text(text, settings=settings)
     if session_id and len(session_id.strip()) >= 4 and session_id in scrubbed:
-        session_hash = pseudonymize_session_id_for_settings(session_id, settings)
+        if settings is not None:
+            session_hash = pseudonymize_session_id_with_secrets(
+                session_id,
+                telemetry_hmac_key=settings.telemetry_hmac_key,
+                session_signing_secret=settings.session_signing_secret,
+            )
+        else:
+            session_hash = pseudonymize_session_id_for_settings(session_id, None)
         scrubbed = scrubbed.replace(session_id, f"session_hash={session_hash}")
     return scrubbed
 
@@ -377,6 +385,7 @@ class _WorkflowState(TypedDict, total=False):
     catalog_called: bool
     catalog_cache_hit: bool
     catalog_source_mode: CatalogSourceMode | None
+    catalog_billable_credits: int
     catalog_candidates_count: int
     catalog_offers: tuple[ProductOffer, ...]
     catalog_degraded: bool
@@ -573,6 +582,8 @@ class ShoppingAssistantWorkflow:
         )
         llm_calls = min(2, state.get("llm_calls", 0) + intent_res.llm_calls_used)
         usages = list(state.get("llm_call_usages", []))
+        if intent_res.failed_attempts_usage:
+            usages.extend(intent_res.failed_attempts_usage)
         if intent_res.llm_usage is not None:
             usages.append(intent_res.llm_usage)
         return {
@@ -692,6 +703,7 @@ class ShoppingAssistantWorkflow:
             "catalog_called": False,
             "catalog_cache_hit": True,
             "catalog_source_mode": payload.catalog_source_mode,
+            "catalog_billable_credits": 0,
             "catalog_candidates_count": payload.catalog_candidates_count,
             "used_template_summary": True,
         }
@@ -749,6 +761,7 @@ class ShoppingAssistantWorkflow:
                 "catalog_called": False,
                 "catalog_cache_hit": False,
                 "catalog_source_mode": None,
+                "catalog_billable_credits": 0,
                 "catalog_offers": (),
                 "catalog_degraded": True,
                 "status": TurnStatus.CLARIFY,
@@ -767,6 +780,7 @@ class ShoppingAssistantWorkflow:
                     "catalog_called": True,
                     "catalog_cache_hit": True,
                     "catalog_source_mode": cached_result.source_mode,
+                    "catalog_billable_credits": cached_result.billable_credits,
                     "catalog_candidates_count": len(cached_result.offers),
                     "catalog_offers": tuple(cached_result.offers),
                     "catalog_degraded": False,
@@ -780,6 +794,7 @@ class ShoppingAssistantWorkflow:
                 "catalog_cache_hit": False,
                 "cache_layer": "miss",
                 "catalog_source_mode": None,
+                "catalog_billable_credits": 0,
                 "catalog_offers": (),
                 "catalog_degraded": True,
                 "status": TurnStatus.DEGRADED,
@@ -807,6 +822,7 @@ class ShoppingAssistantWorkflow:
                 "catalog_called": True,
                 "catalog_cache_hit": False,
                 "catalog_source_mode": None,
+                "catalog_billable_credits": max(0, exc.billable_credits),
                 "catalog_offers": (),
                 "catalog_degraded": True,
                 "status": TurnStatus.DEGRADED,
@@ -824,6 +840,7 @@ class ShoppingAssistantWorkflow:
             "catalog_called": True,
             "catalog_cache_hit": catalog_result.cache_hit,
             "catalog_source_mode": catalog_result.source_mode,
+            "catalog_billable_credits": catalog_result.billable_credits,
             "catalog_candidates_count": len(catalog_result.offers),
             "catalog_offers": catalog_result.offers,
             "catalog_degraded": False,
@@ -917,6 +934,8 @@ class ShoppingAssistantWorkflow:
                 llm_calls = min(2, llm_calls + 1)
                 try:
                     response = await self._llm_client.complete(request)
+                    if response.failed_attempts_usage:
+                        usages.extend(response.failed_attempts_usage)
                     call_usage = LLMCallUsage(
                         task_name=request.task_name,
                         provider=response.provider,
@@ -926,6 +945,7 @@ class ShoppingAssistantWorkflow:
                             response.input_tokens, response.cached_input_tokens
                         ),
                         output_tokens=response.output_tokens,
+                        reasoning_tokens=response.reasoning_tokens,
                         latency_ms=response.latency_ms,
                         used_fallback_model=response.used_fallback_model,
                         guardrail_fallback=False,
@@ -962,6 +982,9 @@ class ShoppingAssistantWorkflow:
                         usages.append(call_usage)
                         _append_reason(reasons, "llm_explain_empty")
                 except LLMProviderError as exc:
+                    failed_usages = exc.all_usages()
+                    if failed_usages:
+                        usages.extend(failed_usages)
                     logger.warning(
                         "Explain LLM call failed (%s, retriable=%s): %s",
                         exc.provider,
@@ -1135,6 +1158,7 @@ class ShoppingAssistantWorkflow:
             "catalog_called": False,
             "catalog_cache_hit": False,
             "catalog_source_mode": None,
+            "catalog_billable_credits": 0,
             "catalog_candidates_count": 0,
             "used_rule_intent_fallback": False,
             "used_template_summary": False,
@@ -1195,12 +1219,14 @@ class ShoppingAssistantWorkflow:
         )
 
         llm_call_usages = tuple(final_state.get("llm_call_usages", []))
+        catalog_billable_credits = max(0, int(final_state.get("catalog_billable_credits", 0)))
         turn_cost = calculate_turn_cost(
             llm_call_usages,
             catalog_called=telemetry.catalog_called,
             catalog_source_mode=telemetry.catalog_source_mode,
             catalog_cache_hit=telemetry.catalog_cache_hit,
             serper_cost_per_call_usd=self._settings.serper_cost_per_call_usd,
+            catalog_credits=catalog_billable_credits,
         )
 
         if self._telemetry_tracer is not None:

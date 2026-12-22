@@ -53,7 +53,13 @@ class _SpyLiveCatalogProvider:
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
         self.calls += 1
         res = await self._inner.search_offers(intent)
-        return res.model_copy(update={"source_mode": CatalogSourceMode.LIVE, "cache_hit": False})
+        return res.model_copy(
+            update={
+                "source_mode": CatalogSourceMode.LIVE,
+                "cache_hit": False,
+                "billable_credits": 1,
+            }
+        )
 
 
 _IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"

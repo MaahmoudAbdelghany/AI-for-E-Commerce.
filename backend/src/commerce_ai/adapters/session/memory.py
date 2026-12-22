@@ -100,3 +100,10 @@ class InMemorySessionStore:
         """Idempotently remove a session entry if present."""
         async with self._lock:
             self._entries.pop(session_id, None)
+
+    async def purge_expired_sessions(self) -> int:
+        """Delete all expired in-memory sessions and return the removed count."""
+        async with self._lock:
+            before = len(self._entries)
+            self._prune_expired_locked(self._clock())
+            return max(0, before - len(self._entries))

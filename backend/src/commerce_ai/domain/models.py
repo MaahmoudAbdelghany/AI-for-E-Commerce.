@@ -433,6 +433,34 @@ class LLMRequest(BaseModel):
     task_name: str = "general"
 
 
+class LLMCallUsage(BaseModel):
+    """Internal per-call LLM token, latency, and routing metadata for LLMOps tracing.
+
+    ``reasoning_tokens`` is informational only; it is ALREADY included in ``output_tokens``.
+    NEVER add ``reasoning_tokens`` on top of ``output_tokens`` when computing billing costs.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_name: str
+    provider: str
+    model: str
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Informational only; already included in output_tokens. "
+            "Never add reasoning_tokens on top of output_tokens when billing."
+        ),
+    )
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    used_fallback_model: bool = False
+    guardrail_fallback: bool = False
+
+
 class LLMResponse(BaseModel):
     """Completion output and usage telemetry returned by an LLMClient adapter.
 
@@ -458,6 +486,7 @@ class LLMResponse(BaseModel):
     )
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
+    failed_attempts_usage: tuple[LLMCallUsage, ...] = ()
 
 
 class SessionTurn(BaseModel):
@@ -544,34 +573,6 @@ class ChatTurnResult(BaseModel):
     @classmethod
     def _validate_session_id(cls, value: str) -> str:
         return _require_non_empty_text(value, field_name="session_id")
-
-
-class LLMCallUsage(BaseModel):
-    """Internal per-call LLM token, latency, and routing metadata for LLMOps tracing.
-
-    ``reasoning_tokens`` is informational only; it is ALREADY included in ``output_tokens``.
-    NEVER add ``reasoning_tokens`` on top of ``output_tokens`` when computing billing costs.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    task_name: str
-    provider: str
-    model: str
-    input_tokens: int = Field(default=0, ge=0)
-    cached_input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    reasoning_tokens: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Informational only; already included in output_tokens. "
-            "Never add reasoning_tokens on top of output_tokens when billing."
-        ),
-    )
-    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    used_fallback_model: bool = False
-    guardrail_fallback: bool = False
 
 
 class TurnTraceRecord(BaseModel):
@@ -666,6 +667,7 @@ class IntentExtractionResult(BaseModel):
     used_rule_fallback: bool = False
     llm_calls_used: int = Field(default=0, ge=0, le=1)
     llm_usage: LLMCallUsage | None = None
+    failed_attempts_usage: tuple[LLMCallUsage, ...] = ()
     degraded_reason: str | None = None
 
 

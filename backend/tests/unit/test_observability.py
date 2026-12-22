@@ -212,12 +212,12 @@ def test_deterministic_decimal_cost_accounting() -> None:
         catalog_source_mode=CatalogSourceMode.LIVE,
         catalog_cache_hit=False,
     )
-    # 1100 * 0.15/1M = 0.000165 ; 240 * 0.60/1M = 0.000144 ; Serper = 0.0005 -> 0.000809
-    assert live_cost.llm_input_cost_usd == Decimal("0.000165")
-    assert live_cost.llm_output_cost_usd == Decimal("0.000144")
-    assert live_cost.llm_total_cost_usd == Decimal("0.000309")
+    # 1100 * 0.30/1M = 0.00033 ; 240 * 2.50/1M = 0.00060 ; Serper = 0.0010 -> 0.00193
+    assert live_cost.llm_input_cost_usd == Decimal("0.00033")
+    assert live_cost.llm_output_cost_usd == Decimal("0.0006")
+    assert live_cost.llm_total_cost_usd == Decimal("0.00093")
     assert live_cost.catalog_search_cost_usd == DEFAULT_SERPER_COST_PER_CALL_USD
-    assert live_cost.total_cost_usd == Decimal("0.000809")
+    assert live_cost.total_cost_usd == Decimal("0.00193")
     assert live_cost.total_cost_usd <= Decimal("0.002")
     assert live_cost.pricing_fallback is False
     assert len(live_cost.per_call_costs_usd) == 2
@@ -377,7 +377,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
         assert trace_evt["sessionId"] != "sess-obs-001"
         assert len(trace_evt["sessionId"]) == 32
         assert all(ch in "0123456789abcdef" for ch in trace_evt["sessionId"])
-        assert trace_evt["metadata"]["cost_usd"] == pytest.approx(0.000809)
+        assert trace_evt["metadata"]["cost_usd"] == pytest.approx(0.00193)
 
         gen0 = events[1]["body"]
         assert gen0["traceId"] == "req-obs-001"
@@ -423,7 +423,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
         await tracer.record_direct_search(search_trace)
         _, search_payload = captured_requests[2]
         assert [e["type"] for e in search_payload["batch"]] == ["trace-create", "span-create"]
-        assert search_payload["batch"][0]["body"]["metadata"]["cost_usd"] == pytest.approx(0.0005)
+        assert search_payload["batch"][0]["body"]["metadata"]["cost_usd"] == pytest.approx(0.0010)
     finally:
         await tracer.aclose()
         # Caller-injected http_client stays open until caller closes it.
@@ -589,7 +589,7 @@ async def test_langfuse_outage_timeout_and_401_secret_scrubbing(
 
 async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
     """T1.9 — Discounted cached_input_tokens pricing and Langfuse generation usage field."""
-    # Gemini 2.5 Flash: 1000 input (800 cached @ $0.0375/1M + 200 uncached @ $0.15/1M) + 0 output
+    # Gemini 2.5 Flash GA: 1000 input (800 cached @ $0.075/1M + 200 uncached @ $0.30/1M) + 100 out
     gem_usage = LLMCallUsage(
         task_name="intent_extraction",
         provider="gemini",
@@ -599,10 +599,10 @@ async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
         output_tokens=100,
     )
     in_cost, out_cost, total_cost, is_fallback = calculate_llm_call_cost(gem_usage)
-    # 200*0.15 + 800*0.0375 = 30 + 30 = 60 -> 0.000060; output = 100*0.60/1M = 0.000060
-    assert in_cost == Decimal("0.00006")
-    assert out_cost == Decimal("0.00006")
-    assert total_cost == Decimal("0.00012")
+    # 200*0.30 + 800*0.075 = 60 + 60 = 120 -> 0.000120; output = 100*2.50/1M = 0.000250
+    assert in_cost == Decimal("0.00012")
+    assert out_cost == Decimal("0.00025")
+    assert total_cost == Decimal("0.00037")
     assert is_fallback is False
 
     # OpenAI gpt-4o-mini: 1000 input (600 cached @ $0.075/1M + 400 @ $0.15/1M) = 0.000105
@@ -641,7 +641,7 @@ async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
         output_tokens=0,
     )
     clamped_in, _, _, _ = calculate_llm_call_cost(clamped_usage)
-    assert clamped_in == Decimal("0.0000075")
+    assert clamped_in == Decimal("0.000015")
     assert clamped_in >= Decimal("0")
 
     # Unknown model with cached tokens uses conservative fallback rate and flags pricing_fallback.
@@ -691,7 +691,7 @@ async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
     gen = next(e["body"] for e in captured[0]["batch"] if e["type"] == "generation-create")
     assert gen["usage"]["cached_input_tokens"] == 800
     assert gen["usage"]["input"] == 1000
-    assert gen["costDetails"]["input"] == pytest.approx(0.00006)
+    assert gen["costDetails"]["input"] == pytest.approx(0.00012)
 
 
 async def test_langfuse_and_noop_record_feedback_score_create_and_outage(
@@ -1260,3 +1260,59 @@ async def test_f11_telemetry_hmac_key_derivation_anti_forgery_and_pii_masking() 
     assert (
         f"session_hash={hash_session_id(raw_sid, settings=settings_signing_only)}" in scrubbed_err
     )
+
+
+def test_pricing_fallback_used_emits_top_level_json_extra_and_scrubs_secrets() -> None:
+    """F-09 & F-05 — ExtraAdder surfaces pricing_fallback_used extra fields AND scrubs secrets."""
+    from commerce_ai.domain.pricing import resolve_model_rate
+
+    hmac_secret = "super-secret-telemetry-hmac-key-9999!!"
+    api_secret = "AIzaSecretFallbackLogTest12345"
+    settings = _make_settings(
+        log_json=True,
+        telemetry_hmac_key=SecretStr(hmac_secret),
+        gemini_api_key=SecretStr(api_secret),
+    )
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        rate, is_fallback = resolve_model_rate("custom-vendor", "mystery-model-v9")
+        assert is_fallback is True
+        assert rate.input_usd_per_1m == Decimal("0.60")
+        assert rate.output_usd_per_1m == Decimal("2.50")
+
+        # Also prove stdlib extra fields still pass through secret scrubbing (F-05 invariant).
+        logging.getLogger("commerce_ai.test.extra").warning(
+            "extra_secret_check",
+            extra={
+                "api_key": "raw-api-key-should-be-masked",
+                "telemetry_hmac_key": hmac_secret,
+                "detail": f"leaked {api_secret} and Bearer gsk_SecretToken1234567890",
+                "provider": "custom-vendor",
+            },
+        )
+    finally:
+        root_logger = logging.getLogger()
+        root_logger.handlers = [
+            h for h in root_logger.handlers if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    raw_output = log_stream.getvalue()
+    assert hmac_secret not in raw_output
+    assert api_secret not in raw_output
+    assert "raw-api-key-should-be-masked" not in raw_output
+    assert "gsk_SecretToken1234567890" not in raw_output
+
+    records = [json.loads(line) for line in raw_output.splitlines() if line.strip()]
+    fallback_rec = next(r for r in records if r.get("event") == "pricing_fallback_used")
+    assert fallback_rec["provider"] == "custom-vendor"
+    assert fallback_rec["model"] == "mystery-model-v9"
+    assert fallback_rec["fallback_input_usd"] == "0.60"
+    assert fallback_rec["fallback_output_usd"] == "2.50"
+
+    scrub_rec = next(r for r in records if r.get("event") == "extra_secret_check")
+    assert scrub_rec["api_key"] == "***"
+    assert scrub_rec["telemetry_hmac_key"] == "***"
+    assert scrub_rec["provider"] == "custom-vendor"
+    assert api_secret not in scrub_rec["detail"]
+    assert "gsk_SecretToken1234567890" not in scrub_rec["detail"]

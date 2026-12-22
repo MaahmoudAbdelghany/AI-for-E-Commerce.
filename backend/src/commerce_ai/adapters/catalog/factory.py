@@ -24,7 +24,7 @@ def create_catalog_provider(
     has_api_key = api_key is not None and bool(api_key.get_secret_value().strip())
     serper_breaker = circuit_breakers.get("serper") if circuit_breakers is not None else None
 
-    serper_num_results = int(getattr(settings, "serper_num_results", 20))
+    serper_num_results = settings.serper_num_results
 
     provider: CatalogProvider
     if settings.catalog_mode == "seed":

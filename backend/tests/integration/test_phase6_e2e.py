@@ -81,7 +81,12 @@ class _CountingCatalogProvider:
         self.calls += 1
         result = await self._inner.search_offers(intent)
         if self._source_mode is not None:
-            return result.model_copy(update={"source_mode": self._source_mode})
+            return result.model_copy(
+                update={
+                    "source_mode": self._source_mode,
+                    "billable_credits": 1 if self._source_mode == CatalogSourceMode.LIVE else 0,
+                }
+            )
         return result
 
 
@@ -406,7 +411,7 @@ async def test_phase6_pi1_stream_l2_hit_zero_spend_and_feedback_ownership(
         assert len(tracer.feedback_records) == 1
         assert tracer.feedback_records[0] == FeedbackRecord(
             request_id=req_id_1,
-            session_hash=hash_session_id(sid_1),
+            session_hash=hash_session_id(sid_1, settings=settings),
             rating=FeedbackRating.UP,
         )
         fb_logs = [
@@ -417,7 +422,7 @@ async def test_phase6_pi1_stream_l2_hit_zero_spend_and_feedback_ownership(
         assert len(fb_logs) == 1
         assert fb_logs[0]["request_id"] == req_id_1
         assert fb_logs[0]["rating"] == "up"
-        assert fb_logs[0]["session_hash"] == hash_session_id(sid_1)
+        assert fb_logs[0]["session_hash"] == hash_session_id(sid_1, settings=settings)
 
         # 4. Send feedback for foreign request_id -> 404 feedback_target_not_found
         foreign_from_s2 = await client.post(

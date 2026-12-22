@@ -56,6 +56,7 @@ class ModelRouterLLMClient:
         try:
             return await self._primary.complete(request)
         except LLMProviderError as exc:
+            primary_usages = exc.all_usages()
             if self._fallback is None:
                 raise
             parent_budget = get_current_deadline_budget()
@@ -89,10 +90,37 @@ class ModelRouterLLMClient:
                         provider="fallback",
                         retriable=True,
                         reason=f"Fallback LLM timed out after {fb_timeout:.2f}s",
+                        prior_usage=primary_usages,
                     ) from fb_exc
+                except LLMProviderError as fb_exc:
+                    fb_usage = (
+                        fb_exc.usage.model_copy(update={"used_fallback_model": True})
+                        if fb_exc.usage is not None
+                        else None
+                    )
+                    fb_prior = tuple(
+                        usage.model_copy(update={"used_fallback_model": True})
+                        for usage in fb_exc.prior_usage
+                    )
+                    combined_prior = (*primary_usages, *fb_prior)
+                    if combined_prior or fb_usage is not None:
+                        raise LLMProviderError(
+                            provider=fb_exc.provider,
+                            retriable=fb_exc.retriable,
+                            reason=fb_exc.reason,
+                            usage=fb_usage,
+                            prior_usage=combined_prior,
+                        ) from fb_exc
+                    raise
             finally:
                 reset_deadline_budget(token)
-            return fallback_response.model_copy(update={"used_fallback_model": True})
+            combined_failed = (*primary_usages, *fallback_response.failed_attempts_usage)
+            return fallback_response.model_copy(
+                update={
+                    "used_fallback_model": True,
+                    "failed_attempts_usage": combined_failed,
+                }
+            )
 
     async def aclose(self) -> None:
         """Close underlying primary and fallback clients if they expose aclose()."""

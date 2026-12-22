@@ -48,12 +48,20 @@ class LLMProviderError(DomainError):
         reason: str,
         *,
         usage: LLMCallUsage | None = None,
+        prior_usage: tuple[LLMCallUsage, ...] = (),
     ) -> None:
         self.provider = provider
         self.retriable = retriable
         self.reason = reason
         self.usage = usage
+        self.prior_usage: tuple[LLMCallUsage, ...] = tuple(prior_usage)
         super().__init__(f"[{provider}] (retriable={retriable}): {reason}")
+
+    def all_usages(self) -> tuple[LLMCallUsage, ...]:
+        """Return all billed LLMCallUsage entries across failed attempts in attempt order."""
+        if self.usage is not None:
+            return (*self.prior_usage, self.usage)
+        return self.prior_usage
 
 
 class SessionStoreError(DomainError):

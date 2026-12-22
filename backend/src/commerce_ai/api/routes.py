@@ -54,8 +54,9 @@ from commerce_ai.api.turn_logging import (
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.errors import CacheStoreError, SessionStoreError
+from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError, SessionStoreError
 from commerce_ai.domain.models import (
+    CatalogSourceMode,
     ChatTurnResult,
     CostBreakdown,
     CountryCode,
@@ -288,10 +289,20 @@ async def _authorize_chat_turn(
     spend_cap_mode = False
     spend_cap_reason: str | None = None
     if settings.spend_cap_enabled:
-        spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
-        if spend_check.spend_cap_active:
+        try:
+            spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
+        except Exception as exc:
+            logger.warning(
+                "Spend ledger check_spend_cap failed cleanly (request_id=%s); failing closed: %s",
+                request_id,
+                scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+            )
             spend_cap_mode = True
-            spend_cap_reason = spend_check.reason or "spend_cap_exceeded"
+            spend_cap_reason = "spend_ledger_unavailable"
+        else:
+            if spend_check.spend_cap_active:
+                spend_cap_mode = True
+                spend_cap_reason = spend_check.reason or "spend_cap_exceeded"
 
     return _AuthorizedChatGate(
         session_id=session_id,
@@ -299,6 +310,33 @@ async def _authorize_chat_turn(
         spend_cap_mode=spend_cap_mode,
         spend_cap_reason=spend_cap_reason,
     )
+
+
+async def _safe_record_spend(
+    *,
+    spend_ledger: SpendLedger,
+    amount_usd: Decimal,
+    request_id: str,
+    source: Literal["chat", "chat_stream", "search"],
+    settings: AppSettings,
+) -> None:
+    """Record positive USD spend best-effort; never raise HTTP 500 on metering errors (INV-08)."""
+    if amount_usd <= Decimal("0"):
+        return
+    try:
+        await spend_ledger.record_spend(amount_usd)
+        emit_spend_recorded_log(
+            request_id=request_id,
+            cost_usd=amount_usd,
+            source=source,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Spend ledger record_spend failed cleanly (source=%s, request_id=%s): %s",
+            source,
+            request_id,
+            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
 
 
 async def _record_turn_spend(
@@ -319,13 +357,13 @@ async def _record_turn_spend(
             catalog_cache_hit=turn_result.telemetry.catalog_cache_hit,
             serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
         )
-    if turn_cost.total_cost_usd > Decimal("0"):
-        await spend_ledger.record_spend(turn_cost.total_cost_usd)
-        emit_spend_recorded_log(
-            request_id=request_id,
-            cost_usd=turn_cost.total_cost_usd,
-            source=source,
-        )
+    await _safe_record_spend(
+        spend_ledger=spend_ledger,
+        amount_usd=turn_cost.total_cost_usd,
+        request_id=request_id,
+        source=source,
+        settings=settings,
+    )
     return turn_cost
 
 
@@ -580,8 +618,18 @@ async def direct_search(
 
     spend_cap_mode = False
     if settings.spend_cap_enabled:
-        spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
-        spend_cap_mode = spend_check.spend_cap_active
+        try:
+            spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
+        except Exception as exc:
+            logger.warning(
+                "Spend ledger check_spend_cap failed cleanly on search (request_id=%s); "
+                "failing closed: %s",
+                request_id,
+                scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+            )
+            spend_cap_mode = True
+        else:
+            spend_cap_mode = spend_check.spend_cap_active
 
     if spend_cap_mode:
         cached_result = (
@@ -606,7 +654,24 @@ async def direct_search(
         catalog_result = cached_result
         response.headers["X-Degraded-Mode"] = "spend_cap"
     else:
-        catalog_result = await catalog_provider.search_offers(intent)
+        try:
+            catalog_result = await catalog_provider.search_offers(intent)
+        except CatalogProviderError as exc:
+            if exc.billable_credits > 0:
+                failed_search_cost = calculate_search_cost(
+                    source_mode=CatalogSourceMode.LIVE,
+                    cache_hit=False,
+                    serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+                    catalog_credits=exc.billable_credits,
+                )
+                await _safe_record_spend(
+                    spend_ledger=spend_ledger,
+                    amount_usd=failed_search_cost.total_cost_usd,
+                    request_id=request_id,
+                    source="search",
+                    settings=settings,
+                )
+            raise
 
     ranking_result = rank_top_offers(
         catalog_result.offers,
@@ -618,14 +683,15 @@ async def direct_search(
         source_mode=catalog_result.source_mode,
         cache_hit=catalog_result.cache_hit,
         serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+        catalog_credits=catalog_result.billable_credits,
     )
-    if search_cost.total_cost_usd > Decimal("0"):
-        await spend_ledger.record_spend(search_cost.total_cost_usd)
-        emit_spend_recorded_log(
-            request_id=request_id,
-            cost_usd=search_cost.total_cost_usd,
-            source="search",
-        )
+    await _safe_record_spend(
+        spend_ledger=spend_ledger,
+        amount_usd=search_cost.total_cost_usd,
+        request_id=request_id,
+        source="search",
+        settings=settings,
+    )
 
     search_trace = SearchTraceRecord(
         request_id=request_id,

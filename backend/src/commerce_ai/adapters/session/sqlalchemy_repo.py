@@ -24,10 +24,13 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from commerce_ai.config.settings import redact_url_password
+from commerce_ai.config.settings import AppSettings, redact_url_password
 from commerce_ai.domain.errors import SessionStoreError
 from commerce_ai.domain.models import SessionState
-from commerce_ai.domain.telemetry import pseudonymize_session_id_for_settings
+from commerce_ai.domain.telemetry import (
+    pseudonymize_session_id_for_settings,
+    pseudonymize_session_id_with_secrets,
+)
 
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]*):([^\s/?#]+)@")
 _QUERY_SECRET_RE = re.compile(
@@ -208,6 +211,12 @@ class SQLAlchemySessionRepository:
         cleaned = session_id.strip()
         if not cleaned:
             return "<redacted>"
+        if isinstance(self._settings, AppSettings):
+            return pseudonymize_session_id_with_secrets(
+                cleaned,
+                telemetry_hmac_key=self._settings.telemetry_hmac_key,
+                session_signing_secret=self._settings.session_signing_secret,
+            )
         return pseudonymize_session_id_for_settings(cleaned, self._settings)
 
     def _wrap_error(

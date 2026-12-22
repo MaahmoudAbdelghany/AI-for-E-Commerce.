@@ -1,5 +1,6 @@
 """Session repository factory providing automatic InMemorySessionStore degradation."""
 
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -196,6 +197,23 @@ class ResilientSessionRepository:
                 self._degrade("delete_session", exc)
         await self._fallback.delete_session(session_id)
 
+    async def purge_expired_sessions(self) -> int:
+        """Forward expired-session purge to primary SQL store when healthy; return deleted count."""
+        if self._should_try_primary() and self._primary is not None:
+            try:
+                deleted = await self._primary.purge_expired_sessions()
+                self._mark_recovered()
+                return deleted
+            except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
+                self._degrade("purge_expired_sessions", exc)
+        fallback_purge = getattr(self._fallback, "purge_expired_sessions", None)
+        if callable(fallback_purge):
+            result = fallback_purge()
+            if inspect.isawaitable(result):
+                return int(await result)
+            return int(result)
+        return 0
+
 
 def create_session_repository(settings: AppSettings) -> ResilientSessionRepository:
     """Synchronously construct a ResilientSessionRepository from AppSettings."""
@@ -217,6 +235,7 @@ def create_session_repository(settings: AppSettings) -> ResilientSessionReposito
         primary = SQLAlchemySessionRepository(
             database_url=raw_url,
             max_turns=settings.session_max_turns,
+            settings=settings,
         )
     except (SessionStoreError, ValueError, OSError) as exc:
         safe_reason = sanitize_db_text(str(exc), secret_password, raw_url=raw_url)

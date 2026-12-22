@@ -136,8 +136,8 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
         chat_trace = chat_events[0]["body"]
         assert chat_trace["id"] == "req-e2e-chat-1"
         assert chat_trace["metadata"]["request_id"] == "req-e2e-chat-1"
-        # 1040 * 0.15/1M + 215 * 0.60/1M = 0.000156 + 0.000129 = 0.000285 (SEED => $0 catalog)
-        assert chat_trace["metadata"]["cost_usd"] == pytest.approx(0.000285)
+        # 1040 * 0.30/1M + 215 * 2.50/1M = 0.000312 + 0.0005375 = 0.0008495 (SEED => $0 catalog)
+        assert chat_trace["metadata"]["cost_usd"] == pytest.approx(0.0008495)
         assert chat_events[1]["body"]["usage"] == {
             "input": 420,
             "output": 55,

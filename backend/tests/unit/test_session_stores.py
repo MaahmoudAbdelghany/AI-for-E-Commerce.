@@ -606,3 +606,75 @@ async def test_resilient_session_cooldown_recovery_and_data_error_isolation(
     assert repo.backend_name == "sqlite"
 
     await repo.close()
+
+
+async def test_resilient_session_repository_forwards_settings_and_purge_expired_sessions(
+    tmp_path: Path,
+) -> None:
+    """F-11 — create_session_repository forwards settings + purge_expired_sessions cleanly."""
+    from pydantic import SecretStr
+    from sqlalchemy import text
+
+    from commerce_ai.domain.telemetry import pseudonymize_session_id_with_secrets
+
+    tel_key = "dedicated-session-repo-hmac-key-32bytes!"
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / 'resilient_purge.db').as_posix()}"
+    settings = AppSettings(
+        _env_file=None,
+        database_url=db_url,
+        telemetry_hmac_key=SecretStr(tel_key),
+    )
+    repo = create_session_repository(settings)
+    await repo.initialize()
+
+    try:
+        assert repo._primary is not None
+        assert repo._primary._settings is settings
+
+        clock = _FakeClock(initial=1000.0)
+        repo._primary._clock = clock
+        repo._primary._cleanup_interval_seconds = 99999.0
+
+        await repo.save_session(_make_session_state("exp-1"), ttl_seconds=60)
+        await repo.save_session(_make_session_state("exp-2"), ttl_seconds=90)
+        await repo.save_session(_make_session_state("live-1"), ttl_seconds=3600)
+
+        clock.advance(120.0)
+        deleted = await repo.purge_expired_sessions()
+        assert deleted == 2
+        assert await repo.get_session("exp-1") is None
+        assert await repo.get_session("exp-2") is None
+        assert await repo.get_session("live-1") is not None
+
+        # Verify forwarded settings control keyed SessionDataError pseudonymization.
+        raw_sid = "raw-corrupt-session-98765"
+        async with repo._primary._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO commerce_sessions "
+                    "(session_id, market, payload_json, expires_at_epoch, updated_at_epoch) "
+                    "VALUES (:sid, 'EG', '{invalid-json', :exp, :upd)"
+                ),
+                {"sid": raw_sid, "exp": clock() + 3600.0, "upd": clock()},
+            )
+
+        expected_hash = pseudonymize_session_id_with_secrets(
+            raw_sid,
+            telemetry_hmac_key=tel_key,
+        )
+        with pytest.raises(SessionDataError) as exc_info:
+            await repo._primary.get_session(raw_sid)
+        assert raw_sid not in str(exc_info.value)
+        assert f"session_hash={expected_hash}" in str(exc_info.value)
+
+        # Transient DB error during purge_expired_sessions degrades cleanly without raising.
+        async def _boom_purge() -> int:
+            raise SessionStoreError("database locked during purge")
+
+        repo._primary.purge_expired_sessions = _boom_purge  # type: ignore[method-assign]
+        fallback_deleted = await repo.purge_expired_sessions()
+        assert fallback_deleted == 0
+        assert repo.is_degraded is True
+        assert repo.backend_name == "memory"
+    finally:
+        await repo.close()

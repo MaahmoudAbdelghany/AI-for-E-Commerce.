@@ -279,6 +279,30 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 application.state.session_backend = backend_name
                 application.state.session_degraded = is_degraded
 
+        active_repo: SessionRepository = application.state.session_repository
+        purge_fn = getattr(active_repo, "purge_expired_sessions", None)
+        if callable(purge_fn):
+            try:
+                purge_result = purge_fn()
+                purged_count = (
+                    await purge_result if inspect.isawaitable(purge_result) else purge_result
+                )
+                if isinstance(purged_count, int) and purged_count > 0:
+                    logger.info(
+                        "Purged %d expired session(s) during startup maintenance",
+                        purged_count,
+                    )
+            except Exception as exc:
+                safe_reason = scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings)
+                logger.warning(
+                    "Best-effort startup session purge failed cleanly: %s",
+                    safe_reason,
+                )
+            else:
+                backend_name, is_degraded = _describe_session_repository(active_repo, settings)
+                application.state.session_backend = backend_name
+                application.state.session_degraded = is_degraded
+
         if application.state._owns_rate_limiter:
             previous_rate_limiter = application.state.rate_limiter
             shared_redis_client = (

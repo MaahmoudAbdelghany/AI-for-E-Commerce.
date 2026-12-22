@@ -29,6 +29,7 @@ from commerce_ai.domain.telemetry import (
     mask_telemetry_pii,
     mask_telemetry_pii_in_obj,
     pseudonymize_session_id_for_settings,
+    pseudonymize_session_id_with_secrets,
 )
 
 logger = logging.getLogger(__name__)
@@ -107,11 +108,19 @@ class LangfuseTracer:
             if trace.status == TurnStatus.REFUSED
             else mask_telemetry_pii(trace.user_input)
         )
-        pseudonymized_session_id = (
-            pseudonymize_session_id_for_settings(trace.session_id, self._settings)
-            if trace.session_id and trace.session_id.strip()
-            else ""
-        )
+        if trace.session_id and trace.session_id.strip():
+            if self._settings is not None:
+                pseudonymized_session_id = pseudonymize_session_id_with_secrets(
+                    trace.session_id,
+                    telemetry_hmac_key=self._settings.telemetry_hmac_key,
+                    session_signing_secret=self._settings.session_signing_secret,
+                )
+            else:
+                pseudonymized_session_id = pseudonymize_session_id_for_settings(
+                    trace.session_id, None
+                )
+        else:
+            pseudonymized_session_id = ""
         safe_intent_query = (
             mask_telemetry_pii(trace.intent.query) if trace.intent is not None else None
         )

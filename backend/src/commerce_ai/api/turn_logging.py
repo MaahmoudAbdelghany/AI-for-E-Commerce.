@@ -7,7 +7,10 @@ from typing import Literal
 import structlog
 
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.telemetry import pseudonymize_session_id_for_settings
+from commerce_ai.domain.telemetry import (
+    pseudonymize_session_id_for_settings,
+    pseudonymize_session_id_with_secrets,
+)
 
 _TURN_LOGGER = structlog.get_logger("commerce_ai.api.turns")
 
@@ -25,7 +28,13 @@ def _resolve_session_hash(
     if session_hash:
         return str(session_hash)
     if session_id is not None and session_id.strip():
-        return pseudonymize_session_id_for_settings(session_id, settings)
+        if settings is not None:
+            return pseudonymize_session_id_with_secrets(
+                session_id,
+                telemetry_hmac_key=settings.telemetry_hmac_key,
+                session_signing_secret=settings.session_signing_secret,
+            )
+        return pseudonymize_session_id_for_settings(session_id, None)
     return ""
 
 

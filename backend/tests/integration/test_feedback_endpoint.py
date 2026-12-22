@@ -478,7 +478,11 @@ async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search() 
         async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
             res = await SeedCatalogProvider().search_offers(intent)
             return res.model_copy(
-                update={"source_mode": CatalogSourceMode.LIVE, "cache_hit": False}
+                update={
+                    "source_mode": CatalogSourceMode.LIVE,
+                    "cache_hit": False,
+                    "billable_credits": 1,
+                }
             )
 
     from commerce_ai.adapters.llm.gemini import GeminiLLMClient
@@ -552,7 +556,7 @@ async def test_standardized_turn_and_spend_logs_across_chat_stream_and_search() 
         assert chat_evt["llm_provider"] == "gemini"
         assert chat_evt["cost_usd"] > 0.0
         assert chat_evt["llm_cost_usd"] > 0.0
-        assert chat_evt["catalog_cost_usd"] == pytest.approx(0.0005)
+        assert chat_evt["catalog_cost_usd"] == pytest.approx(0.0010)
         assert chat_evt["breaker_open"] is False
         assert isinstance(chat_evt["breaker_states"], dict)
         assert chat_evt["country"] == "EG"

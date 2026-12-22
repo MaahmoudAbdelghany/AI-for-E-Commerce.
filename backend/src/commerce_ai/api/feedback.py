@@ -33,7 +33,13 @@ def hash_session_id(
             telemetry_hmac_key=telemetry_hmac_key,
             session_signing_secret=session_signing_secret,
         )
-    return pseudonymize_session_id_for_settings(session_id, settings)
+    if settings is not None:
+        return pseudonymize_session_id_with_secrets(
+            session_id,
+            telemetry_hmac_key=settings.telemetry_hmac_key,
+            session_signing_secret=settings.session_signing_secret,
+        )
+    return pseudonymize_session_id_for_settings(session_id, None)
 
 
 def build_feedback_binding_key(

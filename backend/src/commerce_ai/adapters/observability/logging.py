@@ -35,6 +35,7 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
+        "telemetry_hmac_key",
         "x-session-token",
         "x_session_token",
         "session_token",
@@ -223,8 +224,19 @@ def configure_logging(
         cache_logger_on_first_use=False,
     )
 
+    foreign_pre_chain: list[Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.ExtraAdder(),
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(fmt="iso", utc=True, key="timestamp"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+    ]
+
     formatter = _ScrubbingProcessorFormatter(
-        foreign_pre_chain=shared_pre_chain,
+        foreign_pre_chain=foreign_pre_chain,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             scrub_processor,
