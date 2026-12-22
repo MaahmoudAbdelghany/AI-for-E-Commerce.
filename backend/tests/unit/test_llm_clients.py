@@ -1073,10 +1073,8 @@ async def test_f52_http_400_and_safety_blocks_do_not_trip_shared_breaker() -> No
     assert gem_cb.snapshot() == "open"
 
 
-async def test_f52_malformed_and_schema_invalid_json_failover_trips_breaker_and_bills_usage() -> (
-    None
-):
-    """F-52 — Invalid/non-object/schema-invalid JSON fails before record_success & fails over."""
+async def test_f52_malformed_and_schema_invalid_json_failover_without_tripping_breaker() -> None:
+    """F-52 — 5 malformed/schema-invalid JSON replies fail over & bill usage, CB stays closed."""
     from commerce_ai.agent.intent import extract_turn_intent
     from commerce_ai.domain.models import CountryCode, TurnAction
 
@@ -1084,17 +1082,18 @@ async def test_f52_malformed_and_schema_invalid_json_failover_trips_breaker_and_
     gem_cb = CircuitBreaker("gemini", consecutive_failures=2, open_seconds=30.0, clock=clock)
     groq_cb = CircuitBreaker("groq", consecutive_failures=2, open_seconds=30.0, clock=clock)
 
-    bad_payloads = iter(
-        [
-            "Sure! Here is your JSON: {broken",
-            "[1, 2, 3]",
-            json.dumps({"action": "hack_database", "query": "Anker"}),
-        ]
-    )
+    bad_payloads = [
+        "Sure! Here is your JSON: {broken",
+        "[1, 2, 3]",
+        json.dumps({"action": "hack_database", "query": "Anker"}),
+        json.dumps({"action": "search", "query": "Anker", "is_new_product": None}),
+        json.dumps({"action": "search", "query": "Anker", "exclude_keywords": None}),
+    ]
+    bad_iter = iter(bad_payloads)
     groq_calls = 0
 
     def gem_bad_handler(_req: httpx.Request) -> httpx.Response:
-        bad_text = next(bad_payloads)
+        bad_text = next(bad_iter)
         return httpx.Response(
             200,
             json={
@@ -1147,52 +1146,35 @@ async def test_f52_malformed_and_schema_invalid_json_failover_trips_breaker_and_
         )
         router = ModelRouterLLMClient(primary=gem, fallback=groq)
 
-        # 1. Malformed JSON fails over to Groq and preserves primary billed usage.
-        res1 = await router.complete(_sample_request(json_mode=True))
-        assert res1.used_fallback_model is True
-        assert res1.provider == "groq"
-        assert len(res1.failed_attempts_usage) == 1
-        assert res1.failed_attempts_usage[0].provider == "gemini"
-        assert res1.failed_attempts_usage[0].input_tokens == 140
-        assert res1.failed_attempts_usage[0].output_tokens == 35
-        assert gem_cb.snapshot() == "closed"  # 1 failure < threshold 2
+        # 5 consecutive malformed / schema-invalid responses all fail over to Groq with billed
+        # primary usage preserved, while the shared Gemini breaker remains closed (no user DoS!).
+        for idx in range(5):
+            intent_res = await extract_turn_intent(
+                f"Anker earbuds model {idx} in Egypt",
+                default_country=CountryCode.EG,
+                llm_client=router,
+            )
+            assert intent_res.action == TurnAction.SEARCH
+            assert intent_res.tier_used == "tier1"
+            assert intent_res.used_rule_fallback is False
+            assert intent_res.llm_usage is not None
+            assert intent_res.llm_usage.provider == "groq"
+            assert intent_res.llm_usage.used_fallback_model is True
+            assert len(intent_res.failed_attempts_usage) == 1
+            assert intent_res.failed_attempts_usage[0].provider == "gemini"
+            assert intent_res.failed_attempts_usage[0].input_tokens == 140
+            assert intent_res.failed_attempts_usage[0].output_tokens == 35
+            assert gem_cb.snapshot() == "closed"
 
-        # 2. Non-object JSON array fails over and trips gem_cb open (2nd consecutive failure)!
-        res2 = await router.complete(_sample_request(json_mode=True))
-        assert res2.used_fallback_model is True
-        assert len(res2.failed_attempts_usage) == 1
-        assert gem_cb.snapshot() == "open"
+        assert groq_calls == 5
 
-        # Reset gem_cb to verify schema-invalid JSON via extract_turn_intent triggers failover!
-        gem_cb_schema = CircuitBreaker(
-            "gemini", consecutive_failures=1, open_seconds=30.0, clock=clock
-        )
-        gem_schema = GeminiLLMClient(
-            api_key=SecretStr("gem-k"),
-            model="gemini/gemini-2.5-flash",
-            http_client=gem_hc,
-            circuit_breaker=gem_cb_schema,
-        )
-        router_schema = ModelRouterLLMClient(primary=gem_schema, fallback=groq)
-        intent_res = await extract_turn_intent(
-            "Anker earbuds in Egypt",
-            default_country=CountryCode.EG,
-            llm_client=router_schema,
-        )
-        assert intent_res.action == TurnAction.SEARCH
-        assert intent_res.tier_used == "tier1"
-        assert intent_res.used_rule_fallback is False
-        assert intent_res.llm_usage is not None
-        assert intent_res.llm_usage.provider == "groq"
-        assert intent_res.llm_usage.used_fallback_model is True
-        assert len(intent_res.failed_attempts_usage) == 1
-        assert intent_res.failed_attempts_usage[0].provider == "gemini"
-        assert intent_res.failed_attempts_usage[0].input_tokens == 140
-        assert gem_cb_schema.snapshot() == "open"
-        assert groq_calls == 3
+    # Half-open negative test: malformed JSON during half-open MUST NOT close the breaker and
+    # MUST release the probe slot cleanly (never record_success on invalid JSON).
+    half_open_cb = CircuitBreaker("groq", consecutive_failures=1, open_seconds=30.0, clock=clock)
+    half_open_cb.record_failure(half_open_cb.acquire_lease())
+    assert half_open_cb.snapshot() == "open"
+    clock.advance(30.0)
 
-    # Also verify OpenAICompatibleLLMClient rejects malformed JSON before record_success.
-    groq_bad_cb = CircuitBreaker("groq", consecutive_failures=1, open_seconds=30.0, clock=clock)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(
@@ -1209,11 +1191,152 @@ async def test_f52_malformed_and_schema_invalid_json_failover_trips_breaker_and_
             api_key=SecretStr("groq-k"),
             model="groq/openai/gpt-oss-20b",
             http_client=bad_groq_hc,
-            circuit_breaker=groq_bad_cb,
+            circuit_breaker=half_open_cb,
         )
         with pytest.raises(LLMProviderError) as bad_groq_exc:
             await bad_groq.complete(_sample_request(json_mode=True))
         assert bad_groq_exc.value.usage is not None
         assert bad_groq_exc.value.usage.input_tokens == 95
         assert bad_groq_exc.value.usage.output_tokens == 20
-        assert groq_bad_cb.snapshot() == "open"
+        assert half_open_cb.snapshot() == "half_open"
+        # Probe slot was released cleanly so the next healthy call can probe and close.
+        next_probe = half_open_cb.acquire_lease()
+        assert next_probe.allowed is True
+        half_open_cb.record_success(next_probe)
+        assert half_open_cb.snapshot() == "closed"
+
+
+async def test_f52_intent_schema_parity_with_pydantic_payload() -> None:
+    """F-52 — Adapter validation shares LLMIntentPayload with intent.py (exact 4-case parity)."""
+    from commerce_ai.agent.intent import extract_turn_intent
+    from commerce_ai.domain.models import CountryCode, TurnAction
+
+    # 1. Coercible values accepted by Pydantic MUST succeed on primary without failover.
+    primary_payloads = iter(
+        [
+            json.dumps(
+                {
+                    "action": "search",
+                    "query": "Anker earbuds",
+                    "country": "EG",
+                    "min_rating": "4",
+                    "language": "en",
+                }
+            ),
+            json.dumps(
+                {
+                    "action": "search",
+                    "query": "Anker case",
+                    "country": "EG",
+                    "include_accessories": "true",
+                    "language": "en",
+                }
+            ),
+            # 2. Values rejected by Pydantic MUST fail adapter validation & trigger failover.
+            json.dumps(
+                {
+                    "action": "search",
+                    "query": "Anker earbuds",
+                    "is_new_product": None,
+                    "language": "en",
+                }
+            ),
+            json.dumps(
+                {
+                    "action": "search",
+                    "query": "Anker earbuds",
+                    "exclude_keywords": None,
+                    "language": "en",
+                }
+            ),
+        ]
+    )
+    fallback_calls = 0
+
+    def primary_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": next(primary_payloads)}]}}],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 15},
+            },
+        )
+
+    def fallback_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-20b",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "action": "search",
+                                    "query": "Anker earbuds",
+                                    "country": "EG",
+                                    "language": "en",
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12},
+            },
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(primary_handler)) as gem_hc,
+        httpx.AsyncClient(transport=httpx.MockTransport(fallback_handler)) as groq_hc,
+    ):
+        gem = GeminiLLMClient(api_key=SecretStr("gem-k"), http_client=gem_hc)
+        groq = OpenAICompatibleLLMClient(
+            api_key=SecretStr("groq-k"),
+            model="groq/openai/gpt-oss-20b",
+            http_client=groq_hc,
+        )
+        router = ModelRouterLLMClient(primary=gem, fallback=groq)
+
+        res_rating = await extract_turn_intent(
+            "Anker earbuds rated 4 stars in Egypt",
+            default_country=CountryCode.EG,
+            llm_client=router,
+        )
+        assert res_rating.action == TurnAction.SEARCH
+        assert res_rating.intent is not None
+        assert res_rating.intent.min_rating == 4.0
+        assert res_rating.llm_usage is not None
+        assert res_rating.llm_usage.used_fallback_model is False
+
+        res_acc = await extract_turn_intent(
+            "Anker case with accessories in Egypt",
+            default_country=CountryCode.EG,
+            llm_client=router,
+        )
+        assert res_acc.action == TurnAction.SEARCH
+        assert res_acc.intent is not None
+        assert res_acc.intent.include_accessories is True
+        assert res_acc.llm_usage is not None
+        assert res_acc.llm_usage.used_fallback_model is False
+        assert fallback_calls == 0
+
+        res_null_new = await extract_turn_intent(
+            "Anker earbuds in Egypt",
+            default_country=CountryCode.EG,
+            llm_client=router,
+        )
+        assert res_null_new.action == TurnAction.SEARCH
+        assert res_null_new.llm_usage is not None
+        assert res_null_new.llm_usage.used_fallback_model is True
+
+        res_null_excl = await extract_turn_intent(
+            "Anker earbuds in Egypt",
+            default_country=CountryCode.EG,
+            llm_client=router,
+        )
+        assert res_null_excl.action == TurnAction.SEARCH
+        assert res_null_excl.llm_usage is not None
+        assert res_null_excl.llm_usage.used_fallback_model is True
+        assert fallback_calls == 2

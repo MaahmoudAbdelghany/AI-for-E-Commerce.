@@ -11,39 +11,23 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import structlog
+from pydantic import BaseModel, ValidationError
 
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMCallUsage, LLMResponse
-from commerce_ai.domain.resilience import BreakerLease, CircuitBreaker, resolve_stage_timeout
+from commerce_ai.domain.resilience import (
+    BreakerLease,
+    CircuitBreaker,
+    LLMIntentPayload,
+    resolve_stage_timeout,
+)
 
 logger = structlog.get_logger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
-_INTENT_JSON_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "required": ["action"],
-    "properties": {
-        "scope": {
-            "type": ["string", "null"],
-            "enum": ["shopping", "out_of_scope", "store_support"],
-        },
-        "action": {"type": "string", "enum": ["search", "compare", "clarify", "off_topic"]},
-        "query": {"type": ["string", "null"]},
-        "country": {"type": ["string", "null"], "enum": ["EG", "SA", "AE"]},
-        "store": {"type": ["string", "null"], "enum": ["noon", "amazon", "both"]},
-        "max_budget": {"type": ["number", "null"], "accept_numeric_string": True},
-        "min_rating": {"type": ["number", "null"], "minimum": 0.0, "maximum": 5.0},
-        "exclude_keywords": {"type": ["array", "null"], "items": {"type": "string"}},
-        "include_accessories": {"type": ["boolean", "null"]},
-        "is_new_product": {"type": ["boolean", "null"]},
-        "language": {"type": ["string", "null"], "enum": ["ar", "en"]},
-        "clarification_question": {"type": ["string", "null"]},
-    },
-}
-
-_TASK_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
-    "intent_extraction": _INTENT_JSON_SCHEMA,
+_TASK_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
+    "intent_extraction": LLMIntentPayload,
 }
 
 
@@ -142,7 +126,12 @@ def validate_json_response_content(
     task_name: str | None = None,
     usage: LLMCallUsage | None = None,
 ) -> None:
-    """Validate structured JSON object syntax and optional schema before recording CB success."""
+    """Validate structured JSON object syntax and schema before recording CB success.
+
+    Raises NonCircuitBreakingLLMError so ModelRouterLLMClient fails over to fallback
+    with billed usage preserved without letting user-triggered bad JSON trip the
+    shared container-wide circuit breaker.
+    """
     if not json_mode and json_schema is None:
         return
 
@@ -150,7 +139,7 @@ def validate_json_response_content(
     try:
         parsed: Any = json.loads(cleaned)
     except ValueError as exc:
-        raise LLMProviderError(
+        raise NonCircuitBreakingLLMError(
             provider=provider,
             retriable=True,
             reason=f"{provider} returned malformed JSON content in json_mode",
@@ -158,39 +147,48 @@ def validate_json_response_content(
         ) from exc
 
     if not isinstance(parsed, dict):
-        raise LLMProviderError(
+        raise NonCircuitBreakingLLMError(
             provider=provider,
             retriable=True,
             reason=f"{provider} returned non-object JSON content in json_mode",
             usage=usage,
         )
 
-    effective_schema: Mapping[str, Any] | None = (
-        json_schema
-        if json_schema is not None
-        else (_TASK_JSON_SCHEMAS.get(task_name) if (json_mode and task_name is not None) else None)
-    )
-    if effective_schema is None:
+    if json_schema is None and json_mode and task_name is not None:
+        payload_model = _TASK_PAYLOAD_MODELS.get(task_name)
+        if payload_model is not None:
+            try:
+                payload_model.model_validate(parsed)
+            except (ValidationError, InvalidOperation, ValueError) as exc:
+                raise NonCircuitBreakingLLMError(
+                    provider=provider,
+                    retriable=True,
+                    reason=f"{provider} JSON response failed {task_name} schema validation",
+                    usage=usage,
+                ) from exc
+            return
+
+    if json_schema is None:
         return
 
-    required = effective_schema.get("required")
+    required = json_schema.get("required")
     if isinstance(required, (list, tuple)):
         for req_key in required:
             if req_key not in parsed:
-                raise LLMProviderError(
+                raise NonCircuitBreakingLLMError(
                     provider=provider,
                     retriable=True,
                     reason=f"{provider} JSON response missing required field {req_key!r}",
                     usage=usage,
                 )
 
-    properties = effective_schema.get("properties")
+    properties = json_schema.get("properties")
     if isinstance(properties, Mapping):
         for field_name, prop_schema in properties.items():
             if field_name not in parsed or not isinstance(prop_schema, Mapping):
                 continue
             if not _is_valid_schema_value(parsed[field_name], prop_schema):
-                raise LLMProviderError(
+                raise NonCircuitBreakingLLMError(
                     provider=provider,
                     retriable=True,
                     reason=f"{provider} JSON response failed schema validation for {field_name!r}",

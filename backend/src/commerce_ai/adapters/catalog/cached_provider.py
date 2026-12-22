@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
+from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.config.settings import scrub_sensitive_text
 from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError, DistributedLockError
 from commerce_ai.domain.models import CatalogSearchResult, SearchIntent
@@ -40,6 +41,7 @@ class _InFlightEntry:
 
     task: asyncio.Task[CatalogSearchResult]
     active_waiters: int = 0
+    upstream_dispatched: bool = False
     leader_abandoned: bool = False
     billing_claimed: bool = False
 
@@ -346,6 +348,8 @@ class CachedCatalogProvider:
         self,
         cache_key: str,
         intent: SearchIntent,
+        *,
+        entry: _InFlightEntry | None = None,
     ) -> CatalogSearchResult:
         upstream_token = None
         if self._upstream_fetch_timeout_seconds is not None:
@@ -357,6 +361,8 @@ class CachedCatalogProvider:
                 else self._upstream_fetch_timeout_seconds
             )
             upstream_token = bind_deadline_budget(DeadlineBudget(effective_cap, clock=self._clock))
+        if entry is not None:
+            entry.upstream_dispatched = True
         try:
             result = await self._provider.search_offers(intent)
         finally:
@@ -392,12 +398,14 @@ class CachedCatalogProvider:
         lock_key: str,
         owner_token: str,
         intent: SearchIntent,
+        *,
+        entry: _InFlightEntry | None = None,
     ) -> CatalogSearchResult:
         try:
             rechecked = await self._read_cached_result(cache_key)
             if rechecked is not None:
                 return rechecked
-            return await self._upstream_fetch_and_store(cache_key, intent)
+            return await self._upstream_fetch_and_store(cache_key, intent, entry=entry)
         finally:
             await self._release_distributed_lock(cache_key, lock_key, owner_token)
 
@@ -406,6 +414,8 @@ class CachedCatalogProvider:
         cache_key: str,
         lock_key: str,
         intent: SearchIntent,
+        *,
+        entry: _InFlightEntry | None = None,
     ) -> CatalogSearchResult:
         lock_ttl_seconds = self._lock_ttl_ms / 1000.0
         poll_interval_seconds = self._lock_poll_interval_ms / 1000.0
@@ -467,6 +477,7 @@ class CachedCatalogProvider:
                             lock_key,
                             owner_token,
                             intent,
+                            entry=entry,
                         )
                 if now_poll + 1e-6 >= poll_deadline:
                     break
@@ -487,20 +498,24 @@ class CachedCatalogProvider:
                     lock_key,
                     owner_token,
                     intent,
+                    entry=entry,
                 )
 
-        return await self._upstream_fetch_and_store(cache_key, intent)
+        return await self._upstream_fetch_and_store(cache_key, intent, entry=entry)
 
     async def _run_isolated_fetch(
         self,
         cache_key: str,
         intent: SearchIntent,
+        *,
+        entry_box: list[_InFlightEntry],
     ) -> CatalogSearchResult:
         """Execute shared single-flight fetch under an independent catalog DeadlineBudget."""
         fetch_budget = DeadlineBudget(self._fetch_budget_seconds, clock=self._clock)
         budget_token = bind_deadline_budget(fetch_budget)
+        entry = entry_box[0] if entry_box else None
         try:
-            return await self._fetch_and_cache(cache_key, intent)
+            return await self._fetch_and_cache(cache_key, intent, entry=entry)
         finally:
             reset_deadline_budget(budget_token)
 
@@ -508,10 +523,12 @@ class CachedCatalogProvider:
         self,
         cache_key: str,
         intent: SearchIntent,
+        *,
+        entry: _InFlightEntry | None = None,
     ) -> CatalogSearchResult:
         try:
             if self._distributed_lock is None:
-                return await self._upstream_fetch_and_store(cache_key, intent)
+                return await self._upstream_fetch_and_store(cache_key, intent, entry=entry)
 
             lock_key = self._lock_key(cache_key)
             lock_usable, owner_token = await self._try_acquire_distributed_lock(
@@ -519,7 +536,7 @@ class CachedCatalogProvider:
                 lock_key,
             )
             if not lock_usable:
-                return await self._upstream_fetch_and_store(cache_key, intent)
+                return await self._upstream_fetch_and_store(cache_key, intent, entry=entry)
 
             if owner_token is not None:
                 return await self._execute_as_lock_holder(
@@ -527,9 +544,10 @@ class CachedCatalogProvider:
                     lock_key,
                     owner_token,
                     intent,
+                    entry=entry,
                 )
 
-            return await self._wait_for_holder_or_fetch(cache_key, lock_key, intent)
+            return await self._wait_for_holder_or_fetch(cache_key, lock_key, intent, entry=entry)
         finally:
             current_task = asyncio.current_task()
             in_flight_entry = self._in_flight.get(cache_key)
@@ -571,33 +589,53 @@ class CachedCatalogProvider:
 
             is_leader = entry is None
             if entry is None:
+                entry_box: list[_InFlightEntry] = []
                 isolated_ctx = contextvars.copy_context()
                 task = asyncio.create_task(
-                    self._run_isolated_fetch(cache_key, intent),
+                    self._run_isolated_fetch(cache_key, intent, entry_box=entry_box),
                     context=isolated_ctx,
                 )
                 task.add_done_callback(_consume_unretrieved_exception)
                 entry = _InFlightEntry(task=task)
+                entry_box.append(entry)
                 self._in_flight[cache_key] = entry
             entry.active_waiters += 1
 
-        def _release_waiter(*, cancel_if_orphaned: bool) -> None:
+        def _conservative_abandoned_credits() -> int:
+            if isinstance(self._provider, SeedCatalogProvider):
+                return 0
+            if entry.task.done() and not entry.task.cancelled():
+                exc_obj = entry.task.exception()
+                if isinstance(exc_obj, CatalogProviderError):
+                    return max(1, exc_obj.billable_credits)
+                if exc_obj is None:
+                    res_obj = entry.task.result()
+                    return 0 if res_obj.cache_hit else max(1, res_obj.billable_credits)
+            return 1
+
+        def _release_waiter(*, cancel_if_orphaned: bool) -> int:
             entry.active_waiters = max(0, entry.active_waiters - 1)
-            if cancel_if_orphaned and entry.active_waiters == 0 and not entry.task.done():
-                if self._in_flight.get(cache_key) is entry:
-                    self._in_flight.pop(cache_key, None)
-                entry.task.cancel()
+            claimed_credits = 0
+            if cancel_if_orphaned and entry.active_waiters == 0:
+                if entry.upstream_dispatched and not entry.billing_claimed:
+                    entry.billing_claimed = True
+                    claimed_credits = _conservative_abandoned_credits()
+                if not entry.task.done():
+                    if self._in_flight.get(cache_key) is entry:
+                        self._in_flight.pop(cache_key, None)
+                    entry.task.cancel()
+            return claimed_credits
 
         budget = get_current_deadline_budget()
         if budget is not None and budget.remaining() <= 0.0:
             if is_leader:
                 entry.leader_abandoned = True
-            _release_waiter(cancel_if_orphaned=True)
+            abandoned_credits = _release_waiter(cancel_if_orphaned=True)
             raise CatalogProviderError(
                 provider="catalog",
                 retriable=True,
                 reason="Catalog single-flight wait skipped: request deadline budget exhausted",
-                billable_credits=0,
+                billable_credits=abandoned_credits,
             )
 
         try:
@@ -611,12 +649,12 @@ class CachedCatalogProvider:
         except TimeoutError as exc:
             if is_leader:
                 entry.leader_abandoned = True
-            _release_waiter(cancel_if_orphaned=True)
+            abandoned_credits = _release_waiter(cancel_if_orphaned=True)
             raise CatalogProviderError(
                 provider="catalog",
                 retriable=True,
                 reason="Catalog single-flight wait exceeded request deadline budget",
-                billable_credits=0,
+                billable_credits=abandoned_credits,
             ) from exc
         except CatalogProviderError as exc:
             _release_waiter(cancel_if_orphaned=False)

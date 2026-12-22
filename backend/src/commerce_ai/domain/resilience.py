@@ -10,12 +10,36 @@ from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from commerce_ai.domain.models import CountryCode, IntentScope, StoreFilter
 
 BreakerState = Literal["closed", "open", "half_open"]
 
 _DEFAULT_PROVIDERS: tuple[str, ...] = ("gemini", "groq", "serper")
 logger = logging.getLogger(__name__)
+
+
+class LLMIntentPayload(BaseModel):
+    """Single-source-of-truth strict validator for LLM Call #1 intent JSON output."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope: IntentScope | None = None
+    action: Literal["search", "compare", "clarify", "off_topic"]
+    query: str | None = None
+    country: CountryCode | None = None
+    store: StoreFilter | None = None
+    max_budget: Decimal | None = None
+    min_rating: float | None = Field(default=None, ge=0.0, le=5.0, allow_inf_nan=False)
+    exclude_keywords: tuple[str, ...] = ()
+    include_accessories: bool | None = None
+    is_new_product: bool = False
+    language: Literal["ar", "en"] | None = None
+    clarification_question: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -912,3 +912,129 @@ async def test_f53_early_holder_failure_reacquires_lock_without_stampede() -> No
     abort_res = await abort_provider.search_offers(intent)
     assert len(abort_res.offers) >= 1
     assert poll_sleeps == 1  # Aborted immediately after first CacheStoreError poll!
+
+
+async def test_f53_f08_abandoned_dispatched_fetch_meters_conservative_credits() -> None:
+    """F-53 / F-08 — Lone leader or all waiters abandoning a dispatched fetch bill >= 1 credit."""
+    from commerce_ai.adapters.quota.memory import InMemorySpendLedger
+    from commerce_ai.domain.errors import CatalogProviderError
+
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    # 1. Lone leader times out mid-fetch after upstream is dispatched -> billable_credits >= 1.
+    lone_started = asyncio.Event()
+    lone_hang = asyncio.Event()
+
+    class _HangingLiveProvider:
+        def __init__(self, started_ev: asyncio.Event, hang_ev: asyncio.Event) -> None:
+            self.started = started_ev
+            self.hang = hang_ev
+            self.calls = 0
+
+        async def search_offers(self, _search_intent: SearchIntent) -> CatalogSearchResult:
+            self.calls += 1
+            self.started.set()
+            await self.hang.wait()
+            return CatalogSearchResult(
+                offers=[],
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=1,
+            )
+
+    lone_upstream = _HangingLiveProvider(lone_started, lone_hang)
+    lone_cached = CachedCatalogProvider(
+        lone_upstream,
+        InMemoryTTLCache(),
+        ttl_seconds=600,
+        fetch_budget_seconds=3.0,
+    )
+    spend_ledger = InMemorySpendLedger()
+    tok_lone = bind_deadline_budget(DeadlineBudget(0.015))
+    try:
+        with pytest.raises(
+            CatalogProviderError, match="exceeded request deadline budget"
+        ) as lone_exc:
+            await lone_cached.search_offers(intent)
+    finally:
+        reset_deadline_budget(tok_lone)
+
+    assert lone_upstream.calls == 1
+    assert lone_exc.value.billable_credits >= 1
+    lone_spend = Decimal(lone_exc.value.billable_credits) * Decimal("0.0010")
+    recorded_total = await spend_ledger.record_spend(lone_spend)
+    assert recorded_total >= Decimal("0.0010")
+
+    # 2. All waiters abandon (leader times out while follower alive, then follower also times out):
+    # leader gets 0 while peer survives, last abandoning waiter claims >= 1 credit (never 0 total!).
+    all_started = asyncio.Event()
+    all_hang = asyncio.Event()
+    all_upstream = _HangingLiveProvider(all_started, all_hang)
+    all_cached = CachedCatalogProvider(
+        all_upstream,
+        InMemoryTTLCache(),
+        ttl_seconds=600,
+        fetch_budget_seconds=3.0,
+    )
+
+    async def _timed_out_caller(seconds: float) -> CatalogProviderError:
+        tok = bind_deadline_budget(DeadlineBudget(seconds))
+        try:
+            await all_cached.search_offers(intent)
+            raise AssertionError("Expected deadline timeout")
+        except CatalogProviderError as exc:
+            return exc
+        finally:
+            reset_deadline_budget(tok)
+
+    leader_task = asyncio.create_task(_timed_out_caller(0.01))
+    await all_started.wait()
+    follower_task = asyncio.create_task(_timed_out_caller(0.025))
+    leader_err, follower_err = await asyncio.gather(leader_task, follower_task)
+
+    assert all_upstream.calls == 1
+    assert leader_err.billable_credits == 0
+    assert follower_err.billable_credits >= 1
+    assert (leader_err.billable_credits + follower_err.billable_credits) >= 1
+
+    all_ledger = InMemorySpendLedger()
+    total_abandoned_spend = Decimal(
+        leader_err.billable_credits + follower_err.billable_credits
+    ) * Decimal("0.0010")
+    assert await all_ledger.record_spend(total_abandoned_spend) >= Decimal("0.0010")
+
+    # 3. Negative control: lone caller timing out while waiting on remote lock BEFORE upstream
+    # dispatch reports 0 credits (this container never dispatched an upstream call).
+    lock_wait_entered = asyncio.Event()
+
+    class _AlwaysHeldLock:
+        async def acquire(self, key: str, *, ttl_ms: int) -> str | None:
+            lock_wait_entered.set()
+            return None
+
+        async def release(self, key: str, token: str) -> bool:
+            return False
+
+        async def aclose(self) -> None:
+            return None
+
+    undispatched_upstream = _HangingLiveProvider(asyncio.Event(), asyncio.Event())
+    undispatched_cached = CachedCatalogProvider(
+        undispatched_upstream,
+        InMemoryTTLCache(),
+        ttl_seconds=600,
+        distributed_lock=_AlwaysHeldLock(),
+        lock_ttl_ms=3000,
+        lock_poll_interval_ms=50,
+        fetch_budget_seconds=3.0,
+    )
+    tok_undisp = bind_deadline_budget(DeadlineBudget(0.015))
+    try:
+        with pytest.raises(
+            CatalogProviderError, match="exceeded request deadline budget"
+        ) as undisp_exc:
+            await undispatched_cached.search_offers(intent)
+    finally:
+        reset_deadline_budget(tok_undisp)
+    assert undispatched_upstream.calls == 0
+    assert undisp_exc.value.billable_credits == 0
