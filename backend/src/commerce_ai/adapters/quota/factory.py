@@ -12,6 +12,7 @@ from redis.exceptions import RedisError
 
 from commerce_ai.adapters.cache.redis_store import (
     extract_secret_password,
+    namespace_redis_key_prefix,
     sanitize_redis_text,
 )
 from commerce_ai.adapters.quota.memory import (
@@ -29,6 +30,7 @@ from commerce_ai.config.settings import (
     scrub_sensitive_text,
 )
 from commerce_ai.domain.ports import DailyQuotaStore, SpendLedger
+from commerce_ai.domain.telemetry import derive_telemetry_hmac_key_from_settings
 
 logger = logging.getLogger(__name__)
 _SPEND_LOGGER = structlog.get_logger("commerce_ai.adapters.quota")
@@ -43,15 +45,18 @@ async def create_quota_store(
 ) -> DailyQuotaStore:
     """Return RedisDailyQuotaStore when configured, failing open to memory on outages."""
     secret_pw = extract_secret_password(settings.redis_url)
+    hmac_key = derive_telemetry_hmac_key_from_settings(settings)
+    namespaced_prefix = namespace_redis_key_prefix(settings.quota_key_prefix, settings.app_env)
 
     if redis_client is not None:
         injected_store = RedisDailyQuotaStore(
             client=redis_client,
             redis_url=settings.redis_url,
-            key_prefix=settings.quota_key_prefix,
+            key_prefix=namespaced_prefix,
             cooldown_seconds=settings.quota_redis_cooldown_seconds,
             operation_timeout_seconds=ping_timeout_seconds,
             clock=clock,
+            hmac_key=hmac_key,
         )
         try:
             await asyncio.wait_for(injected_store.ping(), timeout=ping_timeout_seconds)
@@ -70,16 +75,17 @@ async def create_quota_store(
             return injected_store
 
     if not settings.redis_url:
-        return InMemoryDailyQuotaStore(clock=clock)
+        return InMemoryDailyQuotaStore(clock=clock, hmac_key=hmac_key)
 
     redacted_url = redact_url_password(settings.redis_url)
     try:
         owned_store = RedisDailyQuotaStore(
             redis_url=settings.redis_url,
-            key_prefix=settings.quota_key_prefix,
+            key_prefix=namespaced_prefix,
             cooldown_seconds=settings.quota_redis_cooldown_seconds,
             operation_timeout_seconds=ping_timeout_seconds,
             clock=clock,
+            hmac_key=hmac_key,
         )
     except ValueError as exc:
         safe_reason = sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
@@ -89,7 +95,7 @@ async def create_quota_store(
             redacted_url,
             safe_reason,
         )
-        return InMemoryDailyQuotaStore(clock=clock)
+        return InMemoryDailyQuotaStore(clock=clock, hmac_key=hmac_key)
 
     try:
         await asyncio.wait_for(owned_store.ping(), timeout=ping_timeout_seconds)

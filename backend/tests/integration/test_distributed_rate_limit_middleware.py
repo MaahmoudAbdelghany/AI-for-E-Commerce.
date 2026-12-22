@@ -426,3 +426,62 @@ async def test_health_response_schema_invariance() -> None:
     finally:
         await shared_redis.aclose()
         _restore_logging_handlers()
+
+
+async def test_f99_f85_delete_session_rate_limited_and_ipv6_64_bucketed() -> None:
+    """F-99 / F-85 — DELETE /api/v1/session enforces 429 and IPv6 /64 shares 1 RPM bucket."""
+    clock = _FakeClock(initial=1_700_000_000.0)
+    shared_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        limiter = RedisSlidingWindowRateLimiter(
+            client=shared_redis,
+            limit_rpm=2,
+            key_prefix="commerce_ai:development:rl",
+            clock=clock,
+        )
+        app = create_app(
+            _make_settings(
+                rate_limit_rpm=2,
+                trusted_proxy_cidrs=["127.0.0.1/32"],
+            ),
+            rate_limiter=limiter,
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=ASGITransport(app=app, client=("127.0.0.1", 5555)),
+                base_url="http://test",
+            ) as client,
+        ):
+            # Two IPv6 addresses in the same /64 exhaust the 2-RPM limit on DELETE /api/v1/session
+            r1 = await client.delete(
+                "/api/v1/session",
+                headers={"X-Forwarded-For": "2001:db8:abcd:12::1"},
+            )
+            r2 = await client.delete(
+                "/api/v1/session",
+                headers={"X-Forwarded-For": "2001:db8:abcd:12:ffff::99"},
+            )
+            r3 = await client.delete(
+                "/api/v1/session",
+                headers={"X-Forwarded-For": "2001:db8:abcd:12::42"},
+            )
+            assert r1.status_code == 401
+            assert r2.status_code == 401
+            assert r3.status_code == 429
+            assert int(r3.headers["Retry-After"]) >= 1
+            assert ErrorResponse.model_validate(r3.json()).error_code == "rate_limit_exceeded"
+
+            # Distinct /64 prefix is not blocked.
+            r_other_64 = await client.delete(
+                "/api/v1/session",
+                headers={"X-Forwarded-For": "2001:db8:abcd:13::1"},
+            )
+            assert r_other_64.status_code == 401
+
+        redis_keys = await shared_redis.keys("*")
+        assert len(redis_keys) == 2
+        assert all("2001:db8" not in k for k in redis_keys)
+    finally:
+        await shared_redis.aclose()
+        _restore_logging_handlers()

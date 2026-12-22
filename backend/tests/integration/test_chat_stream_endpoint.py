@@ -355,3 +355,233 @@ async def test_chat_stream_gate_parity_error_safety_and_disconnect_completion(
         ]
         assert len(disc_logs) == 1
         assert disc_logs[0]["endpoint"] == "chat_stream"
+
+
+async def test_f61_f67_f104_sse_heartbeat_crash_log_and_rest_disconnect_spend_metering() -> None:
+    """F-61 / F-67 / F-104 — SSE keep-alive heartbeat, sse_stream_error JSON, disconnect spend."""
+    import io
+
+    from starlette.requests import Request as StarletteRequest
+    from starlette.responses import Response as StarletteResponse
+
+    from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
+    from commerce_ai.adapters.observability.logging import configure_logging
+    from commerce_ai.api.routes import chat_turn, direct_search
+    from commerce_ai.api.schemas import ChatRequest, SearchRequest
+    from commerce_ai.domain.errors import CatalogProviderError
+    from commerce_ai.domain.models import CatalogSearchResult, CatalogSourceMode, SearchIntent
+
+    # 1. F-61: Slow SSE turn emits `: keep-alive\n\n` heartbeat before done (deterministic!).
+    release_slow = asyncio.Event()
+
+    class _HeartbeatWorkflow:
+        async def run_turn(self, **kwargs: Any) -> ChatTurnResult:
+            await release_slow.wait()
+            return ChatTurnResult(
+                session_id=kwargs["session_id"],
+                status=TurnStatus.OK,
+                reply="Finished after heartbeat",
+                action=TurnAction.CLARIFY,
+                telemetry=TurnTelemetry(latency_ms=5.0),
+            )
+
+    hb_app = create_app(_make_settings(), workflow=_HeartbeatWorkflow())  # type: ignore[arg-type]
+    hb_app.state._sse_heartbeat_interval_seconds = 0.002
+
+    async with hb_app.router.lifespan_context(hb_app):
+        from commerce_ai.api.routes import chat_turn_stream
+
+        hb_scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/chat/stream",
+            "headers": [],
+            "client": ("127.0.0.1", 12340),
+            "app": hb_app,
+        }
+        hb_resp = await chat_turn_stream(
+            request=StarletteRequest(hb_scope),
+            payload=ChatRequest(message="hello"),
+            settings=hb_app.state.settings,
+            workflow=hb_app.state.workflow,
+            session_signer=hb_app.state.session_signer,
+            daily_quota_store=hb_app.state.daily_quota_store,
+            spend_ledger=hb_app.state.spend_ledger,
+            request_id="req-f61-heartbeat",
+        )
+        chunks: list[bytes] = []
+        async for chunk in hb_resp.body_iterator:  # type: ignore[union-attr]
+            raw_chunk = chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+            chunks.append(raw_chunk)
+            if raw_chunk == b": keep-alive\n\n":
+                release_slow.set()
+        raw_sse = b"".join(chunks).decode("utf-8")
+        assert ": keep-alive\n\n" in raw_sse
+        frames = _parse_sse_frames(raw_sse)
+        assert frames[-1][0] == "done"
+
+    # 2. F-67 + F-104: Mid-stream crash emits structured sse_stream_error JSON & meters credits.
+    class _CrashingBilledWorkflow:
+        async def run_turn(self, **kwargs: Any) -> ChatTurnResult:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason="timeout password=SuperSecretSSECrash",
+                billable_credits=2,
+            )
+
+    crash_settings = _make_settings(serper_cost_per_call_usd=Decimal("0.0010"))
+    crash_app = create_app(
+        crash_settings,
+        workflow=_CrashingBilledWorkflow(),  # type: ignore[arg-type]
+    )
+    log_stream = io.StringIO()
+    configure_logging(crash_settings, stream=log_stream)
+    try:
+        async with (
+            crash_app.router.lifespan_context(crash_app),
+            httpx.AsyncClient(
+                transport=ASGITransport(app=crash_app),
+                base_url="http://test",
+            ) as client,
+        ):
+            crash_res = await client.post(
+                "/api/v1/chat/stream",
+                json={"message": "Anker"},
+                headers={"X-Request-ID": "req-f67-sse-crash"},
+            )
+            assert crash_res.status_code == 200
+            frames = _parse_sse_frames(crash_res.text)
+            assert frames[-1][0] == "error"
+
+            spend = await crash_app.state.spend_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+            assert spend.current_spend_usd == Decimal("0.002000")
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    raw_logs = log_stream.getvalue()
+    assert "SuperSecretSSECrash" not in raw_logs
+    parsed_logs = [json.loads(line) for line in raw_logs.strip().splitlines() if line.strip()]
+    sse_err_logs = [e for e in parsed_logs if e.get("event") == "sse_stream_error"]
+    assert len(sse_err_logs) == 1
+    assert sse_err_logs[0]["level"] == "error"
+    assert sse_err_logs[0]["request_id"] == "req-f67-sse-crash"
+    assert sse_err_logs[0]["error_type"] == "CatalogProviderError"
+
+    # 3. F-104: Client disconnect (CancelledError) mid-turn on REST /chat and /search still
+    #    records incurred LLM/Serper spend into spend_ledger.
+    chat_entered = asyncio.Event()
+    chat_release = asyncio.Event()
+
+    class _DisconnectRestWorkflow:
+        async def run_turn(self, **kwargs: Any) -> ChatTurnResult:
+            chat_entered.set()
+            await chat_release.wait()
+            return ChatTurnResult(
+                session_id=kwargs["session_id"],
+                status=TurnStatus.OK,
+                reply="completed after rest disconnect",
+                action=TurnAction.SEARCH,
+                telemetry=TurnTelemetry(
+                    catalog_called=True,
+                    catalog_source_mode=CatalogSourceMode.LIVE,
+                    catalog_cache_hit=False,
+                    cache_layer="miss",
+                ),
+            )
+
+    rest_chat_app = create_app(
+        _make_settings(serper_cost_per_call_usd=Decimal("0.0010")),
+        workflow=_DisconnectRestWorkflow(),  # type: ignore[arg-type]
+    )
+    async with rest_chat_app.router.lifespan_context(rest_chat_app):
+        req_scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/chat",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "app": rest_chat_app,
+        }
+        rest_task = asyncio.create_task(
+            chat_turn(
+                request=StarletteRequest(req_scope),
+                response=StarletteResponse(),
+                payload=ChatRequest(message="Anker earbuds"),
+                settings=rest_chat_app.state.settings,
+                workflow=rest_chat_app.state.workflow,
+                session_signer=rest_chat_app.state.session_signer,
+                daily_quota_store=rest_chat_app.state.daily_quota_store,
+                spend_ledger=rest_chat_app.state.spend_ledger,
+                request_id="req-f104-rest-chat",
+            )
+        )
+        await chat_entered.wait()
+        rest_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rest_task
+        chat_release.set()
+
+    # Lifespan drained detached background turn -> spend MUST be recorded!
+    rest_chat_spend = await rest_chat_app.state.spend_ledger.check_spend_cap(
+        cap_usd=Decimal("5.00")
+    )
+    assert rest_chat_spend.current_spend_usd == Decimal("0.001000")
+
+    # Same F-104 disconnect guarantee for REST POST /api/v1/search.
+    search_entered = asyncio.Event()
+    search_release = asyncio.Event()
+
+    class _SlowLiveCatalog:
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            search_entered.set()
+            await search_release.wait()
+            res = await SeedCatalogProvider().search_offers(intent)
+            return res.model_copy(
+                update={
+                    "source_mode": CatalogSourceMode.LIVE,
+                    "cache_hit": False,
+                    "billable_credits": 2,
+                }
+            )
+
+    rest_search_app = create_app(
+        _make_settings(serper_cost_per_call_usd=Decimal("0.0010")),
+        catalog_provider=_SlowLiveCatalog(),
+    )
+    async with rest_search_app.router.lifespan_context(rest_search_app):
+        search_scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/search",
+            "headers": [],
+            "client": ("127.0.0.1", 12346),
+            "app": rest_search_app,
+        }
+        search_task = asyncio.create_task(
+            direct_search(
+                request=StarletteRequest(search_scope),
+                response=StarletteResponse(),
+                payload=SearchRequest(query="Anker earbuds"),
+                settings=rest_search_app.state.settings,
+                catalog_provider=rest_search_app.state.catalog_provider,
+                telemetry_tracer=rest_search_app.state.telemetry_tracer,
+                daily_quota_store=rest_search_app.state.daily_quota_store,
+                spend_ledger=rest_search_app.state.spend_ledger,
+                request_id="req-f104-rest-search",
+            )
+        )
+        await search_entered.wait()
+        search_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await search_task
+        search_release.set()
+
+    rest_search_spend = await rest_search_app.state.spend_ledger.check_spend_cap(
+        cap_usd=Decimal("5.00")
+    )
+    assert rest_search_spend.current_spend_usd == Decimal("0.002000")

@@ -18,7 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
-from commerce_ai.adapters.cache.redis_store import RedisCacheStore
+from commerce_ai.adapters.cache.redis_store import RedisCacheStore, namespace_redis_key_prefix
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
 from commerce_ai.adapters.lock import (
@@ -38,7 +38,12 @@ from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.adapters.session.sqlalchemy_repo import SQLAlchemySessionRepository
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.errors import register_exception_handlers, scrub_error_text
-from commerce_ai.api.middleware import SlidingWindowRateLimiter, configure_middleware
+from commerce_ai.api.middleware import (
+    MIN_PRODUCTION_BETA_INVITE_CODE_LEN,
+    SlidingWindowRateLimiter,
+    configure_middleware,
+    has_sufficient_beta_code_entropy,
+)
 from commerce_ai.api.routes import router as api_router
 from commerce_ai.api.schemas import ErrorResponse
 from commerce_ai.api.session_tokens import SessionTokenSigner
@@ -61,6 +66,7 @@ from commerce_ai.domain.ports import (
     TelemetryTracer,
 )
 from commerce_ai.domain.resilience import CircuitBreakerRegistry
+from commerce_ai.domain.telemetry import derive_telemetry_hmac_key_from_settings
 
 logger = logging.getLogger(__name__)
 
@@ -472,8 +478,16 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 if isinstance(application.state.cache_store, RedisCacheStore)
                 else None
             )
+            rl_settings = settings.model_copy(
+                update={
+                    "rate_limit_key_prefix": namespace_redis_key_prefix(
+                        settings.rate_limit_key_prefix,
+                        settings.app_env,
+                    )
+                }
+            )
             upgraded_rate_limiter = await create_rate_limiter(
-                settings,
+                rl_settings,
                 redis_client=shared_redis_client,
             )
             application.state.rate_limiter = upgraded_rate_limiter
@@ -611,7 +625,23 @@ def create_app(
                 or "Invalid application configuration."
             )
             raise ValueError(f"Invalid application configuration: {safe_message}") from None
+    if resolved_settings.app_env == "production" and resolved_settings.beta_access_enabled:
+        raw_codes = (
+            resolved_settings.beta_invite_codes.get_secret_value()
+            if resolved_settings.beta_invite_codes is not None
+            else ""
+        )
+        strong_codes = [
+            part.strip() for part in raw_codes.split(",") if has_sufficient_beta_code_entropy(part)
+        ]
+        if not strong_codes:
+            raise ValueError(
+                "beta_invite_codes must contain at least one high-entropy invite code of at "
+                f"least {MIN_PRODUCTION_BETA_INVITE_CODE_LEN} characters in production"
+            )
+
     configure_logging(resolved_settings)
+    telemetry_hmac_key = derive_telemetry_hmac_key_from_settings(resolved_settings)
     resolved_circuit_breakers = (
         circuit_breakers
         if circuit_breakers is not None
@@ -658,7 +688,10 @@ def create_app(
     resolved_rate_limiter: RateLimiter = (
         rate_limiter
         if rate_limiter is not None
-        else SlidingWindowRateLimiter(limit_rpm=resolved_settings.rate_limit_rpm)
+        else SlidingWindowRateLimiter(
+            limit_rpm=resolved_settings.rate_limit_rpm,
+            hmac_key=telemetry_hmac_key,
+        )
     )
     rate_limiter_backend, rate_limiter_degraded = _describe_rate_limiter(resolved_rate_limiter)
 
@@ -668,7 +701,9 @@ def create_app(
         else SessionTokenSigner.from_settings(resolved_settings)
     )
     resolved_quota_store: DailyQuotaStore = (
-        daily_quota_store if daily_quota_store is not None else InMemoryDailyQuotaStore()
+        daily_quota_store
+        if daily_quota_store is not None
+        else InMemoryDailyQuotaStore(hmac_key=telemetry_hmac_key)
     )
     if spend_ledger is not None:
         resolved_spend_ledger: SpendLedger = spend_ledger

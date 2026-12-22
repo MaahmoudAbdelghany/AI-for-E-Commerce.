@@ -10,6 +10,11 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 _DERIVED_KEY_INFO: Final[bytes] = b"commerce-ai:telemetry-key:v1"
 _SESSION_HASH_PREFIX: Final[str] = "tel-sid:v1:"
+_QUOTA_SESSION_HASH_PREFIX: Final[str] = "tel-quota-sid:v1:"
+_CLIENT_IP_HASH_PREFIX: Final[str] = "tel-ip"
+_HMAC_TAG_PREFIX: Final[str] = "hmac:"
+_HEX32_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{32}\Z")
+_HEX_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{1,4}\Z")
 _SESSION_HASH_HEX_LEN: Final[int] = 32
 _EPHEMERAL_FALLBACK_KEY: Final[bytes] = secrets.token_bytes(32)
 
@@ -130,6 +135,206 @@ def pseudonymize_session_id_for_settings(
     """Pseudonymize ``session_id`` using ``settings`` (or ephemeral process key when absent)."""
     key = derive_telemetry_hmac_key_from_settings(settings)
     return pseudonymize_session_id(session_id, key=key)
+
+
+def _resolve_key_bytes(secret: SecretInput | bytes = None) -> bytes:
+    """Resolve explicit bytes/SecretStr/str secret or fall back to process ephemeral key."""
+    if isinstance(secret, (bytes, bytearray)):
+        raw = bytes(secret)
+        if not raw:
+            raise ValueError("HMAC secret must not be empty")
+        return raw
+    return derive_telemetry_hmac_key(secret, None)
+
+
+def _parse_ipv4_octets(text: str) -> tuple[int, int, int, int] | None:
+    parts = text.split(".")
+    if len(parts) != 4:
+        return None
+    octets: list[int] = []
+    for part in parts:
+        if not part or not part.isascii() or not part.isdigit():
+            return None
+        if len(part) > 1 and part.startswith("0"):
+            return None
+        val = int(part)
+        if val < 0 or val > 255:
+            return None
+        octets.append(val)
+    return (octets[0], octets[1], octets[2], octets[3])
+
+
+def _parse_ipv6_hextets(text: str) -> list[int] | None:
+    if ":" not in text or ":::" in text:
+        return None
+    zone_idx = text.find("%")
+    candidate = text[:zone_idx] if zone_idx != -1 else text
+    if not candidate:
+        return None
+
+    trailing_v4: list[int] = []
+    if "." in candidate:
+        last_colon = candidate.rfind(":")
+        if last_colon == -1:
+            return None
+        octets = _parse_ipv4_octets(candidate[last_colon + 1 :])
+        if octets is None:
+            return None
+        trailing_v4 = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]]
+        prefix_part = candidate[:last_colon]
+        candidate = f"{prefix_part}:" if prefix_part.endswith(":") else prefix_part
+
+    target_groups = 8 - len(trailing_v4)
+    if "::" in candidate:
+        halves = candidate.split("::")
+        if len(halves) != 2:
+            return None
+        left_raw = halves[0].split(":") if halves[0] else []
+        right_raw = halves[1].split(":") if halves[1] else []
+        if len(left_raw) + len(right_raw) >= target_groups:
+            return None
+        left_vals: list[int] = []
+        right_vals: list[int] = []
+        for grp in left_raw:
+            if _HEX_GROUP_RE.fullmatch(grp) is None:
+                return None
+            left_vals.append(int(grp, 16))
+        for grp in right_raw:
+            if _HEX_GROUP_RE.fullmatch(grp) is None:
+                return None
+            right_vals.append(int(grp, 16))
+        zeros = [0] * (target_groups - len(left_vals) - len(right_vals))
+        return left_vals + zeros + right_vals + trailing_v4
+
+    raw_groups = candidate.split(":")
+    if len(raw_groups) != target_groups:
+        return None
+    vals: list[int] = []
+    for grp in raw_groups:
+        if _HEX_GROUP_RE.fullmatch(grp) is None:
+            return None
+        vals.append(int(grp, 16))
+    return vals + trailing_v4
+
+
+def _format_ipv6_hextets(groups: list[int]) -> str:
+    best_start = -1
+    best_len = 0
+    cur_start = -1
+    cur_len = 0
+    for idx, val in enumerate(groups):
+        if val == 0:
+            if cur_start == -1:
+                cur_start = idx
+                cur_len = 1
+            else:
+                cur_len += 1
+            if cur_len > best_len:
+                best_start = cur_start
+                best_len = cur_len
+        else:
+            cur_start = -1
+            cur_len = 0
+    if best_len < 2:
+        return ":".join(f"{val:x}" for val in groups)
+    left = ":".join(f"{val:x}" for val in groups[:best_start])
+    right = ":".join(f"{val:x}" for val in groups[best_start + best_len :])
+    return f"{left}::{right}"
+
+
+def normalize_client_ip_bucket(ip: str) -> str:
+    """Canonicalize client IP strings, bucketing IPv6 addresses to their /64 network prefix.
+
+    - IPv4 addresses normalize to canonical dotted-quad form (e.g. ``203.0.113.42``).
+    - IPv4-mapped IPv6 addresses (e.g. ``::ffff:203.0.113.42``) normalize to their IPv4 address.
+    - Native IPv6 addresses normalize to their ``/64`` network prefix (e.g. ``2001:db8:1:2::/64``)
+      to prevent trivial ``/128`` quota and rate-limit evasion (F-85, #8 N-2).
+    - Empty or whitespace-only inputs normalize to ``"unknown"``.
+    """
+    cleaned = ip.strip()
+    if not cleaned:
+        return "unknown"
+    v4 = _parse_ipv4_octets(cleaned)
+    if v4 is not None:
+        return f"{v4[0]}.{v4[1]}.{v4[2]}.{v4[3]}"
+    v6 = _parse_ipv6_hextets(cleaned)
+    if v6 is not None:
+        if v6[:5] == [0, 0, 0, 0, 0] and v6[5] == 0xFFFF:
+            return f"{v6[6] >> 8}.{v6[6] & 0xFF}.{v6[7] >> 8}.{v6[7] & 0xFF}"
+        prefix_64 = [*v6[:4], 0, 0, 0, 0]
+        return f"{_format_ipv6_hextets(prefix_64)}/64"
+    return cleaned.lower()
+
+
+def hash_client_ip(
+    ip: str,
+    secret: SecretInput | bytes = None,
+    *,
+    namespace: str = "rl",
+    day_key: str | None = None,
+) -> str:
+    """Return a 32-hex domain-separated keyed HMAC digest for a normalized client IP bucket.
+
+    Always normalizes IPv6 addresses to ``/64`` first and NEVER uses unsalted SHA-256 (F-85).
+    """
+    bucket = normalize_client_ip_bucket(ip)
+    key = _resolve_key_bytes(secret)
+    ns = namespace.strip().lower() or "rl"
+    if day_key is not None and day_key.strip():
+        payload = f"{_CLIENT_IP_HASH_PREFIX}:{ns}:v1:{day_key.strip()}:{bucket}".encode()
+    else:
+        payload = f"{_CLIENT_IP_HASH_PREFIX}:{ns}:v1:{bucket}".encode()
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()[:_SESSION_HASH_HEX_LEN]
+
+
+def hash_client_ip_for_settings(
+    ip: str,
+    settings: object | None = None,
+    *,
+    namespace: str = "rl",
+    day_key: str | None = None,
+) -> str:
+    """Hash client IP using the telemetry HMAC key derived from ``settings``."""
+    key = derive_telemetry_hmac_key_from_settings(settings)
+    return hash_client_ip(ip, key, namespace=namespace, day_key=day_key)
+
+
+def hash_quota_session_id(
+    session_id: str,
+    secret: SecretInput | bytes = None,
+) -> str:
+    """Return a 32-hex domain-separated keyed HMAC digest for daily session quota keys."""
+    cleaned = session_id.strip()
+    if not cleaned:
+        raise ValueError("session_id must not be empty")
+    key = _resolve_key_bytes(secret)
+    payload = f"{_QUOTA_SESSION_HASH_PREFIX}{cleaned}".encode()
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()[:_SESSION_HASH_HEX_LEN]
+
+
+def hash_quota_session_id_for_settings(
+    session_id: str,
+    settings: object | None = None,
+) -> str:
+    """Hash quota session_id using the telemetry HMAC key derived from ``settings``."""
+    key = derive_telemetry_hmac_key_from_settings(settings)
+    return hash_quota_session_id(session_id, key)
+
+
+def tag_hmac_digest(digest: str) -> str:
+    """Wrap a validated 32-hex HMAC digest so adapters avoid double-hashing pre-hashed keys."""
+    if _HEX32_RE.fullmatch(digest) is None:
+        raise ValueError("digest must be a 32-character lowercase hex string")
+    return f"{_HMAC_TAG_PREFIX}{digest}"
+
+
+def unwrap_hmac_tag(identifier: str) -> str | None:
+    """Return inner 32-hex digest when identifier carries the internal ``hmac:`` tag."""
+    if identifier.startswith(_HMAC_TAG_PREFIX):
+        candidate = identifier[len(_HMAC_TAG_PREFIX) :]
+        if _HEX32_RE.fullmatch(candidate) is not None:
+            return candidate
+    return None
 
 
 def _inside_http_url(text: str, start: int) -> bool:

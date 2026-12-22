@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
 from commerce_ai.domain.errors import CacheStoreError
@@ -17,6 +19,17 @@ from commerce_ai.domain.telemetry import (
 )
 
 logger = logging.getLogger(__name__)
+
+FeedbackRecordStatus = Literal["recorded", "unchanged", "not_found"]
+_STORE_LOCKS: WeakKeyDictionary[object, asyncio.Lock] = WeakKeyDictionary()
+
+
+def _get_store_lock(store: object) -> asyncio.Lock:
+    lock = _STORE_LOCKS.get(store)
+    if lock is None:
+        lock = asyncio.Lock()
+        _STORE_LOCKS[store] = lock
+    return lock
 
 
 def hash_session_id(
@@ -77,25 +90,46 @@ async def bind_request_to_session(
     key_prefix: str = "commerce_ai:feedback",
     settings: AppSettings | None = None,
 ) -> bool:
-    """Bind request_id to session_hash with first-writer-wins ownership protection.
+    """Atomically bind request_id to session_hash with first-writer-wins ownership protection.
 
-    Returns True when owned/bound by this session, or False if another session already owns it.
+    Uses atomic ``set_if_absent`` (Redis ``SET ... NX EX``) when supported by ``store``,
+    falling back to a per-store asyncio lock for in-memory stores so concurrent races can
+    never overwrite the first owner (F-21).
     """
     session_hash = hash_session_id(session_id, settings=settings)
     key = build_feedback_binding_key(request_id, key_prefix=key_prefix)
-
-    existing_raw = await store.get(key)
-    if existing_raw is not None:
-        existing = _parse_binding_record(existing_raw)
-        if existing is not None:
-            return bool(existing["session_hash"] == session_hash)
-
     payload = json.dumps(
         {"session_hash": session_hash, "rating": None},
         separators=(",", ":"),
     )
-    await store.set(key, payload, ttl_seconds)
-    return True
+
+    set_if_absent = getattr(store, "set_if_absent", None)
+    if callable(set_if_absent):
+        created = bool(await set_if_absent(key, payload, ttl_seconds))
+        if created:
+            return True
+        existing_raw = await store.get(key)
+        if existing_raw is None:
+            # Key expired between NX check and read; retry atomic claim once.
+            if bool(await set_if_absent(key, payload, ttl_seconds)):
+                return True
+            existing_raw = await store.get(key)
+        if existing_raw is not None:
+            existing = _parse_binding_record(existing_raw)
+            if existing is not None:
+                return bool(existing["session_hash"] == session_hash)
+        # Corrupt or non-JSON stale value: overwrite safely.
+        await store.set(key, payload, ttl_seconds)
+        return True
+
+    async with _get_store_lock(store):
+        existing_raw = await store.get(key)
+        if existing_raw is not None:
+            existing = _parse_binding_record(existing_raw)
+            if existing is not None:
+                return bool(existing["session_hash"] == session_hash)
+        await store.set(key, payload, ttl_seconds)
+        return True
 
 
 async def safe_bind_request_to_session(
@@ -105,7 +139,7 @@ async def safe_bind_request_to_session(
     session_id: str,
     settings: AppSettings,
 ) -> bool:
-    """Best-effort feedback binding write for chat endpoints; never fails a chat turn."""
+    """Best-effort feedback binding write for chat/search endpoints; never fails a turn."""
     if store is None:
         return False
     try:
@@ -133,6 +167,46 @@ async def safe_bind_request_to_session(
         return False
 
 
+async def record_session_feedback_with_status(
+    *,
+    store: CacheStore,
+    request_id: str,
+    session_id: str,
+    rating: FeedbackRating,
+    ttl_seconds: int,
+    key_prefix: str = "commerce_ai:feedback",
+    settings: AppSettings | None = None,
+) -> FeedbackRecordStatus:
+    """Update feedback rating for an owned request_id, deduplicating identical repeat votes (F-20).
+
+    Returns:
+    - ``"recorded"`` when the rating was newly set or changed (caller emits telemetry/logs).
+    - ``"unchanged"`` when the same ``(session_hash, request_id, rating)`` was already recorded.
+    - ``"not_found"`` when the binding is missing, expired, corrupt, or owned by another session.
+
+    Raises CacheStoreError when the backing store fails so callers can return 503.
+    """
+    session_hash = hash_session_id(session_id, settings=settings)
+    key = build_feedback_binding_key(request_id, key_prefix=key_prefix)
+
+    async with _get_store_lock(store):
+        raw = await store.get(key)
+        if raw is None:
+            return "not_found"
+        existing = _parse_binding_record(raw)
+        if existing is None or existing["session_hash"] != session_hash:
+            return "not_found"
+        if existing.get("rating") == rating.value:
+            return "unchanged"
+
+        updated_payload = json.dumps(
+            {"session_hash": session_hash, "rating": rating.value},
+            separators=(",", ":"),
+        )
+        await store.set(key, updated_payload, ttl_seconds)
+        return "recorded"
+
+
 async def record_session_feedback(
     *,
     store: CacheStore,
@@ -147,19 +221,13 @@ async def record_session_feedback(
 
     Raises CacheStoreError when the backing store fails so callers can return 503.
     """
-    session_hash = hash_session_id(session_id, settings=settings)
-    key = build_feedback_binding_key(request_id, key_prefix=key_prefix)
-
-    raw = await store.get(key)
-    if raw is None:
-        return False
-    existing = _parse_binding_record(raw)
-    if existing is None or existing["session_hash"] != session_hash:
-        return False
-
-    updated_payload = json.dumps(
-        {"session_hash": session_hash, "rating": rating.value},
-        separators=(",", ":"),
+    outcome = await record_session_feedback_with_status(
+        store=store,
+        request_id=request_id,
+        session_id=session_id,
+        rating=rating,
+        ttl_seconds=ttl_seconds,
+        key_prefix=key_prefix,
+        settings=settings,
     )
-    await store.set(key, updated_payload, ttl_seconds)
-    return True
+    return outcome != "not_found"

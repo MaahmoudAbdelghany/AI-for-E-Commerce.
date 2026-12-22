@@ -1,8 +1,10 @@
 """Versioned FastAPI REST routes for chat, zero-LLM search, markets, and health."""
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
@@ -39,7 +41,7 @@ from commerce_ai.api.dependencies import (
 from commerce_ai.api.errors import _resolve_error_language, scrub_error_text
 from commerce_ai.api.feedback import (
     hash_session_id,
-    record_session_feedback,
+    record_session_feedback_with_status,
     safe_bind_request_to_session,
 )
 from commerce_ai.api.middleware import extract_client_ip
@@ -57,7 +59,11 @@ from commerce_ai.api.schemas import (
     SearchResponse,
 )
 from commerce_ai.api.session_tokens import SessionTokenSigner
-from commerce_ai.api.sse import stream_chat_turn_sse
+from commerce_ai.api.sse import (
+    _BACKGROUND_STREAM_TASKS,
+    DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
+    stream_chat_turn_sse,
+)
 from commerce_ai.api.turn_logging import (
     emit_chat_turn_completed_log,
     emit_feedback_recorded_log,
@@ -66,8 +72,14 @@ from commerce_ai.api.turn_logging import (
 from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError, SessionStoreError
+from commerce_ai.domain.errors import (
+    CacheStoreError,
+    CatalogProviderError,
+    LLMProviderError,
+    SessionStoreError,
+)
 from commerce_ai.domain.models import (
+    CatalogSearchResult,
     CatalogSourceMode,
     ChatTurnResult,
     CostBreakdown,
@@ -94,9 +106,15 @@ from commerce_ai.domain.resilience import (
     bind_deadline_budget,
     reset_deadline_budget,
 )
+from commerce_ai.domain.telemetry import (
+    hash_client_ip_for_settings,
+    hash_quota_session_id_for_settings,
+    tag_hmac_digest,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_SPEND_RECORD_SHIELD_TIMEOUT_SECONDS = 1.5
 
 _MARKET_DISPLAY_METADATA: dict[CountryCode, dict[str, str]] = {
     CountryCode.EG: {
@@ -226,6 +244,63 @@ def _daily_quota_exceeded_response(
     )
 
 
+def _get_optional_session_signer(request: Request) -> SessionTokenSigner | None:
+    """Return SessionTokenSigner on app.state when present without raising on stub scopes."""
+    app = request.scope.get("app")
+    app_state = getattr(app, "state", None)
+    signer = getattr(app_state, "session_signer", None)
+    return signer if isinstance(signer, SessionTokenSigner) else None
+
+
+def _get_optional_feedback_store_safe(request: Request) -> CacheStore | None:
+    """Safely resolve feedback store even when synthetic test Request omits app in scope."""
+    if request.scope.get("app") is None:
+        return None
+    return get_optional_feedback_store(request)
+
+
+def _current_utc_day_key() -> str:
+    return datetime.now(UTC).strftime("%Y%m%d")
+
+
+def _hashed_ip_quota_key(client_ip: str, settings: AppSettings) -> str:
+    digest = hash_client_ip_for_settings(
+        client_ip,
+        settings,
+        namespace="quota_ip",
+        day_key=_current_utc_day_key(),
+    )
+    return tag_hmac_digest(digest)
+
+
+def _hashed_session_quota_key(session_id: str, settings: AppSettings) -> str:
+    digest = hash_quota_session_id_for_settings(session_id, settings)
+    return tag_hmac_digest(digest)
+
+
+def _consume_detached_task_exception(
+    task: asyncio.Task[Any],
+    *,
+    label: str,
+    request_id: str,
+    settings: AppSettings,
+) -> None:
+    """Consume exceptions on detached tasks after caller disconnect to prevent warnings."""
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning(
+            "Detached %s task finished with error after disconnect (request_id=%s): %s",
+            label,
+            request_id,
+            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _AuthorizedChatGate:
     session_id: str
@@ -266,23 +341,10 @@ async def _authorize_chat_turn(
     else:
         session_id, signed_token = session_signer.mint()
 
-    client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
-    ip_quota = await daily_quota_store.check_and_increment(
-        "ip",
-        client_ip,
-        limit=settings.daily_ip_quota,
-    )
-    if not ip_quota.allowed:
-        return _daily_quota_exceeded_response(
-            scope="ip",
-            language=error_language,
-            retry_after_seconds=ip_quota.retry_after_seconds,
-            request_id=request_id,
-        )
-
+    # F-24 & F-85: Check daily session quota BEFORE incrementing IP quota using keyed HMAC keys.
     session_quota = await daily_quota_store.check_and_increment(
         "session",
-        session_id,
+        _hashed_session_quota_key(session_id, settings),
         limit=settings.daily_session_quota,
     )
     if not session_quota.allowed:
@@ -290,6 +352,20 @@ async def _authorize_chat_turn(
             scope="session",
             language=error_language,
             retry_after_seconds=session_quota.retry_after_seconds,
+            request_id=request_id,
+        )
+
+    client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
+    ip_quota = await daily_quota_store.check_and_increment(
+        "ip",
+        _hashed_ip_quota_key(client_ip, settings),
+        limit=settings.daily_ip_quota,
+    )
+    if not ip_quota.allowed:
+        return _daily_quota_exceeded_response(
+            scope="ip",
+            language=error_language,
+            retry_after_seconds=ip_quota.retry_after_seconds,
             request_id=request_id,
         )
 
@@ -327,22 +403,84 @@ async def _safe_record_spend(
     source: Literal["chat", "chat_stream", "search"],
     settings: AppSettings,
 ) -> None:
-    """Record positive USD spend best-effort; never raise HTTP 500 on metering errors (INV-08)."""
+    """Record positive USD spend shielded against cancellation with a short timeout (F-104)."""
     if amount_usd <= Decimal("0"):
         return
-    try:
-        await spend_ledger.record_spend(amount_usd)
+
+    async def _write_spend() -> None:
+        await asyncio.wait_for(
+            spend_ledger.record_spend(amount_usd),
+            timeout=_SPEND_RECORD_SHIELD_TIMEOUT_SECONDS,
+        )
         emit_spend_recorded_log(
             request_id=request_id,
             cost_usd=amount_usd,
             source=source,
         )
+
+    write_task = asyncio.create_task(_write_spend())
+    _BACKGROUND_STREAM_TASKS.add(write_task)
+    write_task.add_done_callback(_BACKGROUND_STREAM_TASKS.discard)
+    try:
+        await asyncio.shield(write_task)
+    except asyncio.CancelledError:
+        write_task.add_done_callback(
+            lambda t: _consume_detached_task_exception(
+                t,
+                label=f"{source}_spend",
+                request_id=request_id,
+                settings=settings,
+            )
+        )
+        raise
     except Exception as exc:
         logger.warning(
             "Spend ledger record_spend failed cleanly (source=%s, request_id=%s): %s",
             source,
             request_id,
             scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+        )
+
+
+async def _record_error_spend_from_exception(
+    exc: BaseException,
+    *,
+    settings: AppSettings,
+    spend_ledger: SpendLedger,
+    request_id: str,
+    source: Literal["chat", "chat_stream", "search"],
+) -> None:
+    """Meter partial LLM/Serper spend carried by provider exceptions on aborted turns (F-104)."""
+    if isinstance(exc, LLMProviderError):
+        usages = exc.all_usages()
+        if usages:
+            cost = calculate_turn_cost(
+                usages,
+                catalog_called=False,
+                catalog_source_mode=None,
+                catalog_cache_hit=False,
+                serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+            )
+            await _safe_record_spend(
+                spend_ledger=spend_ledger,
+                amount_usd=cost.total_cost_usd,
+                request_id=request_id,
+                source=source,
+                settings=settings,
+            )
+    elif isinstance(exc, CatalogProviderError) and exc.billable_credits > 0:
+        cost = calculate_search_cost(
+            source_mode=CatalogSourceMode.LIVE,
+            cache_hit=False,
+            serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+            catalog_credits=exc.billable_credits,
+        )
+        await _safe_record_spend(
+            spend_ledger=spend_ledger,
+            amount_usd=cost.total_cost_usd,
+            request_id=request_id,
+            source=source,
+            settings=settings,
         )
 
 
@@ -465,29 +603,89 @@ async def chat_turn(
     if isinstance(gate, JSONResponse):
         return gate
 
-    turn_result = await workflow.run_turn(
-        message=payload.message,
-        session_id=gate.session_id,
-        default_country=payload.country,
-        store_override=payload.store,
-        max_budget_override=payload.max_budget,
-        language_hint=payload.language,
-        request_id=request_id,
-        spend_cap_mode=gate.spend_cap_mode,
-        spend_cap_reason=gate.spend_cap_reason,
-    )
+    feedback_store = get_optional_feedback_store(request)
+    circuit_breakers = get_optional_circuit_breakers(request)
 
-    await _finalize_chat_turn(
-        turn_result,
-        endpoint="chat",
-        session_id=gate.session_id,
-        request_id=request_id,
-        default_country=payload.country,
-        settings=settings,
-        spend_ledger=spend_ledger,
-        feedback_store=get_optional_feedback_store(request),
-        circuit_breakers=get_optional_circuit_breakers(request),
-    )
+    async def _run_and_finalize_chat() -> ChatTurnResult:
+        turn_res: ChatTurnResult | None = None
+        finalized = False
+        try:
+            turn_res = await workflow.run_turn(
+                message=payload.message,
+                session_id=gate.session_id,
+                default_country=payload.country,
+                store_override=payload.store,
+                max_budget_override=payload.max_budget,
+                language_hint=payload.language,
+                request_id=request_id,
+                spend_cap_mode=gate.spend_cap_mode,
+                spend_cap_reason=gate.spend_cap_reason,
+            )
+            await _finalize_chat_turn(
+                turn_res,
+                endpoint="chat",
+                session_id=gate.session_id,
+                request_id=request_id,
+                default_country=payload.country,
+                settings=settings,
+                spend_ledger=spend_ledger,
+                feedback_store=feedback_store,
+                circuit_breakers=circuit_breakers,
+            )
+            finalized = True
+            return turn_res
+        except Exception as exc:
+            if not finalized:
+                await _record_error_spend_from_exception(
+                    exc,
+                    settings=settings,
+                    spend_ledger=spend_ledger,
+                    request_id=request_id,
+                    source="chat",
+                )
+            raise
+        finally:
+            if turn_res is not None and not finalized:
+                try:
+                    await asyncio.shield(
+                        asyncio.wait_for(
+                            _finalize_chat_turn(
+                                turn_res,
+                                endpoint="chat",
+                                session_id=gate.session_id,
+                                request_id=request_id,
+                                default_country=payload.country,
+                                settings=settings,
+                                spend_ledger=spend_ledger,
+                                feedback_store=feedback_store,
+                                circuit_breakers=circuit_breakers,
+                            ),
+                            timeout=_SPEND_RECORD_SHIELD_TIMEOUT_SECONDS + 0.5,
+                        )
+                    )
+                except Exception as fin_exc:
+                    logger.warning(
+                        "Shielded REST chat finalize failed cleanly (request_id=%s): %s",
+                        request_id,
+                        scrub_error_text(f"{type(fin_exc).__name__}: {fin_exc}", settings=settings),
+                    )
+
+    # F-104: Shield bounded turn execution so client disconnect never drops LLM/Serper spend.
+    turn_task = asyncio.create_task(_run_and_finalize_chat())
+    _BACKGROUND_STREAM_TASKS.add(turn_task)
+    turn_task.add_done_callback(_BACKGROUND_STREAM_TASKS.discard)
+    try:
+        turn_result = await asyncio.shield(turn_task)
+    except asyncio.CancelledError:
+        turn_task.add_done_callback(
+            lambda t: _consume_detached_task_exception(
+                t,
+                label="chat_turn",
+                request_id=request_id,
+                settings=settings,
+            )
+        )
+        raise
 
     response.headers["X-Session-Token"] = gate.signed_token
     response.headers["Cache-Control"] = "no-store"
@@ -563,6 +761,20 @@ async def chat_turn_stream(
             circuit_breakers=circuit_breakers,
         )
 
+    async def _record_stream_error_spend(exc: BaseException) -> None:
+        await _record_error_spend_from_exception(
+            exc,
+            settings=settings,
+            spend_ledger=spend_ledger,
+            request_id=request_id,
+            source="chat_stream",
+        )
+
+    heartbeat_interval = getattr(
+        request.app.state,
+        "_sse_heartbeat_interval_seconds",
+        DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
+    )
     stream_iter = stream_chat_turn_sse(
         payload=payload,
         session_id=gate.session_id,
@@ -572,6 +784,8 @@ async def chat_turn_stream(
         settings=settings,
         workflow=workflow,
         finalize_turn_fn=_finalize_once,
+        record_error_spend_fn=_record_stream_error_spend,
+        heartbeat_interval_seconds=heartbeat_interval,
     )
     return StreamingResponse(
         stream_iter,
@@ -656,7 +870,7 @@ async def direct_search(
         client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
         ip_quota = await daily_quota_store.check_and_increment(
             "ip",
-            client_ip,
+            _hashed_ip_quota_key(client_ip, settings),
             limit=settings.daily_ip_quota,
         )
         if not ip_quota.allowed:
@@ -695,6 +909,7 @@ async def direct_search(
             else:
                 spend_cap_mode = spend_check.spend_cap_active
 
+        search_cost: CostBreakdown
         if spend_cap_mode:
             cached_result = (
                 await catalog_provider.get_cached_offers(intent)
@@ -716,25 +931,66 @@ async def direct_search(
                     extra_headers={"X-Degraded-Mode": "spend_cap"},
                 )
             catalog_result = cached_result
+            search_cost = calculate_search_cost(
+                source_mode=catalog_result.source_mode,
+                cache_hit=catalog_result.cache_hit,
+                serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+                catalog_credits=catalog_result.billable_credits,
+            )
             response.headers["X-Degraded-Mode"] = "spend_cap"
         else:
+            # F-104: Shield in-flight catalog fetch & spend metering so client disconnect never
+            # discards Serper credits.
+            async def _fetch_and_meter_search() -> tuple[CatalogSearchResult, CostBreakdown]:
+                try:
+                    fetched = await catalog_provider.search_offers(intent)
+                except CatalogProviderError as exc:
+                    if exc.billable_credits > 0:
+                        failed_search_cost = calculate_search_cost(
+                            source_mode=CatalogSourceMode.LIVE,
+                            cache_hit=False,
+                            serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+                            catalog_credits=exc.billable_credits,
+                        )
+                        await _safe_record_spend(
+                            spend_ledger=spend_ledger,
+                            amount_usd=failed_search_cost.total_cost_usd,
+                            request_id=request_id,
+                            source="search",
+                            settings=settings,
+                        )
+                    raise
+                computed_cost = calculate_search_cost(
+                    source_mode=fetched.source_mode,
+                    cache_hit=fetched.cache_hit,
+                    serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+                    catalog_credits=fetched.billable_credits,
+                )
+                await _safe_record_spend(
+                    spend_ledger=spend_ledger,
+                    amount_usd=computed_cost.total_cost_usd,
+                    request_id=request_id,
+                    source="search",
+                    settings=settings,
+                )
+                return fetched, computed_cost
+
+            search_task = asyncio.create_task(_fetch_and_meter_search())
+            _BACKGROUND_STREAM_TASKS.add(search_task)
+            search_task.add_done_callback(_BACKGROUND_STREAM_TASKS.discard)
             try:
-                catalog_result = await catalog_provider.search_offers(intent)
-            except CatalogProviderError as exc:
-                if exc.billable_credits > 0:
-                    failed_search_cost = calculate_search_cost(
-                        source_mode=CatalogSourceMode.LIVE,
-                        cache_hit=False,
-                        serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
-                        catalog_credits=exc.billable_credits,
-                    )
-                    await _safe_record_spend(
-                        spend_ledger=spend_ledger,
-                        amount_usd=failed_search_cost.total_cost_usd,
+                catalog_result, search_cost = await asyncio.shield(search_task)
+            except asyncio.CancelledError:
+                search_task.add_done_callback(
+                    lambda t: _consume_detached_task_exception(
+                        t,
+                        label="direct_search",
                         request_id=request_id,
-                        source="search",
                         settings=settings,
                     )
+                )
+                raise
+            except CatalogProviderError as exc:
                 safe_reason = scrub_error_text(exc.reason or str(exc), settings=settings)
                 logger.warning(
                     "Direct search catalog provider unavailable (provider=%s, request_id=%s): %s",
@@ -759,19 +1015,19 @@ async def direct_search(
             config=settings.scoring,
         )
         latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
-        search_cost = calculate_search_cost(
-            source_mode=catalog_result.source_mode,
-            cache_hit=catalog_result.cache_hit,
-            serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
-            catalog_credits=catalog_result.billable_credits,
-        )
-        await _safe_record_spend(
-            spend_ledger=spend_ledger,
-            amount_usd=search_cost.total_cost_usd,
-            request_id=request_id,
-            source="search",
-            settings=settings,
-        )
+
+        # F-89: Bind Direct Search request_id to authenticated session for thumbs feedback parity.
+        raw_session_token = request.headers.get("x-session-token")
+        if raw_session_token is not None:
+            signer = _get_optional_session_signer(request)
+            verified_search_sid = signer.verify(raw_session_token) if signer is not None else None
+            if verified_search_sid is not None:
+                await safe_bind_request_to_session(
+                    store=_get_optional_feedback_store_safe(request),
+                    request_id=request_id,
+                    session_id=verified_search_sid,
+                    settings=settings,
+                )
 
         search_trace = SearchTraceRecord(
             request_id=request_id,
@@ -841,7 +1097,7 @@ async def submit_feedback(
         )
 
     try:
-        recorded = await record_session_feedback(
+        outcome = await record_session_feedback_with_status(
             store=feedback_store,
             request_id=payload.request_id,
             session_id=verified_sid,
@@ -868,7 +1124,7 @@ async def submit_feedback(
             request_id=request_id,
         )
 
-    if not recorded:
+    if outcome == "not_found":
         not_found_msg = (
             "تعذّر العثور على الرد المطلوب لتقييمه."
             if error_language == "ar"
@@ -880,6 +1136,14 @@ async def submit_feedback(
             message=not_found_msg,
             retriable=False,
             request_id=request_id,
+        )
+
+    # F-20: Deduplicate repeated identical votes without re-emitting Langfuse/CloudWatch counters.
+    if outcome == "unchanged":
+        return FeedbackResponse(
+            request_id=payload.request_id,
+            rating=payload.rating,
+            status="recorded",
         )
 
     session_hash = hash_session_id(verified_sid, settings=settings)

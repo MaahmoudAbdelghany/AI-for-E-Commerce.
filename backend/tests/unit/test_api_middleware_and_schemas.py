@@ -770,6 +770,8 @@ def test_sse_framing_schemas_and_rate_limit_path_coverage() -> None:
     assert "/api/v1/chat" in DEFAULT_RATE_LIMITED_PATHS
     assert "/api/v1/chat/stream" in DEFAULT_RATE_LIMITED_PATHS
     assert "/api/v1/search" in DEFAULT_RATE_LIMITED_PATHS
+    assert "/api/v1/feedback" in DEFAULT_RATE_LIMITED_PATHS
+    assert "/api/v1/session" in DEFAULT_RATE_LIMITED_PATHS
 
     intent_evt = StreamIntentEvent(
         action="search",  # type: ignore[arg-type]
@@ -863,3 +865,250 @@ async def test_f22_f67_resolve_error_language_slice_and_http_500_structured_json
     assert "supersecret" not in evt["reason"]
     assert "boomtoken888" not in evt["reason"]
     assert "Traceback" not in evt["reason"]
+
+
+async def test_f21_f81_request_id_64_char_cap_and_debug_health_probe_logs() -> None:
+    """F-21 / F-81 — X-Request-ID max 64 chars + health probes logged at DEBUG, not INFO."""
+    from commerce_ai.adapters.observability.logging import configure_logging
+
+    settings = _make_settings(rate_limit_rpm=0, log_json=True, log_level="DEBUG")
+    app = _build_middleware_probe_app(settings)
+
+    @app.get("/livez")
+    async def _livez() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    async def _readyz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            ok_64 = "a" * 64
+            res_64 = await client.post("/api/v1/search", headers={"X-Request-ID": ok_64})
+            assert res_64.status_code == 200
+            assert res_64.headers["X-Request-ID"] == ok_64
+
+            for bad_id in ("a" * 65, ".leading-dot", "-leading-dash", ":leading-colon"):
+                res_bad = await client.post("/api/v1/search", headers={"X-Request-ID": bad_id})
+                assert res_bad.status_code == 200
+                generated = res_bad.headers["X-Request-ID"]
+                assert generated != bad_id
+                assert uuid.UUID(generated).version == 4
+
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get("/livez")).status_code == 200
+            assert (await client.get("/readyz")).status_code == 200
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    events = [
+        json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+    ]
+    http_events = [e for e in events if e.get("event") == "http_request_completed"]
+    by_path = {e["path"]: e["level"] for e in http_events}
+    assert by_path["/health"] == "debug"
+    assert by_path["/livez"] == "debug"
+    assert by_path["/readyz"] == "debug"
+    assert by_path["/api/v1/search"] == "info"
+
+
+async def test_f98_backend_beta_access_middleware_invite_code_cookie_expiry_and_prod() -> None:
+    """F-98 (#40/#46) — Enforce invite code & expiring signed cookie on /api/v1/*."""
+    import hashlib
+
+    from commerce_ai.api.middleware import (
+        BETA_ACCESS_COOKIE_NAME,
+        BETA_ACCESS_MAX_AGE_SECONDS,
+        BetaAccessMiddleware,
+        sign_beta_access_token,
+        verify_beta_access_token,
+    )
+
+    secret_a = SecretStr("beta-gate-signing-secret-active-32b!!")
+    secret_b = SecretStr("beta-gate-signing-secret-prev-32byt!!")
+    invite_code = "Beta-Invite-Code-2026-Alpha!"
+    second_code = "Beta-Invite-Code-2026-Bravo!"
+
+    now = [1_750_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    beta_settings = _make_settings(
+        rate_limit_rpm=0,
+        beta_access_enabled=True,
+        beta_invite_codes=SecretStr(f"{invite_code}, {second_code}"),
+        session_signing_secret=secret_a,
+        session_signing_previous_secret=secret_b,
+    )
+
+    # Verify token format interoperability + keyed HMAC fingerprint + server-side expiry.
+    token_now = sign_beta_access_token(invite_code, signing_secret=secret_a, clock=_clock)
+    parts = token_now.split(".")
+    assert len(parts) == 4
+    assert parts[0] == "v1"
+    assert len(parts[1]) == 16
+    assert parts[1] != hashlib.sha256(invite_code.encode()).hexdigest()[:16]
+    assert len(parts[3]) == 64
+
+    assert verify_beta_access_token(
+        token_now,
+        invite_codes=beta_settings.beta_invite_codes,
+        signing_secret=secret_a,
+        now=now[0],
+    )
+    # Expired (>= 7d) and future-skew (> 300s) rejected server-side.
+    assert not verify_beta_access_token(
+        token_now,
+        invite_codes=beta_settings.beta_invite_codes,
+        signing_secret=secret_a,
+        now=now[0] + BETA_ACCESS_MAX_AGE_SECONDS,
+    )
+    assert not verify_beta_access_token(
+        token_now,
+        invite_codes=beta_settings.beta_invite_codes,
+        signing_secret=secret_a,
+        now=now[0] - 400.0,
+    )
+    # Previous key rotation works; revoked code fails.
+    token_prev = sign_beta_access_token(second_code, signing_secret=secret_b, clock=_clock)
+    assert verify_beta_access_token(
+        token_prev,
+        invite_codes=beta_settings.beta_invite_codes,
+        signing_secret=secret_a,
+        previous_signing_secret=secret_b,
+        now=now[0],
+    )
+    assert not verify_beta_access_token(
+        token_prev,
+        invite_codes=SecretStr(invite_code),
+        signing_secret=secret_a,
+        previous_signing_secret=secret_b,
+        now=now[0],
+    )
+
+    # Full FastAPI middleware check: 403 before route/quota/LLM/Serper; /livez /readyz /health 200.
+    route_hits = 0
+    probe_app = FastAPI()
+    probe_app.state.settings = beta_settings
+    probe_app.add_middleware(BetaAccessMiddleware, settings=beta_settings, clock=_clock)
+
+    @probe_app.get("/livez")
+    async def _livez() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @probe_app.get("/readyz")
+    async def _readyz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @probe_app.get("/health")
+    async def _health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @probe_app.post("/api/v1/search")
+    async def _search() -> dict[str, str]:
+        nonlocal route_hits
+        route_hits += 1
+        return {"ok": "search"}
+
+    @probe_app.get("/api/v1/markets")
+    async def _markets() -> dict[str, str]:
+        nonlocal route_hits
+        route_hits += 1
+        return {"ok": "markets"}
+
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=probe_app),
+        base_url="http://test",
+    ) as client:
+        # Probes stay open.
+        for probe_path in ("/livez", "/readyz", "/health"):
+            assert (await client.get(probe_path)).status_code == 200
+
+        # Unauthenticated /api/v1/* returns 403 beta_invite_required without hitting route.
+        r_no_auth = await client.post("/api/v1/search", json={"query": "Anker"})
+        assert r_no_auth.status_code == 403
+        assert r_no_auth.headers["cache-control"] == "no-store"
+        body = r_no_auth.json()
+        assert body["code"] == "beta_invite_required"
+        assert body["error_code"] == "beta_invite_required"
+        assert route_hits == 0
+
+        r_bad_code = await client.get(
+            "/api/v1/markets",
+            headers={"X-Beta-Invite-Code": "wrong-invite-code-value"},
+        )
+        assert r_bad_code.status_code == 403
+        assert route_hits == 0
+
+        # Valid X-Beta-Invite-Code passes.
+        r_ok_header = await client.post(
+            "/api/v1/search",
+            json={"query": "Anker"},
+            headers={"X-Beta-Invite-Code": invite_code},
+        )
+        assert r_ok_header.status_code == 200
+        assert route_hits == 1
+
+        # Valid signed commerce_ai_beta_access cookie passes; expired cookie gets 403.
+        r_ok_cookie = await client.get(
+            "/api/v1/markets",
+            headers={"Cookie": f"{BETA_ACCESS_COOKIE_NAME}={token_now}"},
+        )
+        assert r_ok_cookie.status_code == 200
+        assert route_hits == 2
+
+        now[0] += BETA_ACCESS_MAX_AGE_SECONDS + 10.0
+        r_expired_cookie = await client.get(
+            "/api/v1/markets",
+            headers={"Cookie": f"{BETA_ACCESS_COOKIE_NAME}={token_now}"},
+        )
+        assert r_expired_cookie.status_code == 403
+        assert route_hits == 2
+
+    # Production enforces >= 16-char high-entropy invite codes at create_app() boot.
+    weak_prod = AppSettings(
+        _env_file=None,
+        app_env="production",
+        catalog_mode="serper",
+        llm_mode="live",
+        observability_mode="noop",
+        serper_api_key=SecretStr("prod-serper-test-key"),
+        groq_api_key=SecretStr("prod-groq-test-key"),
+        session_signing_secret=secret_a,
+        database_url="postgresql+asyncpg://commerce:pg@db.internal:5432/commerce_ai",
+        redis_url="redis://:pass@redis.internal:6379/0",
+        cors_allowed_origins=["https://shop.example.com"],
+        beta_access_enabled=True,
+        beta_invite_codes=SecretStr("short123, aaaaaaaaaaaaaaaa"),
+    )
+    with pytest.raises(ValueError, match="beta_invite_codes"):
+        create_app(weak_prod, catalog_provider=SeedCatalogProvider(), llm_client=FakeLLMClient())
+
+    strong_prod = weak_prod.model_copy(update={"beta_invite_codes": SecretStr(invite_code)})
+    prod_app = create_app(
+        strong_prod,
+        catalog_provider=SeedCatalogProvider(),
+        llm_client=FakeLLMClient(),
+    )
+    async with httpx.AsyncClient(
+        transport=ASGITransport(app=prod_app),
+        base_url="http://test",
+    ) as prod_client:
+        assert (await prod_client.get("/api/v1/markets")).status_code == 403
+        assert (
+            await prod_client.get(
+                "/api/v1/markets",
+                headers={"X-Beta-Invite-Code": invite_code},
+            )
+        ).status_code == 200

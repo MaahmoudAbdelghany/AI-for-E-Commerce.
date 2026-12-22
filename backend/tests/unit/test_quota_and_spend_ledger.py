@@ -70,13 +70,15 @@ async def test_daily_quota_stores_enforce_limits_ttl_and_utc_midnight_rollover()
     assert rolled.allowed is True
     assert rolled.current_count == 1
 
-    # RedisDailyQuotaStore backed by fakeredis with exact TTL check
+    # RedisDailyQuotaStore backed by fakeredis with exact TTL check and F-85 HMAC keys
     fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     redis_clock = _FakeClock(datetime(2026, 12, 10, 23, 55, 0, tzinfo=UTC))  # 300s until midnight
+    hmac_secret = b"unit-quota-hmac-secret-key-32-bytes!!"
     redis_store = RedisDailyQuotaStore(
         client=fake_redis,
         key_prefix="test:quota",
         clock=redis_clock,
+        hmac_key=hmac_secret,
     )
     assert isinstance(redis_store, DailyQuotaStore)
 
@@ -87,7 +89,19 @@ async def test_daily_quota_stores_enforce_limits_ttl_and_utc_midnight_rollover()
             assert ok.current_count == idx + 1
             assert ok.retry_after_seconds == 300
 
-        ttl = await fake_redis.ttl("test:quota:ip:20261210:198.51.100.5")
+        from commerce_ai.domain.telemetry import hash_client_ip
+
+        expected_ip_hash = hash_client_ip(
+            "198.51.100.5",
+            hmac_secret,
+            namespace="quota_ip",
+            day_key="20261210",
+        )
+        all_keys = await fake_redis.keys("*")
+        assert all_keys == [f"test:quota:ip:20261210:{expected_ip_hash}"]
+        assert all("198.51.100.5" not in key for key in all_keys)
+
+        ttl = await fake_redis.ttl(f"test:quota:ip:20261210:{expected_ip_hash}")
         assert 0 < ttl <= 300
 
         denied = await redis_store.check_and_increment("ip", "198.51.100.5", limit=3)
@@ -511,3 +525,93 @@ def test_hexagonal_boundary_zero_redis_imports_in_domain_agent_api() -> None:
                 assert mod != "redis" and not mod.startswith("redis."), (
                     f"Forbidden redis import {mod!r} found in {pkg}/{file_path.name}"
                 )
+
+
+async def test_f85_hmac_ip_ipv6_64_session_quota_keys_and_env_prefix() -> None:
+    """F-85 / F-73 — Keyed HMAC (never unsalted SHA-256), IPv6 /64 bucketing, and app_env prefix."""
+    import hashlib
+
+    from commerce_ai.domain.telemetry import (
+        hash_client_ip,
+        hash_quota_session_id,
+        normalize_client_ip_bucket,
+        pseudonymize_session_id,
+    )
+
+    # 1. Pure-stdlib IPv6 /64 + IPv4 normalization
+    assert normalize_client_ip_bucket(" 203.0.113.42 ") == "203.0.113.42"
+    assert normalize_client_ip_bucket("::ffff:203.0.113.42") == "203.0.113.42"
+    assert (
+        normalize_client_ip_bucket("2001:db8:abcd:0012::1")
+        == normalize_client_ip_bucket("2001:db8:abcd:12:ffff:ffff:ffff:fffe")
+        == "2001:db8:abcd:12::/64"
+    )
+    assert normalize_client_ip_bucket("2001:db8:abcd:13::1") == "2001:db8:abcd:13::/64"
+    assert normalize_client_ip_bucket("   ") == "unknown"
+
+    # 2. Domain-separated keyed HMAC (never unsalted SHA-256)
+    key = b"f85-test-telemetry-hmac-key-32bytes!"
+    other_key = b"f85-other-telemetry-hmac-key-32byte!"
+    raw_ip = "203.0.113.42"
+    raw_sid = "0123456789abcdef0123456789abcdef"
+
+    ip_rl_hash = hash_client_ip(raw_ip, key, namespace="rl")
+    ip_quota_hash = hash_client_ip(raw_ip, key, namespace="quota_ip", day_key="20261222")
+    ip_quota_next_day = hash_client_ip(raw_ip, key, namespace="quota_ip", day_key="20261223")
+    sid_quota_hash = hash_quota_session_id(raw_sid, key)
+    sid_tel_hash = pseudonymize_session_id(raw_sid, key=key)
+
+    assert len(ip_rl_hash) == len(ip_quota_hash) == len(sid_quota_hash) == 32
+    assert ip_rl_hash != hashlib.sha256(raw_ip.encode()).hexdigest()[:32]
+    assert ip_quota_hash != hashlib.sha256(raw_ip.encode()).hexdigest()[:32]
+    assert sid_quota_hash != hashlib.sha256(raw_sid.encode()).hexdigest()[:32]
+    assert ip_rl_hash != ip_quota_hash != ip_quota_next_day
+    assert sid_quota_hash != sid_tel_hash
+    assert hash_client_ip(raw_ip, other_key, namespace="rl") != ip_rl_hash
+    assert hash_client_ip("2001:db8:abcd:12::1", key) == hash_client_ip(
+        "2001:db8:abcd:12:9999::2", key
+    )
+
+    # 3. Same-/64 IPv6 addresses collide in 1 quota bucket & zero raw IP/sid in memory or Redis
+    clock = _FakeClock(datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC))
+    mem_store = InMemoryDailyQuotaStore(clock=clock, hmac_key=key)
+    assert (await mem_store.check_and_increment("ip", "2001:db8:abcd:12::1", limit=2)).allowed
+    assert (
+        await mem_store.check_and_increment("ip", "2001:db8:abcd:12:ffff::99", limit=2)
+    ).current_count == 2
+    assert not (await mem_store.check_and_increment("ip", "2001:db8:abcd:12::77", limit=2)).allowed
+    assert (await mem_store.check_and_increment("ip", "2001:db8:abcd:13::1", limit=2)).allowed
+    assert (await mem_store.check_and_increment("session", raw_sid, limit=5)).allowed
+
+    mem_keys_serialized = repr(list(mem_store._counts.keys()))
+    assert "2001:db8" not in mem_keys_serialized
+    assert raw_sid not in mem_keys_serialized
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        staging_settings = AppSettings(
+            _env_file=None,
+            app_env="staging",
+            session_signing_secret=SecretStr("staging-f85-signing-secret-32bytes!!"),
+            redis_url="redis://localhost:6379/0",
+        )
+        redis_quota = await create_quota_store(
+            staging_settings,
+            redis_client=fake_redis,
+            clock=clock,
+        )
+        assert isinstance(redis_quota, RedisDailyQuotaStore)
+        r1 = await redis_quota.check_and_increment("ip", "2001:db8:cafe:1::a", limit=2)
+        r2 = await redis_quota.check_and_increment("ip", "2001:db8:cafe:1:dead::b", limit=2)
+        r3 = await redis_quota.check_and_increment("ip", "2001:db8:cafe:1::c", limit=2)
+        s1 = await redis_quota.check_and_increment("session", raw_sid, limit=2)
+        assert r1.allowed and r2.allowed and r2.current_count == 2
+        assert not r3.allowed
+        assert s1.allowed
+
+        redis_keys = await fake_redis.keys("*")
+        assert len(redis_keys) == 2
+        assert all(k.startswith("commerce_ai:staging:quota:") for k in redis_keys)
+        assert all("2001:db8" not in k and raw_sid not in k for k in redis_keys)
+    finally:
+        await fake_redis.aclose()

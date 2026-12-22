@@ -740,3 +740,116 @@ async def test_feedback_error_edges_401_422_503_outages_fallback_and_openapi(
     finally:
         await lf_fail_http.aclose()
         _cleanup_managed_loggers()
+
+
+async def test_f20_f21_f89_atomic_nx_binding_vote_dedup_and_search_feedback() -> None:
+    """F-20 / F-21 / F-89 — Atomic SET NX binding, duplicate-vote dedup, and /search feedback."""
+    import asyncio
+
+    import fakeredis.aioredis
+
+    from commerce_ai.adapters.cache.redis_store import RedisCacheStore
+    from commerce_ai.api.feedback import bind_request_to_session
+
+    # 1. F-21: Atomic SET NX race on RedisCacheStore(fakeredis) — strictly 1 concurrent owner wins.
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    redis_cache = RedisCacheStore(client=fake_redis)
+    sid_a = "aaaa1111aaaa1111aaaa1111aaaa1111"
+    sid_b = "bbbb2222bbbb2222bbbb2222bbbb2222"
+    try:
+        winners = await asyncio.gather(
+            bind_request_to_session(
+                store=redis_cache,
+                request_id="req-nx-race-1",
+                session_id=sid_a,
+                ttl_seconds=300,
+            ),
+            bind_request_to_session(
+                store=redis_cache,
+                request_id="req-nx-race-1",
+                session_id=sid_b,
+                ttl_seconds=300,
+            ),
+        )
+        assert sorted(winners) == [False, True]
+    finally:
+        await fake_redis.aclose()
+
+    # 2. F-20 + F-89: Direct /search binds request_id for valid X-Session-Token;
+    #    repeated identical feedback votes are idempotent without duplicate logs/Langfuse scores.
+    settings = _make_settings()
+    tracer = _SpyTracer()
+    app = create_app(settings, telemetry_tracer=tracer)
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            _, owner_token = app.state.session_signer.mint()
+            _, foreign_token = app.state.session_signer.mint()
+
+            search_res = await client.post(
+                "/api/v1/search",
+                json={"query": "Anker earbuds", "country": "EG", "language": "en"},
+                headers={
+                    "X-Session-Token": owner_token,
+                    "X-Request-ID": "req-search-fb-1",
+                },
+            )
+            assert search_res.status_code == 200
+            assert search_res.json()["request_id"] == "req-search-fb-1"
+
+            # Foreign session cannot rate owner's direct search result -> 404.
+            fb_foreign = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-search-fb-1", "rating": "up"},
+                headers={"X-Session-Token": foreign_token},
+            )
+            assert fb_foreign.status_code == 404
+
+            # First thumbs-up records telemetry + log.
+            fb_up_1 = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-search-fb-1", "rating": "up"},
+                headers={"X-Session-Token": owner_token},
+            )
+            assert fb_up_1.status_code == 200
+            assert len(tracer.feedback_records) == 1
+
+            # Identical repeat thumbs-up returns idempotent 200 with ZERO duplicate telemetry/logs!
+            fb_up_2 = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-search-fb-1", "rating": "up"},
+                headers={"X-Session-Token": owner_token},
+            )
+            assert fb_up_2.status_code == 200
+            assert FeedbackResponse.model_validate(fb_up_2.json()).status == "recorded"
+            assert len(tracer.feedback_records) == 1
+
+            # Changing vote to thumbs-down emits new telemetry + log; repeating down is deduped.
+            fb_down_1 = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-search-fb-1", "rating": "down"},
+                headers={"X-Session-Token": owner_token},
+            )
+            assert fb_down_1.status_code == 200
+            assert len(tracer.feedback_records) == 2
+
+            fb_down_2 = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-search-fb-1", "rating": "down"},
+                headers={"X-Session-Token": owner_token},
+            )
+            assert fb_down_2.status_code == 200
+            assert len(tracer.feedback_records) == 2
+
+        events = [
+            json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+        ]
+        fb_logs = [e for e in events if e.get("event") == "feedback_recorded"]
+        assert len(fb_logs) == 2
+        assert [e["rating"] for e in fb_logs] == ["up", "down"]
+    finally:
+        _cleanup_managed_loggers()

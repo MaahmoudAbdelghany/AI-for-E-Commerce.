@@ -21,6 +21,12 @@ from commerce_ai.adapters.cache.redis_store import (
 )
 from commerce_ai.api.middleware import SlidingWindowRateLimiter
 from commerce_ai.config.settings import redact_url_password
+from commerce_ai.domain.telemetry import (
+    SecretInput,
+    hash_client_ip,
+    tag_hmac_digest,
+    unwrap_hmac_tag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +66,7 @@ class RedisSlidingWindowRateLimiter:
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         fallback_limiter: SlidingWindowRateLimiter | None = None,
+        hmac_key: SecretInput | bytes = None,
     ) -> None:
         if limit_rpm < 0:
             raise ValueError("limit_rpm must be >= 0")
@@ -102,6 +109,7 @@ class RedisSlidingWindowRateLimiter:
             sleep_fn if sleep_fn is not None else asyncio.sleep
         )
 
+        self._hmac_key = hmac_key
         self._fallback: SlidingWindowRateLimiter = (
             fallback_limiter
             if fallback_limiter is not None
@@ -110,6 +118,7 @@ class RedisSlidingWindowRateLimiter:
                 window_seconds=window_seconds,
                 max_clients=max_fallback_clients,
                 clock=clock,
+                hmac_key=hmac_key,
             )
         )
         self._circuit_open_until: float | None = (
@@ -179,8 +188,14 @@ class RedisSlidingWindowRateLimiter:
         """Open the circuit breaker for one full cooldown interval."""
         self._circuit_open_until = self._monotonic_clock() + self._cooldown_seconds
 
-    def _redis_key(self, client_key: str) -> str:
-        return f"{self._key_prefix}:{client_key}"
+    def _hash_client_key(self, client_key: str) -> str:
+        prehashed = unwrap_hmac_tag(client_key)
+        if prehashed is not None:
+            return prehashed
+        return hash_client_ip(client_key, self._hmac_key, namespace="rl")
+
+    def _redis_key(self, hashed_client_key: str) -> str:
+        return f"{self._key_prefix}:{hashed_client_key}"
 
     def _format_error(self, exc: Exception) -> str:
         sanitized = sanitize_redis_text(str(exc), self._secret_password)
@@ -255,20 +270,23 @@ class RedisSlidingWindowRateLimiter:
         if self._limit_rpm <= 0:
             return True, 0
 
+        hashed_key = self._hash_client_key(client_key)
+        tagged_key = tag_hmac_digest(hashed_key)
+
         is_half_open_probe = False
         if self._circuit_open_until is not None:
             now_mono = self._monotonic_clock()
             if now_mono < self._circuit_open_until:
-                return await self._fallback.check(client_key)
+                return await self._fallback.check(tagged_key)
             # Half-open single-flight gate: only one coroutine probes Redis at cooldown expiry.
             if self._probe_in_flight:
-                return await self._fallback.check(client_key)
+                return await self._fallback.check(tagged_key)
             self._probe_in_flight = True
             is_half_open_probe = True
 
         try:
             result = await asyncio.wait_for(
-                self._check_redis(client_key),
+                self._check_redis(hashed_key),
                 timeout=self._operation_timeout_seconds,
             )
         except WatchError as exc:
@@ -284,7 +302,7 @@ class RedisSlidingWindowRateLimiter:
                 target,
                 safe_reason,
             )
-            return await self._fallback.check(client_key)
+            return await self._fallback.check(tagged_key)
         except (RedisError, OSError, TimeoutError) as exc:
             self.open_circuit()
             target = self._redacted_url or "injected Redis client"
@@ -296,7 +314,7 @@ class RedisSlidingWindowRateLimiter:
                 self._cooldown_seconds,
                 safe_reason,
             )
-            return await self._fallback.check(client_key)
+            return await self._fallback.check(tagged_key)
         finally:
             if is_half_open_probe:
                 self._probe_in_flight = False

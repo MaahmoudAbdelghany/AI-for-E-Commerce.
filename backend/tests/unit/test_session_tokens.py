@@ -241,3 +241,68 @@ def test_domain_ports_and_models_for_quota_and_spend() -> None:
     assert hasattr(DailyQuotaStore, "check_and_increment")
     assert hasattr(SpendLedger, "check_spend_cap")
     assert hasattr(SpendLedger, "record_spend")
+
+
+def test_f24_session_token_dual_key_rotation_and_optional_expiry() -> None:
+    """F-24 — Zero-downtime dual-key verification and optional exp timestamp enforcement."""
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    old_secret = SecretStr("old-session-signing-secret-32-bytes-0001")
+    new_secret = SecretStr("new-session-signing-secret-32-bytes-0002")
+
+    old_signer = SessionTokenSigner(old_secret, clock=_clock)
+    sid_legacy, tok_legacy_old = old_signer.mint()
+    sid_exp, tok_exp_old = old_signer.mint(ttl_seconds=300)
+    assert re.fullmatch(r"v1\.[0-9a-f]{32}\.[1-9][0-9]*\.[A-Za-z0-9_-]{43}", tok_exp_old)
+
+    # Active rotation window: new_secret active + old_secret previous
+    rotating_settings = AppSettings(
+        _env_file=None,
+        app_env="staging",
+        session_signing_secret=new_secret,
+        session_signing_previous_secret=old_secret,
+    )
+    rotating_signer = SessionTokenSigner.from_settings(rotating_settings, clock=_clock)
+    assert rotating_signer.has_previous_key is True
+    assert old_secret.get_secret_value() not in repr(rotating_signer)
+    assert new_secret.get_secret_value() not in repr(rotating_signer)
+
+    # Both legacy 3-part and expiring 4-part tokens from old key verify cleanly.
+    assert rotating_signer.verify(tok_legacy_old) == sid_legacy
+    assert rotating_signer.verify(tok_exp_old) == sid_exp
+
+    # Newly minted tokens are signed strictly with new_secret (rejected by old_signer).
+    sid_new, tok_new = rotating_signer.mint(ttl_seconds=600)
+    assert rotating_signer.verify(tok_new) == sid_new
+    assert old_signer.verify(tok_new) is None
+
+    # Tampered expiry timestamp fails HMAC verification.
+    parts = tok_exp_old.split(".")
+    tampered_exp = f"{parts[0]}.{parts[1]}.{int(parts[2]) + 9999}.{parts[3]}"
+    assert rotating_signer.verify(tampered_exp) is None
+    assert rotating_signer.verify(f"{parts[0]}.{parts[1]}.0.{parts[3]}") is None
+    assert rotating_signer.verify(f"{parts[0]}.{parts[1]}.abc.{parts[3]}") is None
+
+    # Advancing clock past exp rejects expired token while non-expired token still passes.
+    now[0] += 301.0
+    assert rotating_signer.verify(tok_exp_old) is None
+    assert rotating_signer.verify(tok_new) == sid_new
+    assert rotating_signer.verify(tok_legacy_old) == sid_legacy
+
+    # Once previous_secret is dropped, old tokens are rejected.
+    post_rotation = SessionTokenSigner(new_secret, clock=_clock)
+    assert post_rotation.has_previous_key is False
+    assert post_rotation.verify(tok_legacy_old) is None
+    assert post_rotation.verify(tok_new) == sid_new
+
+    # Defense-in-depth: short previous_secret rejected in staging/production.
+    short_prev_settings = AppSettings.model_construct(
+        app_env="production",
+        session_signing_secret=new_secret,
+        session_signing_previous_secret=SecretStr("short-previous-secret-31-bytes!"),
+    )
+    with pytest.raises(ValueError, match="session_signing_previous_secret"):
+        SessionTokenSigner.from_settings(short_prev_settings)

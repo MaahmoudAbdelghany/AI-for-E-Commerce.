@@ -12,6 +12,12 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
 
 from commerce_ai.domain.models import QuotaCheckResult, SpendCheckResult
+from commerce_ai.domain.telemetry import (
+    SecretInput,
+    hash_client_ip,
+    hash_quota_session_id,
+    unwrap_hmac_tag,
+)
 
 MICRODOLLARS_PER_USD = Decimal("1000000")
 
@@ -52,13 +58,29 @@ class InMemoryDailyQuotaStore:
         *,
         max_entries: int = 10_000,
         clock: Callable[[], float] | None = None,
+        hmac_key: SecretInput | bytes = None,
     ) -> None:
         if max_entries <= 0:
             raise ValueError("max_entries must be positive")
         self._max_entries = max_entries
         self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._hmac_key = hmac_key
         self._lock = asyncio.Lock()
         self._counts: OrderedDict[tuple[str, str, str], int] = OrderedDict()
+
+    def _hash_identifier(
+        self,
+        scope: Literal["session", "ip"],
+        identifier: str,
+        *,
+        day_key: str,
+    ) -> str:
+        prehashed = unwrap_hmac_tag(identifier)
+        if prehashed is not None:
+            return prehashed
+        if scope == "ip":
+            return hash_client_ip(identifier, self._hmac_key, namespace="quota_ip", day_key=day_key)
+        return hash_quota_session_id(identifier, self._hmac_key)
 
     def _prune_old_days_locked(self, active_day: str) -> None:
         stale_keys = [key for key in self._counts if key[1] != active_day]
@@ -87,7 +109,8 @@ class InMemoryDailyQuotaStore:
             day_key, retry_after = utc_day_and_seconds_to_midnight(now)
             self._prune_old_days_locked(day_key)
 
-            entry_key = (scope, day_key, identifier)
+            hashed_id = self._hash_identifier(scope, identifier, day_key=day_key)
+            entry_key = (scope, day_key, hashed_id)
             current = self._counts.get(entry_key, 0)
             if current >= limit:
                 self._counts.move_to_end(entry_key)

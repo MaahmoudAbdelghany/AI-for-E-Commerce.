@@ -6,6 +6,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any
 
+import structlog
 from pydantic import BaseModel
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
@@ -22,8 +23,12 @@ from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import ChatTurnResult, TurnStreamEvent
 
 logger = logging.getLogger(__name__)
+_SSE_LOGGER = structlog.get_logger("commerce_ai.api.sse")
 
-_BACKGROUND_STREAM_TASKS: set[asyncio.Task[None]] = set()
+_BACKGROUND_STREAM_TASKS: set[asyncio.Task[Any]] = set()
+DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS: float = 15.0
+_FINALIZE_SHIELD_TIMEOUT_SECONDS: float = 2.0
+_SSE_HEARTBEAT_FRAME: bytes = b": keep-alive\n\n"
 
 _STREAM_VALIDATORS: dict[str, type[BaseModel]] = {
     "intent": StreamIntentEvent,
@@ -61,8 +66,10 @@ async def stream_chat_turn_sse(
     settings: AppSettings,
     workflow: ShoppingAssistantWorkflow,
     finalize_turn_fn: Callable[[ChatTurnResult], Awaitable[None]],
+    record_error_spend_fn: Callable[[BaseException], Awaitable[None]] | None = None,
+    heartbeat_interval_seconds: float | None = DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
 ) -> AsyncIterator[bytes]:
-    """Run turn in a detached background task so client disconnect never aborts DB/spend/logs."""
+    """Run turn in a detached background task with heartbeats and disconnect-safe metering."""
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     emitted_events: list[str] = []
 
@@ -75,6 +82,8 @@ async def stream_chat_turn_sse(
         queue.put_nowait(format_sse_event(evt.event, validated))
 
     async def _run_turn_task() -> None:
+        turn_result: ChatTurnResult | None = None
+        finalized = False
         try:
             turn_result = await workflow.run_turn(
                 message=payload.message,
@@ -89,6 +98,7 @@ async def stream_chat_turn_sse(
                 event_sink=_enqueue_workflow_event,
             )
             await finalize_turn_fn(turn_result)
+            finalized = True
 
             # Fallback synthesis only for mocked workflow subclasses that omit event_sink hooks.
             if not emitted_events:
@@ -141,12 +151,49 @@ async def stream_chat_turn_sse(
                 request_id=request_id,
             )
             queue.put_nowait(format_sse_event("done", done_payload))
+        except asyncio.CancelledError as exc:
+            if record_error_spend_fn is not None and turn_result is None:
+                try:
+                    await asyncio.shield(
+                        asyncio.wait_for(
+                            record_error_spend_fn(exc),
+                            timeout=_FINALIZE_SHIELD_TIMEOUT_SECONDS,
+                        )
+                    )
+                except Exception as spend_exc:
+                    logger.warning(
+                        "Cancelled SSE error-spend metering failed cleanly (request_id=%s): %s",
+                        request_id,
+                        scrub_error_text(
+                            f"{type(spend_exc).__name__}: {spend_exc}", settings=settings
+                        ),
+                    )
+            raise
         except Exception as exc:
+            if record_error_spend_fn is not None and not finalized:
+                try:
+                    await asyncio.shield(
+                        asyncio.wait_for(
+                            record_error_spend_fn(exc),
+                            timeout=_FINALIZE_SHIELD_TIMEOUT_SECONDS,
+                        )
+                    )
+                except Exception as spend_exc:
+                    logger.warning(
+                        "Mid-stream SSE error-spend metering failed cleanly (request_id=%s): %s",
+                        request_id,
+                        scrub_error_text(
+                            f"{type(spend_exc).__name__}: {spend_exc}", settings=settings
+                        ),
+                    )
             safe_exc = scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings)
-            logger.warning(
-                "Chat SSE stream failed mid-turn (request_id=%s): %s",
-                request_id,
-                safe_exc,
+            safe_error_type = scrub_error_text(type(exc).__name__, settings=settings) or "Exception"
+            _SSE_LOGGER.error(
+                "sse_stream_error",
+                request_id=request_id,
+                error_type=safe_error_type,
+                reason=safe_exc,
+                emitted_events=list(emitted_events),
             )
             queue.put_nowait(
                 format_sse_event(
@@ -155,6 +202,20 @@ async def stream_chat_turn_sse(
                 )
             )
         finally:
+            if turn_result is not None and not finalized:
+                try:
+                    await asyncio.shield(
+                        asyncio.wait_for(
+                            finalize_turn_fn(turn_result),
+                            timeout=_FINALIZE_SHIELD_TIMEOUT_SECONDS,
+                        )
+                    )
+                except Exception as fin_exc:
+                    logger.warning(
+                        "Shielded SSE finalize failed cleanly (request_id=%s): %s",
+                        request_id,
+                        scrub_error_text(f"{type(fin_exc).__name__}: {fin_exc}", settings=settings),
+                    )
             queue.put_nowait(None)
 
     worker_task = asyncio.create_task(_run_turn_task())
@@ -162,7 +223,19 @@ async def stream_chat_turn_sse(
     worker_task.add_done_callback(_BACKGROUND_STREAM_TASKS.discard)
 
     while True:
-        chunk = await queue.get()
+        if heartbeat_interval_seconds is not None and heartbeat_interval_seconds > 0.0:
+            try:
+                chunk = await asyncio.wait_for(
+                    queue.get(),
+                    timeout=heartbeat_interval_seconds,
+                )
+            except TimeoutError:
+                if worker_task.done() and queue.empty():
+                    break
+                yield _SSE_HEARTBEAT_FRAME
+                continue
+        else:
+            chunk = await queue.get()
         if chunk is None:
             break
         yield chunk

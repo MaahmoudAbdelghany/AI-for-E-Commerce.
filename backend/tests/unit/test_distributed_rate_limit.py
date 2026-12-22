@@ -186,12 +186,16 @@ async def test_atomic_redis_zset_sliding_window_shared_across_instances() -> Non
     clock = _FakeClock(initial=1_700_000_000.0)
     shared_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     try:
+        from commerce_ai.domain.telemetry import hash_client_ip
+
+        hmac_secret = b"unit-rl-hmac-secret-key-32-bytes!!!"
         limiter_a = RedisSlidingWindowRateLimiter(
             client=shared_redis,
             limit_rpm=3,
             window_seconds=60.0,
             key_prefix="commerce_ai:rl",
             clock=clock,
+            hmac_key=hmac_secret,
         )
         limiter_b = RedisSlidingWindowRateLimiter(
             client=shared_redis,
@@ -199,6 +203,7 @@ async def test_atomic_redis_zset_sliding_window_shared_across_instances() -> Non
             window_seconds=60.0,
             key_prefix="commerce_ai:rl",
             clock=clock,
+            hmac_key=hmac_secret,
         )
 
         # Interleaved requests across instances share one global ceiling of 3.
@@ -213,8 +218,14 @@ async def test_atomic_redis_zset_sliding_window_shared_across_instances() -> Non
         assert allowed is False
         assert 49 <= retry_after <= 51
 
-        # Verify Redis key carries an automatic PEXPIRE TTL.
-        pttl_ms = await shared_redis.pttl("commerce_ai:rl:203.0.113.10")
+        # Verify Redis key is keyed-HMAC (zero raw IP) and carries an automatic PEXPIRE TTL.
+        expected_key = (
+            f"commerce_ai:rl:{hash_client_ip('203.0.113.10', hmac_secret, namespace='rl')}"
+        )
+        all_keys = await shared_redis.keys("*")
+        assert all_keys == [expected_key]
+        assert all("203.0.113.10" not in k for k in all_keys)
+        pttl_ms = await shared_redis.pttl(expected_key)
         assert 0 < pttl_ms <= 60_000
 
         # Different client IP has an isolated bucket.
@@ -230,7 +241,7 @@ async def test_atomic_redis_zset_sliding_window_shared_across_instances() -> Non
         # Advancing past the full window clears all stale entries.
         clock.advance(61.0)
         assert await limiter_a.check("203.0.113.10") == (True, 0)
-        assert await shared_redis.zcard("commerce_ai:rl:203.0.113.10") == 1
+        assert await shared_redis.zcard(expected_key) == 1
 
         # limit_rpm == 0 disables limiting without touching Redis.
         class _NeverTouchRedis:
@@ -672,3 +683,39 @@ async def test_credential_non_leakage_across_wrappers_logs_and_safe_summary(
             assert secret_pw not in json.dumps(parsed)
     finally:
         _restore_logging_handlers()
+
+
+async def test_f85_rate_limiter_buckets_ipv6_64_and_never_stores_raw_ips() -> None:
+    """F-85 — Same-/64 IPv6 addresses collide in 1 rate-limit bucket with zero raw IP keys."""
+    clock = _FakeClock(initial=1_700_000_000.0)
+    hmac_secret = b"f85-rl-ipv6-bucket-hmac-secret-32b!"
+
+    mem_limiter = SlidingWindowRateLimiter(limit_rpm=2, clock=clock, hmac_key=hmac_secret)
+    assert await mem_limiter.check("2001:db8:1:2::1") == (True, 0)
+    assert await mem_limiter.check("2001:db8:1:2:ffff::99") == (True, 0)
+    blocked_mem, retry_mem = await mem_limiter.check("2001:db8:1:2::42")
+    assert blocked_mem is False and retry_mem >= 1
+    assert await mem_limiter.check("2001:db8:1:3::1") == (True, 0)
+    assert all("2001:db8" not in k for k in mem_limiter._buckets)
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        redis_limiter = RedisSlidingWindowRateLimiter(
+            client=fake_redis,
+            limit_rpm=2,
+            key_prefix="commerce_ai:staging:rl",
+            clock=clock,
+            hmac_key=hmac_secret,
+        )
+        assert await redis_limiter.check("2001:db8:aaaa:bbbb::1") == (True, 0)
+        assert await redis_limiter.check("2001:db8:aaaa:bbbb:1234::2") == (True, 0)
+        blocked_redis, retry_redis = await redis_limiter.check("2001:db8:aaaa:bbbb::3")
+        assert blocked_redis is False and retry_redis >= 1
+        assert await redis_limiter.check("2001:db8:aaaa:cccc::1") == (True, 0)
+
+        keys = await fake_redis.keys("*")
+        assert len(keys) == 2
+        assert all(k.startswith("commerce_ai:staging:rl:") for k in keys)
+        assert all("2001:db8" not in k for k in keys)
+    finally:
+        await fake_redis.aclose()

@@ -192,6 +192,7 @@ async def test_daily_session_and_ip_quotas_429_and_redis_fail_open() -> None:
         assert c2.status_code == 200
 
         # 3rd message on same session exceeds daily_session_quota=2 -> 429 (Arabic message)
+        # F-24: Session-quota 429 MUST NOT burn IP quota (IP count stays at 2/4)!
         c3_sess_429 = await client.post(
             "/api/v1/chat",
             json={"message": "سماعة أنكر"},
@@ -203,17 +204,23 @@ async def test_daily_session_and_ip_quotas_429_and_redis_fail_open() -> None:
         assert err_sess.error_code == "daily_session_quota_exceeded"
         assert "للحد اليومي" in err_sess.message
 
-        # Fresh session still succeeds on request #4, then IP quota (4/day) blocks #5+
+        # Because c3_sess_429 did NOT burn IP quota, TWO more requests still fit in daily_ip_quota=4
         s1 = await client.post("/api/v1/search", json={"query": "Anker earbuds", "language": "en"})
         assert s1.status_code == 200
-
-        c4_ip_429 = await client.post(
+        c4_fresh_ok = await client.post(
             "/api/v1/chat",
             json={"message": "Anker earbuds", "language": "en"},
         )
-        assert c4_ip_429.status_code == 429
-        assert int(c4_ip_429.headers["Retry-After"]) >= 1
-        err_ip = ErrorResponse.model_validate(c4_ip_429.json())
+        assert c4_fresh_ok.status_code == 200
+
+        # 5th non-rejected request from this IP exceeds daily_ip_quota=4 -> 429
+        c5_ip_429 = await client.post(
+            "/api/v1/chat",
+            json={"message": "Anker earbuds", "language": "en"},
+        )
+        assert c5_ip_429.status_code == 429
+        assert int(c5_ip_429.headers["Retry-After"]) >= 1
+        err_ip = ErrorResponse.model_validate(c5_ip_429.json())
         assert err_ip.error_code == "daily_ip_quota_exceeded"
         assert "daily" in err_ip.message.lower()
 
@@ -597,3 +604,32 @@ async def test_f11_delete_session_endpoint_auth_idempotency_and_erasure() -> Non
         assert err_503.error_code == "session_store_unavailable"
         assert err_503.retriable is True
         assert sid not in r_503.text
+
+
+async def test_f24_dual_key_session_rotation_endpoint_continuity() -> None:
+    """F-24 — Tokens minted before secret rotation continue working via previous_secret."""
+    from commerce_ai.api.session_tokens import SessionTokenSigner
+
+    old_secret = SecretStr("rotation-old-signing-secret-32-bytes!!")
+    new_secret = SecretStr("rotation-new-signing-secret-32-bytes!!")
+    old_signer = SessionTokenSigner(old_secret)
+    old_sid, old_token = old_signer.mint()
+
+    app = create_app(
+        _make_settings(
+            session_signing_secret=new_secret,
+            session_signing_previous_secret=old_secret,
+        )
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        res = await client.post(
+            "/api/v1/chat",
+            json={"message": "hello", "country": "EG", "language": "en"},
+            headers={"X-Session-Token": old_token},
+        )
+        assert res.status_code == 200
+        assert app.state.session_signer.verify(old_token) == old_sid
+        assert await app.state.session_repository.get_session(old_sid) is not None

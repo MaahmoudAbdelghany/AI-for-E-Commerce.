@@ -29,6 +29,13 @@ from commerce_ai.adapters.quota.memory import (
 )
 from commerce_ai.config.settings import redact_url_password, scrub_sensitive_text
 from commerce_ai.domain.models import QuotaCheckResult, SpendCheckResult
+from commerce_ai.domain.telemetry import (
+    SecretInput,
+    hash_client_ip,
+    hash_quota_session_id,
+    tag_hmac_digest,
+    unwrap_hmac_tag,
+)
 
 logger = logging.getLogger(__name__)
 _SPEND_LOGGER = structlog.get_logger("commerce_ai.adapters.quota")
@@ -56,6 +63,7 @@ class RedisDailyQuotaStore:
         initial_circuit_open: bool = False,
         clock: Callable[[], float] | None = None,
         fallback_store: InMemoryDailyQuotaStore | None = None,
+        hmac_key: SecretInput | bytes = None,
     ) -> None:
         cleaned_prefix = key_prefix.strip().rstrip(":")
         if not cleaned_prefix:
@@ -76,12 +84,14 @@ class RedisDailyQuotaStore:
         self._wall_clock: Callable[[], float] = clock if clock is not None else time.time
         self._monotonic_clock: Callable[[], float] = clock if clock is not None else time.monotonic
 
+        self._hmac_key = hmac_key
         self._fallback = (
             fallback_store
             if fallback_store is not None
             else InMemoryDailyQuotaStore(
                 max_entries=max_fallback_entries,
                 clock=self._wall_clock,
+                hmac_key=hmac_key,
             )
         )
         self._circuit_open_until: float | None = (
@@ -132,8 +142,22 @@ class RedisDailyQuotaStore:
         """Open the circuit breaker for one full cooldown interval."""
         self._circuit_open_until = self._monotonic_clock() + self._cooldown_seconds
 
-    def _redis_key(self, scope: str, day_key: str, identifier: str) -> str:
-        return f"{self._key_prefix}:{scope}:{day_key}:{identifier}"
+    def _hash_identifier(
+        self,
+        scope: Literal["session", "ip"],
+        identifier: str,
+        *,
+        day_key: str,
+    ) -> str:
+        prehashed = unwrap_hmac_tag(identifier)
+        if prehashed is not None:
+            return prehashed
+        if scope == "ip":
+            return hash_client_ip(identifier, self._hmac_key, namespace="quota_ip", day_key=day_key)
+        return hash_quota_session_id(identifier, self._hmac_key)
+
+    def _redis_key(self, scope: str, day_key: str, hashed_identifier: str) -> str:
+        return f"{self._key_prefix}:{scope}:{day_key}:{hashed_identifier}"
 
     def _format_error(self, exc: Exception) -> str:
         sanitized = sanitize_redis_text(str(exc), self._secret_password)
@@ -158,7 +182,8 @@ class RedisDailyQuotaStore:
         limit: int,
     ) -> QuotaCheckResult:
         day_key, retry_after = utc_day_and_seconds_to_midnight(self._wall_clock())
-        redis_key = self._redis_key(scope, day_key, identifier)
+        hashed_id = self._hash_identifier(scope, identifier, day_key=day_key)
+        redis_key = self._redis_key(scope, day_key, hashed_id)
 
         async with self._client.pipeline(transaction=False) as pipe:
             pipe.incr(redis_key)
@@ -186,7 +211,13 @@ class RedisDailyQuotaStore:
         *,
         limit: int,
     ) -> QuotaCheckResult:
-        result = await self._fallback.check_and_increment(scope, identifier, limit=limit)
+        day_key, _ = utc_day_and_seconds_to_midnight(self._wall_clock())
+        hashed_id = self._hash_identifier(scope, identifier, day_key=day_key)
+        result = await self._fallback.check_and_increment(
+            scope,
+            tag_hmac_digest(hashed_id),
+            limit=limit,
+        )
         return result.model_copy(update={"degraded": True})
 
     async def check_and_increment(

@@ -59,6 +59,20 @@ def sanitize_redis_text(text: str, secret_password: SecretStr | None = None) -> 
     return sanitized
 
 
+def namespace_redis_key_prefix(prefix: str, app_env: str) -> str:
+    """Ensure Redis key prefix includes ``app_env`` once for staging/prod isolation (F-73)."""
+    cleaned_prefix = prefix.strip().rstrip(":")
+    cleaned_env = app_env.strip().lower()
+    if not cleaned_prefix:
+        return f"commerce_ai:{cleaned_env}" if cleaned_env else "commerce_ai"
+    if not cleaned_env:
+        return cleaned_prefix
+    segments = [seg for seg in cleaned_prefix.split(":") if seg]
+    if cleaned_env in segments:
+        return ":".join(segments)
+    return ":".join([segments[0], cleaned_env, *segments[1:]])
+
+
 async def _resolve_awaitable(value: Any) -> Any:
     """Await Redis client method outputs whether typed as Awaitable or direct value."""
     if inspect.isawaitable(value):
@@ -141,6 +155,18 @@ class RedisCacheStore:
             await _resolve_awaitable(self._client.set(key, value, ex=ttl_seconds))
         except (RedisError, OSError, TimeoutError) as exc:
             raise self._wrap_error("set", exc) from exc
+
+    async def set_if_absent(self, key: str, value: str, ttl_seconds: int) -> bool:
+        """Atomically store value with EX TTL only when key does not exist (Redis SET NX EX)."""
+        if ttl_seconds <= 0:
+            return False
+        try:
+            created = await _resolve_awaitable(
+                self._client.set(key, value, ex=ttl_seconds, nx=True)
+            )
+            return bool(created)
+        except (RedisError, OSError, TimeoutError) as exc:
+            raise self._wrap_error("set_if_absent", exc) from exc
 
     async def delete(self, key: str) -> None:
         """Delete key from Redis idempotently."""
