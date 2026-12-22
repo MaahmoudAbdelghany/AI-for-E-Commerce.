@@ -1,7 +1,9 @@
 """FastAPI application factory, resilient async lifespan, and ASGI entrypoint."""
 
+import asyncio
 import inspect
 import logging
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -9,8 +11,10 @@ from typing import Any
 import httpx
 import structlog
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from starlette.datastructures import State
+from starlette.datastructures import Headers, MutableHeaders, State
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
@@ -36,7 +40,9 @@ from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.api.errors import register_exception_handlers, scrub_error_text
 from commerce_ai.api.middleware import SlidingWindowRateLimiter, configure_middleware
 from commerce_ai.api.routes import router as api_router
+from commerce_ai.api.schemas import ErrorResponse
 from commerce_ai.api.session_tokens import SessionTokenSigner
+from commerce_ai.api.sse import _BACKGROUND_STREAM_TASKS
 from commerce_ai.config.settings import (
     AppSettings,
     collect_env_secrets,
@@ -58,7 +64,13 @@ from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
 logger = logging.getLogger(__name__)
 
-_APP_VERSION = "0.1.0"
+_APP_VERSION = "0.1.0-rc3"
+_MAX_REQUEST_BODY_BYTES = 64 * 1024  # 64 KiB defense-in-depth HTTP body cap (F-22)
+_HTTPX_POOL_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=40,
+)
+_STREAM_DRAIN_TIMEOUT_SECONDS = 10.0
 _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "chat", "description": "Multi-turn Arabic/English shopping assistant workflow."},
     {"name": "search", "description": "Direct zero-LLM deterministic Top-3 catalog search."},
@@ -66,6 +78,121 @@ _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "markets", "description": "Supported regional markets, currencies, and stores."},
     {"name": "system", "description": "Operational health and readiness probes."},
 ]
+
+
+class _SecurityHeadersMiddleware:
+    """Lightweight ASGI middleware attaching defense-in-depth security headers (F-22)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "no-referrer")
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+
+
+class _MaxRequestBodySizeMiddleware:
+    """ASGI middleware rejecting HTTP request bodies above 64 KiB cleanly with HTTP 413."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_body_bytes: int = _MAX_REQUEST_BODY_BYTES,
+    ) -> None:
+        self.app = app
+        self._max_body_bytes = max_body_bytes
+
+    def _build_413_response(self, scope: Scope) -> JSONResponse:
+        state = scope.get("state")
+        state_id = state.get("request_id") if isinstance(state, dict) else None
+        request_id = state_id if isinstance(state_id, str) and state_id else str(uuid.uuid4())
+        envelope = ErrorResponse(
+            error_code="payload_too_large",
+            message="Request payload exceeds the maximum allowed size of 64 KiB.",
+            retriable=False,
+            request_id=request_id,
+            details=None,
+        )
+        return JSONResponse(
+            status_code=413,
+            content=envelope.model_dump(mode="json"),
+            headers={
+                "X-Request-ID": request_id,
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        raw_content_length = headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                declared_length = int(raw_content_length.strip())
+            except ValueError:
+                declared_length = -1
+            if declared_length > self._max_body_bytes:
+                response = self._build_413_response(scope)
+                await response(scope, receive, send)
+                return
+
+        method = str(scope.get("method", "GET")).upper()
+        has_body_headers = (
+            raw_content_length is not None or headers.get("transfer-encoding") is not None
+        )
+        if method in {"GET", "HEAD", "OPTIONS"} and not has_body_headers:
+            await self.app(scope, receive, send)
+            return
+
+        body_chunks = bytearray()
+        while True:
+            message = await receive()
+            msg_type = message["type"]
+            if msg_type == "http.disconnect":
+                return
+            if msg_type == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, (bytes, bytearray)):
+                    body_chunks.extend(chunk)
+                    if len(body_chunks) > self._max_body_bytes:
+                        response = self._build_413_response(scope)
+                        await response(scope, receive, send)
+                        return
+                if not message.get("more_body", False):
+                    break
+            else:
+                break
+
+        buffered_body = bytes(body_chunks)
+        body_delivered = False
+
+        async def _replay_receive() -> Message:
+            nonlocal body_delivered
+            if not body_delivered:
+                body_delivered = True
+                return {
+                    "type": "http.request",
+                    "body": buffered_body,
+                    "more_body": False,
+                }
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
 
 
 class _LazyAppState(State):
@@ -179,12 +306,46 @@ async def _safe_close_resource(resource: object | None, *, settings: AppSettings
         )
 
 
+async def _drain_background_stream_tasks(
+    *,
+    timeout_seconds: float = _STREAM_DRAIN_TIMEOUT_SECONDS,
+    settings: AppSettings,
+) -> None:
+    """Await in-flight detached SSE background tasks before closing shared adapters (F-56)."""
+    pending = [task for task in tuple(_BACKGROUND_STREAM_TASKS) if not task.done()]
+    if not pending:
+        return
+    done, still_pending = await asyncio.wait(pending, timeout=timeout_seconds)
+    for finished_task in done:
+        if finished_task.cancelled():
+            continue
+        try:
+            exc = finished_task.exception()
+        except asyncio.CancelledError:
+            continue
+        if exc is not None:
+            safe_reason = scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings)
+            logger.warning(
+                "Background SSE stream task finished with error during shutdown: %s",
+                safe_reason,
+            )
+    if still_pending:
+        logger.warning(
+            "Cancelling %d background SSE stream task(s) still running after %.2fs drain timeout",
+            len(still_pending),
+            timeout_seconds,
+        )
+        for task in still_pending:
+            task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Upgrade async cache, initialize session storage with fallback, and close owned adapters."""
     settings: AppSettings = application.state.settings
     shared_http_client: httpx.AsyncClient | None = (
-        httpx.AsyncClient()
+        httpx.AsyncClient(limits=_HTTPX_POOL_LIMITS)
         if (
             application.state._owns_catalog_provider
             or application.state._owns_llm_client
@@ -192,6 +353,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
         else None
     )
+    application.state._shared_http_client = shared_http_client
 
     try:
         circuit_breakers: CircuitBreakerRegistry = getattr(
@@ -378,6 +540,14 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
         yield
     finally:
+        drain_timeout = float(
+            getattr(
+                application.state,
+                "_stream_drain_timeout_seconds",
+                _STREAM_DRAIN_TIMEOUT_SECONDS,
+            )
+        )
+        await _drain_background_stream_tasks(timeout_seconds=drain_timeout, settings=settings)
         if application.state._owns_spend_ledger:
             await _safe_close_resource(_peek_state(application, "spend_ledger"), settings=settings)
         if application.state._owns_daily_quota_store:
@@ -512,14 +682,18 @@ def create_app(
     else:
         resolved_spend_ledger = InMemorySpendLedger()
 
+    is_production = resolved_settings.app_env == "production"
     application = FastAPI(
         title="AI for E-Commerce API",
-        version=_APP_VERSION,
+        version=resolved_settings.app_release,
         description=(
             "Versioned REST API for regional Noon & Amazon shopping search, "
             "deterministic Top-3 value ranking, and bounded LangGraph conversations."
         ),
         openapi_tags=_OPENAPI_TAGS,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
         lifespan=_lifespan,
     )
 
@@ -554,6 +728,7 @@ def create_app(
     application.state = _LazyAppState(lazy_builders=lazy_builders)
 
     application.state.settings = resolved_settings
+    application.state.startup_failed = False
     application.state.cache_store = resolved_cache_store
     application.state.feedback_store = InMemoryTTLCache(max_entries=10_000)
     application.state.cache_backend = cache_backend
@@ -593,7 +768,12 @@ def create_app(
     application.state._owns_workflow = owns_workflow
 
     register_exception_handlers(application)
+    application.add_middleware(
+        _MaxRequestBodySizeMiddleware,
+        max_body_bytes=_MAX_REQUEST_BODY_BYTES,
+    )
     configure_middleware(application, resolved_settings, rate_limiter=resolved_rate_limiter)
+    application.add_middleware(_SecurityHeadersMiddleware)
     application.include_router(api_router)
     return application
 

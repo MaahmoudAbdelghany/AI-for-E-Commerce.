@@ -3,8 +3,9 @@
 import logging
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -24,8 +25,25 @@ from commerce_ai.domain.errors import (
 )
 
 logger = logging.getLogger(__name__)
+_ERROR_LOGGER = structlog.get_logger("commerce_ai.api.errors")
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$", re.ASCII)
+_ERROR_LANGUAGE_SCAN_LIMIT = 512
+
+
+def _resolve_error_language(
+    explicit: Literal["ar", "en"] | None,
+    text: str = "",
+) -> Literal["ar", "en"]:
+    """Resolve localized error language scanning at most the first 512 characters."""
+    if explicit is not None:
+        return explicit
+    sample = text[:_ERROR_LANGUAGE_SCAN_LIMIT]
+    if any("\u0600" <= ch <= "\u06ff" for ch in sample):
+        return "ar"
+    if sample.strip() and sample.isascii():
+        return "en"
+    return "ar"
 
 
 def _settings_secrets(settings: AppSettings | None) -> tuple[str, ...]:
@@ -76,7 +94,10 @@ def _error_json_response(
     return JSONResponse(
         status_code=status_code,
         content=envelope.model_dump(mode="json"),
-        headers={"X-Request-ID": request_id},
+        headers={
+            "X-Request-ID": request_id,
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -117,36 +138,57 @@ async def handle_offer_validation_error(request: Request, exc: Exception) -> JSO
 
 
 async def handle_catalog_provider_error(request: Request, exc: Exception) -> JSONResponse:
-    """Return HTTP 503 ErrorResponse with retriability preserved from CatalogProviderError."""
+    """Log scrubbed upstream reason server-side only and return safe HTTP 503 ErrorResponse."""
     settings = _settings_from_request(request)
+    request_id = _resolve_request_id(request)
     retriable = exc.retriable if isinstance(exc, CatalogProviderError) else False
     raw_reason = exc.reason if isinstance(exc, CatalogProviderError) and exc.reason else str(exc)
-    safe_message = (
-        scrub_error_text(raw_reason, settings=settings)
-        or "Catalog service is currently unavailable."
+    safe_reason = scrub_error_text(raw_reason, settings=settings) or "catalog_provider_error"
+    logger.warning(
+        "Catalog provider unavailable on %s %s [request_id=%s]: %s",
+        request.method,
+        request.url.path,
+        request_id,
+        safe_reason,
+    )
+    client_message = (
+        "Catalog service is temporarily unavailable. Please try again later."
+        if retriable
+        else "Catalog service is currently unavailable."
     )
     return _error_json_response(
         request,
         status_code=503,
         error_code="catalog_unavailable",
-        message=safe_message,
+        message=client_message,
         retriable=retriable,
     )
 
 
 async def handle_llm_provider_error(request: Request, exc: Exception) -> JSONResponse:
-    """Return HTTP 503 ErrorResponse if an LLMProviderError reaches the HTTP boundary."""
+    """Log scrubbed LLM failure server-side only and return safe HTTP 503 ErrorResponse."""
     settings = _settings_from_request(request)
+    request_id = _resolve_request_id(request)
     retriable = exc.retriable if isinstance(exc, LLMProviderError) else False
     raw_reason = exc.reason if isinstance(exc, LLMProviderError) and exc.reason else str(exc)
-    safe_message = (
-        scrub_error_text(raw_reason, settings=settings) or "LLM service is currently unavailable."
+    safe_reason = scrub_error_text(raw_reason, settings=settings) or "llm_provider_error"
+    logger.warning(
+        "LLM provider unavailable on %s %s [request_id=%s]: %s",
+        request.method,
+        request.url.path,
+        request_id,
+        safe_reason,
+    )
+    client_message = (
+        "Language model service is temporarily unavailable. Please try again later."
+        if retriable
+        else "Language model service is currently unavailable."
     )
     return _error_json_response(
         request,
         status_code=503,
         error_code="llm_unavailable",
-        message=safe_message,
+        message=client_message,
         retriable=retriable,
     )
 
@@ -165,17 +207,19 @@ async def handle_domain_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-    """Log redacted failure details and emit a static safe HTTP 500 ErrorResponse."""
+    """Emit structured http_500_unhandled log with scrubbed fields and static safe HTTP 500."""
     settings = _settings_from_request(request)
     request_id = _resolve_request_id(request)
     safe_reason = scrub_error_text(str(exc), settings=settings)
-    logger.error(
-        "Unhandled %s on %s %s [request_id=%s]: %s",
-        type(exc).__name__,
-        request.method,
-        request.url.path,
-        request_id,
-        safe_reason,
+    error_type = scrub_error_text(type(exc).__name__, settings=settings) or "Exception"
+    _ERROR_LOGGER.error(
+        "http_500_unhandled",
+        error_type=error_type,
+        method=request.method,
+        path=request.url.path,
+        status_code=500,
+        request_id=request_id,
+        reason=safe_reason,
     )
     return _error_json_response(
         request,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import io
+import json
 import logging
 import uuid
 from decimal import Decimal
@@ -29,7 +31,7 @@ from commerce_ai.api.dependencies import (
     get_spend_ledger,
     get_workflow,
 )
-from commerce_ai.api.errors import register_exception_handlers
+from commerce_ai.api.errors import _resolve_error_language, register_exception_handlers
 from commerce_ai.api.middleware import (
     DEFAULT_RATE_LIMITED_PATHS,
     RequestIDMiddleware,
@@ -444,7 +446,7 @@ async def test_error_handlers_emit_sanitized_error_response(
         database_url="postgresql+asyncpg://user:supersecret@db/app",
     )
     app = _build_middleware_probe_app(settings)
-    caplog.set_level(logging.ERROR)
+    caplog.set_level(logging.WARNING)
 
     async with httpx.AsyncClient(
         transport=ASGITransport(app=app),
@@ -482,13 +484,15 @@ async def test_error_handlers_emit_sanitized_error_response(
 
         cat_res = await client.get("/err/catalog", headers=headers)
         assert cat_res.status_code == 503
+        assert cat_res.headers["cache-control"] == "no-store"
         cat_err = ErrorResponse.model_validate(cat_res.json())
         assert cat_err.error_code == "catalog_unavailable"
         assert cat_err.retriable is True
         assert cat_err.request_id == cat_res.headers["X-Request-ID"]
         assert "secret123" not in cat_res.text
         assert "bearersecret999" not in cat_res.text
-        assert "Bearer ***" in cat_err.message
+        assert "google.serper.dev" not in cat_err.message
+        assert "Bearer ***" not in cat_err.message
 
         offer_res = await client.get("/err/offer", headers=headers)
         assert offer_res.status_code == 422
@@ -504,13 +508,16 @@ async def test_error_handlers_emit_sanitized_error_response(
 
         llm_res = await client.get("/err/llm", headers=headers)
         assert llm_res.status_code == 503
+        assert llm_res.headers["cache-control"] == "no-store"
         llm_err = ErrorResponse.model_validate(llm_res.json())
         assert llm_err.error_code == "llm_unavailable"
         assert llm_err.retriable is False
         assert "AIzaFakeSecretKey987654321" not in llm_res.text
+        assert "quota failed" not in llm_err.message
 
         boom_res = await client.get("/err/boom", headers=headers)
         assert boom_res.status_code == 500
+        assert boom_res.headers["cache-control"] == "no-store"
         boom_err = ErrorResponse.model_validate(boom_res.json())
         assert boom_err.error_code == "internal_error"
         assert boom_err.retriable is False
@@ -525,7 +532,12 @@ async def test_error_handlers_emit_sanitized_error_response(
 
     assert "supersecret" not in caplog.text
     assert "boomtoken888" not in caplog.text
+    assert "secret123" not in caplog.text
+    assert "bearersecret999" not in caplog.text
+    assert "AIzaFakeSecretKey987654321" not in caplog.text
     assert "Traceback (most recent call last):" not in caplog.text
+    assert "Bearer ***" in caplog.text
+    assert "http_500_unhandled" in caplog.text
 
 
 async def test_health_response_has_zero_secrets_and_degraded_flag() -> None:
@@ -547,11 +559,12 @@ async def test_health_response_has_zero_secrets_and_degraded_flag() -> None:
     ) as client:
         healthy_res = await client.get("/health")
         assert healthy_res.status_code == 200
+        assert healthy_res.headers["cache-control"] == "no-store"
         healthy_payload = HealthResponse.model_validate(healthy_res.json())
         assert healthy_payload.status == "ok"
         assert healthy_payload.cache_backend == "memory"
         assert healthy_payload.session_backend == "postgresql"
-        assert healthy_payload.version == "0.1.0"
+        assert healthy_payload.version == "0.1.0-rc3"
 
         # Simulate degraded cache & session fallback without mutating secrets.
         app.state.cache_degraded = True
@@ -794,3 +807,59 @@ def test_sse_framing_schemas_and_rate_limit_path_coverage() -> None:
     assert offers_evt.cache_layer == "miss"
     with pytest.raises(ValidationError):
         StreamIntentEvent.model_validate({"action": "search", "language": "ar", "extra": 1})
+
+
+async def test_f22_f67_resolve_error_language_slice_and_http_500_structured_json_log() -> None:
+    """F-22 / F-67 — _resolve_error_language slices at 512 chars & 500 logs http_500_unhandled."""
+    from commerce_ai.adapters.observability.logging import configure_logging
+
+    # F-22: Arabic beyond first 512 chars is not scanned (O(1) bounded scan).
+    assert _resolve_error_language(None, ("a" * 600) + "مرحبا") == "en"
+    assert _resolve_error_language(None, "مرحبا " + ("a" * 600)) == "ar"
+    assert _resolve_error_language("en", "مرحبا") == "en"
+    assert _resolve_error_language("ar", "hello") == "ar"
+
+    # F-67: Unhandled 500 emits structured http_500_unhandled JSON log with scrubbed fields.
+    secret_pw = "unhandled-500-pg-secret-99"
+    settings = _make_settings(
+        rate_limit_rpm=0,
+        log_json=True,
+        database_url=f"postgresql+asyncpg://user:{secret_pw}@db.internal/app",
+    )
+    app = _build_middleware_probe_app(settings)
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            res = await client.get(
+                "/err/boom",
+                headers={"X-Request-ID": "req-f67-500"},
+            )
+            assert res.status_code == 500
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    raw_output = log_stream.getvalue()
+    assert secret_pw not in raw_output
+    assert "supersecret" not in raw_output
+    assert "boomtoken888" not in raw_output
+    parsed_events = [json.loads(line) for line in raw_output.strip().splitlines() if line.strip()]
+    unhandled_events = [evt for evt in parsed_events if evt.get("event") == "http_500_unhandled"]
+    assert len(unhandled_events) == 1
+    evt = unhandled_events[0]
+    assert evt["level"] == "error"
+    assert evt["error_type"] == "RuntimeError"
+    assert evt["method"] == "GET"
+    assert evt["path"] == "/err/boom"
+    assert evt["status_code"] == 500
+    assert evt["request_id"] == "req-f67-500"
+    assert "supersecret" not in evt["reason"]
+    assert "boomtoken888" not in evt["reason"]
+    assert "Traceback" not in evt["reason"]

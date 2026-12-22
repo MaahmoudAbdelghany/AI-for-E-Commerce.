@@ -10,7 +10,19 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+from commerce_ai.agent.guardrails import check_input_guardrails
 from commerce_ai.agent.prompts import PROMPT_VERSION
+from commerce_ai.agent.templates import (
+    render_degraded_catalog_message,
+    render_off_topic_message,
+    render_refused_message,
+    render_store_support_message,
+)
+from commerce_ai.agent.tier0 import (
+    is_off_topic_message,
+    is_store_support_message,
+    normalize_digits_and_arabic,
+)
 from commerce_ai.api.dependencies import (
     get_catalog_provider,
     get_daily_quota_store,
@@ -24,7 +36,7 @@ from commerce_ai.api.dependencies import (
     get_telemetry_tracer,
     get_workflow,
 )
-from commerce_ai.api.errors import scrub_error_text
+from commerce_ai.api.errors import _resolve_error_language, scrub_error_text
 from commerce_ai.api.feedback import (
     hash_session_id,
     record_session_feedback,
@@ -76,7 +88,12 @@ from commerce_ai.domain.ports import (
 )
 from commerce_ai.domain.pricing import calculate_search_cost, calculate_turn_cost
 from commerce_ai.domain.ranking import rank_top_offers
-from commerce_ai.domain.resilience import CircuitBreakerRegistry
+from commerce_ai.domain.resilience import (
+    CircuitBreakerRegistry,
+    DeadlineBudget,
+    bind_deadline_budget,
+    reset_deadline_budget,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -149,19 +166,6 @@ def _get_session_repository(request: Request) -> SessionRepository:
     return cast(SessionRepository, repo)
 
 
-def _resolve_error_language(
-    explicit: Literal["ar", "en"] | None,
-    text: str = "",
-) -> Literal["ar", "en"]:
-    if explicit is not None:
-        return explicit
-    if any("\u0600" <= ch <= "\u06ff" for ch in text):
-        return "ar"
-    if text.strip() and text.isascii():
-        return "en"
-    return "ar"
-
-
 def _error_json_response(
     *,
     status_code: int,
@@ -178,7 +182,10 @@ def _error_json_response(
         request_id=request_id,
         details=None,
     )
-    headers = {"X-Request-ID": request_id}
+    headers = {
+        "X-Request-ID": request_id,
+        "Cache-Control": "no-store",
+    }
     if extra_headers:
         headers.update(extra_headers)
     return JSONResponse(
@@ -483,6 +490,7 @@ async def chat_turn(
     )
 
     response.headers["X-Session-Token"] = gate.signed_token
+    response.headers["Cache-Control"] = "no-store"
     if gate.spend_cap_mode:
         response.headers["X-Degraded-Mode"] = "spend_cap"
 
@@ -533,7 +541,7 @@ async def chat_turn_stream(
     headers: dict[str, str] = {
         "X-Session-Token": gate.signed_token,
         "X-Request-ID": request_id,
-        "Cache-Control": "no-cache, no-transform",
+        "Cache-Control": "no-cache, no-store, no-transform",
         "X-Accel-Buffering": "no",
     }
     if gate.spend_cap_mode:
@@ -592,135 +600,210 @@ async def direct_search(
 ) -> SearchResponse | JSONResponse:
     """Search regional Noon/Amazon offers and rank Top-3 deterministically with 0 LLM calls."""
     started = time.perf_counter()
-    client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
-    ip_quota = await daily_quota_store.check_and_increment(
-        "ip",
-        client_ip,
-        limit=settings.daily_ip_quota,
-    )
-    if not ip_quota.allowed:
-        return _daily_quota_exceeded_response(
-            scope="ip",
+    budget_token = bind_deadline_budget(DeadlineBudget(settings.request_deadline_seconds))
+    try:
+        # F-03: Enforce input guardrails on query & exclude_keywords BEFORE quota/cache/Serper/logs.
+        guard_max_chars = min(500, settings.guardrail_max_chars)
+        query_guard = check_input_guardrails(payload.query, max_chars=guard_max_chars)
+        if not query_guard.allowed:
+            return _error_json_response(
+                status_code=422,
+                error_code="guardrail_blocked",
+                message=render_refused_message(
+                    language=payload.language,
+                    reason_code=query_guard.reason_code,
+                ),
+                retriable=False,
+                request_id=request_id,
+            )
+
+        raw_exclude_keywords = getattr(payload, "exclude_keywords", ()) or ()
+        sanitized_exclude_keywords: list[str] = []
+        for raw_kw in raw_exclude_keywords:
+            kw_guard = check_input_guardrails(str(raw_kw), max_chars=guard_max_chars)
+            if not kw_guard.allowed:
+                return _error_json_response(
+                    status_code=422,
+                    error_code="guardrail_blocked",
+                    message=render_refused_message(
+                        language=payload.language,
+                        reason_code=kw_guard.reason_code,
+                    ),
+                    retriable=False,
+                    request_id=request_id,
+                )
+            sanitized_exclude_keywords.append(kw_guard.sanitized_message)
+
+        # F-44: Reject store-support and out-of-scope queries BEFORE spending IP/Serper quota.
+        folded_query = normalize_digits_and_arabic(query_guard.sanitized_message).strip()
+        if is_store_support_message(folded_query):
+            return _error_json_response(
+                status_code=422,
+                error_code="store_support_redirect",
+                message=render_store_support_message(language=payload.language),
+                retriable=False,
+                request_id=request_id,
+            )
+        if is_off_topic_message(folded_query):
+            return _error_json_response(
+                status_code=422,
+                error_code="out_of_scope",
+                message=render_off_topic_message(language=payload.language),
+                retriable=False,
+                request_id=request_id,
+            )
+
+        client_ip = extract_client_ip(request.scope, trusted_proxies=settings.trusted_proxy_cidrs)
+        ip_quota = await daily_quota_store.check_and_increment(
+            "ip",
+            client_ip,
+            limit=settings.daily_ip_quota,
+        )
+        if not ip_quota.allowed:
+            return _daily_quota_exceeded_response(
+                scope="ip",
+                language=payload.language,
+                retry_after_seconds=ip_quota.retry_after_seconds,
+                request_id=request_id,
+            )
+
+        intent = SearchIntent(
+            query=query_guard.sanitized_message,
+            country=payload.country,
+            store=payload.store,
+            max_budget=payload.max_budget,
+            min_rating=payload.min_rating,
+            exclude_keywords=tuple(sanitized_exclude_keywords),
+            include_accessories=payload.include_accessories,
             language=payload.language,
-            retry_after_seconds=ip_quota.retry_after_seconds,
-            request_id=request_id,
         )
 
-    intent = SearchIntent(
-        query=payload.query,
-        country=payload.country,
-        store=payload.store,
-        max_budget=payload.max_budget,
-        min_rating=payload.min_rating,
-        include_accessories=payload.include_accessories,
-        language=payload.language,
-    )
+        spend_cap_mode = False
+        if settings.spend_cap_enabled:
+            try:
+                spend_check = await spend_ledger.check_spend_cap(
+                    cap_usd=settings.daily_spend_cap_usd
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Spend ledger check_spend_cap failed cleanly on search (request_id=%s); "
+                    "failing closed: %s",
+                    request_id,
+                    scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
+                )
+                spend_cap_mode = True
+            else:
+                spend_cap_mode = spend_check.spend_cap_active
 
-    spend_cap_mode = False
-    if settings.spend_cap_enabled:
+        if spend_cap_mode:
+            cached_result = (
+                await catalog_provider.get_cached_offers(intent)
+                if isinstance(catalog_provider, CacheOnlyCatalogProvider)
+                else None
+            )
+            if cached_result is None:
+                miss_msg = (
+                    "تم الوصول إلى الحد اليومي للبحث المباشر حالياً ولا تتوفر نتائج مخزنة مطابقة."
+                    if payload.language == "ar"
+                    else "Daily live-search budget cap reached and no cached results are available."
+                )
+                return _error_json_response(
+                    status_code=503,
+                    error_code="spend_cap_cache_miss",
+                    message=miss_msg,
+                    retriable=True,
+                    request_id=request_id,
+                    extra_headers={"X-Degraded-Mode": "spend_cap"},
+                )
+            catalog_result = cached_result
+            response.headers["X-Degraded-Mode"] = "spend_cap"
+        else:
+            try:
+                catalog_result = await catalog_provider.search_offers(intent)
+            except CatalogProviderError as exc:
+                if exc.billable_credits > 0:
+                    failed_search_cost = calculate_search_cost(
+                        source_mode=CatalogSourceMode.LIVE,
+                        cache_hit=False,
+                        serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+                        catalog_credits=exc.billable_credits,
+                    )
+                    await _safe_record_spend(
+                        spend_ledger=spend_ledger,
+                        amount_usd=failed_search_cost.total_cost_usd,
+                        request_id=request_id,
+                        source="search",
+                        settings=settings,
+                    )
+                safe_reason = scrub_error_text(exc.reason or str(exc), settings=settings)
+                logger.warning(
+                    "Direct search catalog provider unavailable (provider=%s, request_id=%s): %s",
+                    exc.provider,
+                    request_id,
+                    safe_reason,
+                )
+                return _error_json_response(
+                    status_code=503,
+                    error_code="catalog_unavailable",
+                    message=render_degraded_catalog_message(
+                        language=payload.language,
+                        retriable=exc.retriable,
+                    ),
+                    retriable=exc.retriable,
+                    request_id=request_id,
+                )
+
+        ranking_result = rank_top_offers(
+            catalog_result.offers,
+            intent,
+            config=settings.scoring,
+        )
+        latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+        search_cost = calculate_search_cost(
+            source_mode=catalog_result.source_mode,
+            cache_hit=catalog_result.cache_hit,
+            serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+            catalog_credits=catalog_result.billable_credits,
+        )
+        await _safe_record_spend(
+            spend_ledger=spend_ledger,
+            amount_usd=search_cost.total_cost_usd,
+            request_id=request_id,
+            source="search",
+            settings=settings,
+        )
+
+        search_trace = SearchTraceRecord(
+            request_id=request_id,
+            intent=intent,
+            source_mode=catalog_result.source_mode,
+            cache_hit=catalog_result.cache_hit,
+            total_candidates=ranking_result.total_candidates,
+            returned_offers_count=len(ranking_result.ranked_offers),
+            filtered_accessories_count=ranking_result.filtered_accessories_count,
+            filtered_outliers_count=ranking_result.filtered_outliers_count,
+            degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
+            latency_ms=latency_ms,
+            cost=search_cost,
+        )
         try:
-            spend_check = await spend_ledger.check_spend_cap(cap_usd=settings.daily_spend_cap_usd)
+            await telemetry_tracer.record_direct_search(search_trace)
         except Exception as exc:
             logger.warning(
-                "Spend ledger check_spend_cap failed cleanly on search (request_id=%s); "
-                "failing closed: %s",
-                request_id,
+                "Telemetry tracer failed cleanly during direct search: %s",
                 scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
             )
-            spend_cap_mode = True
-        else:
-            spend_cap_mode = spend_check.spend_cap_active
-
-    if spend_cap_mode:
-        cached_result = (
-            await catalog_provider.get_cached_offers(intent)
-            if isinstance(catalog_provider, CacheOnlyCatalogProvider)
-            else None
+        response.headers["Cache-Control"] = "no-store"
+        return SearchResponse(
+            intent=intent,
+            ranking_result=ranking_result,
+            source_mode=catalog_result.source_mode,
+            cache_hit=catalog_result.cache_hit,
+            latency_ms=latency_ms,
+            request_id=request_id,
         )
-        if cached_result is None:
-            miss_msg = (
-                "تم الوصول إلى الحد اليومي للبحث المباشر حالياً ولا تتوفر نتائج مخزنة مطابقة."
-                if payload.language == "ar"
-                else "Daily live-search budget cap reached and no cached results are available."
-            )
-            return _error_json_response(
-                status_code=503,
-                error_code="spend_cap_cache_miss",
-                message=miss_msg,
-                retriable=True,
-                request_id=request_id,
-                extra_headers={"X-Degraded-Mode": "spend_cap"},
-            )
-        catalog_result = cached_result
-        response.headers["X-Degraded-Mode"] = "spend_cap"
-    else:
-        try:
-            catalog_result = await catalog_provider.search_offers(intent)
-        except CatalogProviderError as exc:
-            if exc.billable_credits > 0:
-                failed_search_cost = calculate_search_cost(
-                    source_mode=CatalogSourceMode.LIVE,
-                    cache_hit=False,
-                    serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
-                    catalog_credits=exc.billable_credits,
-                )
-                await _safe_record_spend(
-                    spend_ledger=spend_ledger,
-                    amount_usd=failed_search_cost.total_cost_usd,
-                    request_id=request_id,
-                    source="search",
-                    settings=settings,
-                )
-            raise
-
-    ranking_result = rank_top_offers(
-        catalog_result.offers,
-        intent,
-        config=settings.scoring,
-    )
-    latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
-    search_cost = calculate_search_cost(
-        source_mode=catalog_result.source_mode,
-        cache_hit=catalog_result.cache_hit,
-        serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
-        catalog_credits=catalog_result.billable_credits,
-    )
-    await _safe_record_spend(
-        spend_ledger=spend_ledger,
-        amount_usd=search_cost.total_cost_usd,
-        request_id=request_id,
-        source="search",
-        settings=settings,
-    )
-
-    search_trace = SearchTraceRecord(
-        request_id=request_id,
-        intent=intent,
-        source_mode=catalog_result.source_mode,
-        cache_hit=catalog_result.cache_hit,
-        total_candidates=ranking_result.total_candidates,
-        returned_offers_count=len(ranking_result.ranked_offers),
-        filtered_accessories_count=ranking_result.filtered_accessories_count,
-        filtered_outliers_count=ranking_result.filtered_outliers_count,
-        degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
-        latency_ms=latency_ms,
-        cost=search_cost,
-    )
-    try:
-        await telemetry_tracer.record_direct_search(search_trace)
-    except Exception as exc:
-        logger.warning(
-            "Telemetry tracer failed cleanly during direct search: %s",
-            scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
-        )
-    return SearchResponse(
-        intent=intent,
-        ranking_result=ranking_result,
-        source_mode=catalog_result.source_mode,
-        cache_hit=catalog_result.cache_hit,
-        latency_ms=latency_ms,
-        request_id=request_id,
-    )
+    finally:
+        reset_deadline_budget(budget_token)
 
 
 @router.post(
@@ -939,6 +1022,216 @@ async def list_markets(
     return MarketsResponse(markets=markets, request_id=request_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _ReadinessSnapshot:
+    fatal: bool
+    status: Literal["ok", "degraded", "unready"]
+    version: str
+    app_env: str
+    catalog_mode: str
+    llm_mode: str
+    cache_backend: str
+    session_backend: str
+    components: dict[str, Literal["ok", "degraded"]]
+    circuit_breakers: dict[str, str]
+
+
+def _resolve_release_version(request: Request) -> str:
+    raw_settings = getattr(request.app.state, "settings", None)
+    if isinstance(raw_settings, AppSettings):
+        return raw_settings.app_release
+    return "0.1.0-rc3"
+
+
+def _collect_readiness_snapshot(request: Request) -> _ReadinessSnapshot:
+    """Inspect runtime dependency states without performing external network I/O."""
+    raw_settings = getattr(request.app.state, "settings", None)
+    if not isinstance(raw_settings, AppSettings):
+        return _ReadinessSnapshot(
+            fatal=True,
+            status="unready",
+            version="0.1.0-rc3",
+            app_env="unknown",
+            catalog_mode="unknown",
+            llm_mode="unknown",
+            cache_backend="unknown",
+            session_backend="unknown",
+            components={},
+            circuit_breakers={},
+        )
+
+    startup_failed = bool(getattr(request.app.state, "startup_failed", False))
+    repo = getattr(request.app.state, "session_repository", None)
+    session_signer = getattr(request.app.state, "session_signer", None)
+    quota_store = getattr(request.app.state, "daily_quota_store", None)
+    spend_ledger = getattr(request.app.state, "spend_ledger", None)
+    if (
+        startup_failed
+        or repo is None
+        or session_signer is None
+        or quota_store is None
+        or spend_ledger is None
+    ):
+        return _ReadinessSnapshot(
+            fatal=True,
+            status="unready",
+            version=raw_settings.app_release,
+            app_env=raw_settings.app_env,
+            catalog_mode=raw_settings.catalog_mode,
+            llm_mode=raw_settings.llm_mode,
+            cache_backend=str(getattr(request.app.state, "cache_backend", "unknown")),
+            session_backend=str(getattr(request.app.state, "session_backend", "unknown")),
+            components={},
+            circuit_breakers={},
+        )
+
+    cache_backend = str(getattr(request.app.state, "cache_backend", "custom"))
+    cache_store = getattr(request.app.state, "cache_store", None)
+    cache_degraded = (
+        bool(getattr(request.app.state, "cache_degraded", False))
+        or bool(getattr(cache_store, "is_degraded", False))
+        or bool(getattr(cache_store, "is_circuit_open", False))
+    )
+
+    if hasattr(repo, "backend_name") and hasattr(repo, "is_degraded"):
+        session_backend = str(repo.backend_name)
+        session_degraded = bool(repo.is_degraded)
+    else:
+        session_backend = str(getattr(request.app.state, "session_backend", "custom"))
+        session_degraded = bool(getattr(request.app.state, "session_degraded", False))
+
+    limiter = getattr(request.app.state, "rate_limiter", None)
+    rate_limiter_degraded = (
+        bool(getattr(request.app.state, "rate_limiter_degraded", False))
+        or bool(getattr(limiter, "is_degraded", False))
+        or bool(getattr(limiter, "is_circuit_open", False))
+    )
+
+    quota_degraded = bool(getattr(quota_store, "is_degraded", False)) or bool(
+        getattr(quota_store, "is_circuit_open", False)
+    )
+
+    spend_ledger_degraded = (
+        type(spend_ledger).__name__ == "FailClosedSpendLedger"
+        or bool(getattr(spend_ledger, "is_degraded", False))
+        or bool(getattr(spend_ledger, "is_circuit_open", False))
+        or bool(getattr(spend_ledger, "is_fail_closed", False))
+        or bool(getattr(spend_ledger, "_pending_unrecorded_micro_by_day", None))
+    )
+
+    breakers = get_optional_circuit_breakers(request)
+    breaker_states = (
+        {str(name): str(state) for name, state in breakers.snapshot().items()}
+        if breakers is not None
+        else {}
+    )
+    breakers_degraded = any(state != "closed" for state in breaker_states.values())
+
+    components: dict[str, Literal["ok", "degraded"]] = {
+        "cache": "degraded" if cache_degraded else "ok",
+        "session": "degraded" if session_degraded else "ok",
+        "rate_limiter": "degraded" if rate_limiter_degraded else "ok",
+        "daily_quota": "degraded" if quota_degraded else "ok",
+        "spend_ledger": "degraded" if spend_ledger_degraded else "ok",
+        "circuit_breakers": "degraded" if breakers_degraded else "ok",
+    }
+    any_degraded = any(value == "degraded" for value in components.values())
+    status: Literal["ok", "degraded"] = "degraded" if any_degraded else "ok"
+    return _ReadinessSnapshot(
+        fatal=False,
+        status=status,
+        version=raw_settings.app_release,
+        app_env=raw_settings.app_env,
+        catalog_mode=raw_settings.catalog_mode,
+        llm_mode=raw_settings.llm_mode,
+        cache_backend=cache_backend,
+        session_backend=session_backend,
+        components=components,
+        circuit_breakers=breaker_states,
+    )
+
+
+@router.get(
+    "/livez",
+    tags=["system"],
+    summary="Process liveness probe with zero external dependencies",
+    responses=_DEFAULT_RESPONSES,
+)
+async def liveness_probe(request: Request, response: Response) -> dict[str, str]:
+    """Always return HTTP 200 when the event loop is alive without inspecting external deps."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"status": "ok", "version": _resolve_release_version(request)}
+
+
+@router.head(
+    "/livez",
+    tags=["system"],
+    summary="HEAD process liveness probe with zero external dependencies",
+    responses=_DEFAULT_RESPONSES,
+)
+async def liveness_probe_head() -> Response:
+    """Return HTTP 200 with empty body and no-store caching for container liveness probes."""
+    return Response(status_code=200, headers={"Cache-Control": "no-store"})
+
+
+@router.get(
+    "/readyz",
+    tags=["system"],
+    summary="Operational readiness probe reporting graceful degradation without crash-looping",
+    responses={
+        **_DEFAULT_RESPONSES,
+        503: {"description": "Fatal startup or configuration failure"},
+    },
+)
+async def readiness_probe(request: Request) -> JSONResponse:
+    """Return 200 (ok/degraded) preserving INV-08, or 503 strictly on fatal startup failure."""
+    snap = _collect_readiness_snapshot(request)
+    headers = {"Cache-Control": "no-store"}
+    if snap.fatal:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unready", "version": snap.version},
+            headers=headers,
+        )
+    if snap.app_env == "production":
+        payload: dict[str, Any] = {
+            "status": snap.status,
+            "version": snap.version,
+            "components": snap.components,
+        }
+    else:
+        payload = {
+            "status": snap.status,
+            "version": snap.version,
+            "app_env": snap.app_env,
+            "catalog_mode": snap.catalog_mode,
+            "llm_mode": snap.llm_mode,
+            "cache_backend": snap.cache_backend,
+            "session_backend": snap.session_backend,
+            "components": snap.components,
+            "circuit_breakers": snap.circuit_breakers,
+        }
+    return JSONResponse(status_code=200, content=payload, headers=headers)
+
+
+@router.head(
+    "/readyz",
+    tags=["system"],
+    summary="HEAD operational readiness probe",
+    responses={
+        **_DEFAULT_RESPONSES,
+        503: {"description": "Fatal startup or configuration failure"},
+    },
+)
+async def readiness_probe_head(request: Request) -> Response:
+    """Return 200 (ok/degraded) or 503 (fatal startup failure) with empty body and no-store."""
+    snap = _collect_readiness_snapshot(request)
+    return Response(
+        status_code=503 if snap.fatal else 200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get(
     "/health",
     response_model=HealthResponse,
@@ -948,27 +1241,36 @@ async def list_markets(
 )
 async def health_check(
     request: Request,
+    response: Response,
     settings: Annotated[AppSettings, Depends(get_settings)],
-) -> HealthResponse:
-    """Expose secret-free operational modes and active cache/session backends."""
-    cache_backend = str(getattr(request.app.state, "cache_backend", "custom"))
-    cache_degraded = bool(getattr(request.app.state, "cache_degraded", False))
-
-    repo = getattr(request.app.state, "session_repository", None)
-    if repo is not None and hasattr(repo, "backend_name") and hasattr(repo, "is_degraded"):
-        session_backend = str(repo.backend_name)
-        session_degraded = bool(repo.is_degraded)
-    else:
-        session_backend = str(getattr(request.app.state, "session_backend", "custom"))
-        session_degraded = bool(getattr(request.app.state, "session_degraded", False))
-
-    status: Literal["ok", "degraded"] = "degraded" if (cache_degraded or session_degraded) else "ok"
+) -> HealthResponse | JSONResponse:
+    """Expose secret-free operational modes in dev/staging and redacted status in production."""
+    snap = _collect_readiness_snapshot(request)
+    status: Literal["ok", "degraded"] = "ok" if snap.status == "ok" else "degraded"
+    response.headers["Cache-Control"] = "no-store"
+    if settings.app_env == "production":
+        return JSONResponse(
+            status_code=200,
+            content={"status": status, "version": settings.app_release},
+            headers={"Cache-Control": "no-store"},
+        )
     return HealthResponse(
         status=status,
         app_env=settings.app_env,
         catalog_mode=settings.catalog_mode,
         llm_mode=settings.llm_mode,
-        cache_backend=cache_backend,
-        session_backend=session_backend,
-        version="0.1.0",
+        cache_backend=snap.cache_backend,
+        session_backend=snap.session_backend,
+        version=settings.app_release,
     )
+
+
+@router.head(
+    "/health",
+    tags=["system"],
+    summary="HEAD backward-compatible health probe",
+    responses=_DEFAULT_RESPONSES,
+)
+async def health_check_head() -> Response:
+    """Return HTTP 200 with empty body and no-store caching for backward-compatible probes."""
+    return Response(status_code=200, headers={"Cache-Control": "no-store"})
