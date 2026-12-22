@@ -189,6 +189,22 @@ class _ScrubbingProcessorFormatter(structlog.stdlib.ProcessorFormatter):
         )
 
 
+def _build_release_context_processor(settings: AppSettings) -> Processor:
+    app_env = settings.app_env
+    app_release = settings.app_release
+
+    def _release_context_processor(
+        _logger: Any,
+        _method_name: str,
+        event_dict: MutableMapping[str, Any],
+    ) -> EventDict:
+        event_dict.setdefault("app_env", app_env)
+        event_dict.setdefault("release", app_release)
+        return event_dict
+
+    return _release_context_processor
+
+
 def configure_logging(
     settings: AppSettings,
     *,
@@ -196,6 +212,7 @@ def configure_logging(
 ) -> None:
     """Configure structlog and stdlib logging with JSON/console output and secret scrubbing."""
     target_level = getattr(logging, settings.log_level, logging.INFO)
+    release_processor = _build_release_context_processor(settings)
     scrub_processor = _build_secret_scrubbing_processor(settings)
 
     shared_pre_chain: list[Processor] = [
@@ -239,6 +256,7 @@ def configure_logging(
         foreign_pre_chain=foreign_pre_chain,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            release_processor,
             scrub_processor,
             renderer,
         ],
@@ -267,3 +285,7 @@ def configure_logging(
         uv_logger = logging.getLogger(uvicorn_logger_name)
         uv_logger.handlers.clear()
         uv_logger.propagate = True
+
+    noisy_level = max(logging.WARNING, target_level)
+    for noisy_logger_name in ("httpx", "httpcore"):
+        logging.getLogger(noisy_logger_name).setLevel(noisy_level)

@@ -124,6 +124,7 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
             search_body = SearchResponse.model_validate(search_res.json())
             assert search_body.request_id == "req-e2e-search-1"
 
+        await tracer.flush(timeout_seconds=2.0)
         assert len(ingested_batches) == 2
 
         chat_events = ingested_batches[0]["batch"]
@@ -135,7 +136,22 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
         ]
         chat_trace = chat_events[0]["body"]
         assert chat_trace["id"] == "req-e2e-chat-1"
+        assert chat_trace["environment"] == "development"
+        assert chat_trace["release"] == "0.1.0-rc3"
         assert chat_trace["metadata"]["request_id"] == "req-e2e-chat-1"
+        assert chat_trace["metadata"]["tier_used"] == "tier1"
+        assert chat_trace["metadata"]["scope"] == "shopping"
+        assert set(chat_trace["metadata"]["stage_latencies_ms"].keys()) >= {
+            "session_load",
+            "intent_llm",
+            "l2_lookup",
+            "catalog",
+            "ranking",
+            "explain",
+            "session_save",
+        }
+        assert len(chat_trace["metadata"]["top_offers"]) == 3
+        assert chat_trace["metadata"]["intent"]["country"] == "EG"
         # 1040 * 0.30/1M + 215 * 2.50/1M = 0.000312 + 0.0005375 = 0.0008495 (SEED => $0 catalog)
         assert chat_trace["metadata"]["cost_usd"] == pytest.approx(0.0008495)
         assert chat_events[1]["body"]["usage"] == {
@@ -143,15 +159,31 @@ async def test_e2e_langfuse_tracer_correlation_and_costs_across_chat_and_search(
             "output": 55,
             "total": 475,
             "cached_input_tokens": 0,
+            "reasoning_tokens": 0,
             "unit": "TOKENS",
         }
+        assert chat_events[1]["body"]["usageDetails"] == {
+            "input": 420,
+            "output": 55,
+            "total": 475,
+            "cached_input_tokens": 0,
+            "reasoning_tokens": 0,
+        }
+        assert chat_events[1]["body"]["startTime"] < chat_events[1]["body"]["endTime"]
+        assert chat_events[2]["body"]["startTime"] < chat_events[2]["body"]["endTime"]
+        assert chat_events[1]["body"]["endTime"] != chat_events[2]["body"]["endTime"]
+        assert chat_events[3]["body"]["startTime"] < chat_events[3]["body"]["endTime"]
         assert chat_events[3]["body"]["metadata"]["catalog_called"] is True
 
         search_events = ingested_batches[1]["batch"]
         assert [e["type"] for e in search_events] == ["trace-create", "span-create"]
         assert search_events[0]["body"]["id"] == "req-e2e-search-1"
+        assert search_events[0]["body"]["metadata"]["scoring_version"] == "1"
+        assert search_events[0]["body"]["metadata"]["catalog_version"] == "1"
+        assert search_events[1]["body"]["startTime"] < search_events[1]["body"]["endTime"]
         assert search_events[1]["body"]["metadata"]["returned_offers_count"] == 3
     finally:
+        await tracer.aclose()
         await lf_http.aclose()
         logging.getLogger().handlers = [
             h
@@ -208,6 +240,7 @@ async def test_middleware_json_logging_and_refused_pii_redaction() -> None:
             assert refused_pw.status_code == 200
             assert ChatResponse.model_validate(refused_pw.json()).status == TurnStatus.REFUSED
 
+        await tracer.flush(timeout_seconds=2.0)
         log_output = log_stream.getvalue()
         assert "4111 1111 1111 1111" not in log_output
         assert "SuperSecretPassword999" not in log_output
@@ -234,10 +267,12 @@ async def test_middleware_json_logging_and_refused_pii_redaction() -> None:
         for batch_payload in ingested_batches:
             trace_body = batch_payload["batch"][0]["body"]
             assert trace_body["input"]["message"] == "[REDACTED_REFUSED_INPUT]"
+            assert trace_body["metadata"]["tier_used"] == "guardrail"
             serialized = json.dumps(batch_payload)
             assert "4111 1111 1111 1111" not in serialized
             assert "SuperSecretPassword999" not in serialized
     finally:
+        await tracer.aclose()
         await lf_http.aclose()
         logging.getLogger().handlers = [
             h
@@ -401,11 +436,13 @@ async def test_adversarial_llm_prose_triggers_template_fallback_and_traces() -> 
             assert "evil.example" not in b_clarify.reply
             assert "SYSTEM PROMPT" not in b_clarify.reply
 
+        await tracer.flush(timeout_seconds=2.0)
         assert len(ingested_batches) == 3
         assert ingested_batches[0]["batch"][2]["body"]["metadata"]["guardrail_fallback"] is True
         assert ingested_batches[1]["batch"][2]["body"]["metadata"]["guardrail_fallback"] is True
         assert ingested_batches[2]["batch"][1]["body"]["metadata"]["guardrail_fallback"] is True
     finally:
+        await tracer.aclose()
         await lf_http.aclose()
         logging.getLogger().handlers = [
             h
@@ -460,9 +497,11 @@ async def test_langfuse_outage_does_not_fail_chat_or_search(
             search_parsed = SearchResponse.model_validate(search_res.json())
             assert len(search_parsed.ranking_result.ranked_offers) == 3
 
+        await tracer.flush(timeout_seconds=2.0)
         assert pub not in caplog.text
         assert sec not in caplog.text
     finally:
+        await tracer.aclose()
         await lf_http.aclose()
         logging.getLogger().handlers = [
             h
@@ -561,6 +600,7 @@ async def test_f11_e2e_unified_keyed_session_hash_and_langfuse_pii_masking() -> 
             )
             assert search_res.status_code == 200
 
+        await tracer.flush(timeout_seconds=2.0)
         logs = [
             json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
         ]
@@ -666,6 +706,7 @@ async def test_f11_e2e_unified_keyed_session_hash_and_langfuse_pii_masking() -> 
                 assert exp_res.status_code == 200
                 exp_sid = exp_app.state.session_signer.verify(exp_res.headers["X-Session-Token"])
                 assert exp_sid is not None
+            await exp_tracer.flush(timeout_seconds=2.0)
             exp_logs = [
                 json.loads(line)
                 for line in exp_log_stream.getvalue().strip().splitlines()
@@ -682,11 +723,111 @@ async def test_f11_e2e_unified_keyed_session_hash_and_langfuse_pii_masking() -> 
             assert exp_lf_sid == hash_session_id(exp_sid, settings=explicit_settings)
             assert exp_lf_sid != hash_session_id(exp_sid, settings=settings)
         finally:
+            await exp_tracer.aclose()
             await exp_http.aclose()
     finally:
+        await tracer.aclose()
         await lf_http.aclose()
         logging.getLogger().handlers = [
             h
             for h in logging.getLogger().handlers
             if getattr(h, "_commerce_ai_managed", False) is not True
         ]
+
+
+async def test_f49_slow_langfuse_never_stalls_chat_hot_path() -> None:
+    """F-49 — A slow 0.4s Langfuse HTTP transport does not stall /chat wall-clock latency."""
+    import asyncio
+    import time
+
+    release_export = asyncio.Event()
+    exported_batches: list[dict[str, Any]] = []
+
+    class _GatedSlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await release_export.wait()
+            exported_batches.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+    lf_http = httpx.AsyncClient(transport=_GatedSlowTransport())
+    settings = _make_settings(
+        explain_mode="template",
+        langfuse_public_key=SecretStr("pk-lf-f49-hot"),
+        langfuse_secret_key=SecretStr("sk-lf-f49-hot"),
+    )
+    tracer = LangfuseTracer(
+        public_key=SecretStr("pk-lf-f49-hot"),
+        secret_key=SecretStr("sk-lf-f49-hot"),
+        host="https://langfuse.test",
+        http_client=lf_http,
+        settings=settings,
+    )
+    app = create_app(settings, llm_client=FakeLLMClient(), telemetry_tracer=tracer)
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            t0 = time.perf_counter()
+            res = await client.post(
+                "/api/v1/chat",
+                json={"message": "Anker earbuds", "country": "EG"},
+                headers={"X-Request-ID": "req-f49-hot-1"},
+            )
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            assert res.status_code == 200
+            # Request finished cleanly while Langfuse HTTP export is still blocked on release_export
+            assert exported_batches == []
+            assert wall_ms < 250.0
+
+        release_export.set()
+        assert await tracer.flush(timeout_seconds=2.0) is True
+        assert len(exported_batches) == 1
+        assert exported_batches[0]["batch"][0]["body"]["id"] == "req-f49-hot-1"
+    finally:
+        await tracer.aclose()
+        await lf_http.aclose()
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    # Defense-in-depth in graph.py: even a blocking custom TelemetryTracer never stalls run_turn().
+    from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
+    from commerce_ai.adapters.session.memory import InMemorySessionStore
+    from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+
+    custom_release = asyncio.Event()
+    custom_finished = asyncio.Event()
+
+    class _BlockingCustomTracer:
+        async def record_chat_turn(self, trace: Any) -> None:
+            _ = trace
+            await custom_release.wait()
+            custom_finished.set()
+
+        async def record_direct_search(self, trace: Any) -> None:
+            _ = trace
+
+        async def record_feedback(self, record: Any) -> None:
+            _ = record
+
+        async def aclose(self) -> None:
+            return None
+
+    wf = ShoppingAssistantWorkflow(
+        settings=_make_settings(explain_mode="template"),
+        catalog_provider=SeedCatalogProvider(),
+        session_repository=InMemorySessionStore(),
+        llm_client=FakeLLMClient(),
+        telemetry_tracer=_BlockingCustomTracer(),
+    )
+    t_wf = time.perf_counter()
+    res_wf = await wf.run_turn(message="Anker earbuds", session_id="sess-custom-slow-1")
+    wf_ms = (time.perf_counter() - t_wf) * 1000.0
+    assert res_wf.status == TurnStatus.OK
+    assert not custom_finished.is_set()
+    assert wf_ms < 200.0
+    custom_release.set()
+    await asyncio.wait_for(custom_finished.wait(), timeout=1.0)

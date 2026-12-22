@@ -584,8 +584,11 @@ class ChatTurnResult(BaseModel):
     tier_used: str | None = None
     llm_fallback_used: bool = False
     tokens_in: int = Field(default=0, ge=0)
+    tokens_cached_in: int = Field(default=0, ge=0)
     tokens_out: int = Field(default=0, ge=0)
+    tokens_reasoning: int = Field(default=0, ge=0)
     llm_provider: str = "none"
+    llm_model: str | None = None
 
     @field_validator("session_id")
     @classmethod
@@ -609,11 +612,15 @@ class TurnTraceRecord(BaseModel):
     country: CountryCode
     intent: SearchIntent | None = None
     llm_calls: tuple[LLMCallUsage, ...] = ()
+    cached_input_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
     catalog_called: bool = False
     catalog_cache_hit: bool = False
     catalog_source_mode: CatalogSourceMode | None = None
+    catalog_billable_credits: int | None = Field(default=None, ge=0)
     catalog_candidates_count: int = Field(default=0, ge=0)
     top_offers_count: int = Field(default=0, ge=0)
+    top_offers_summary: tuple[dict[str, Any], ...] = ()
     filtered_accessories_count: int = Field(default=0, ge=0)
     filtered_outliers_count: int = Field(default=0, ge=0)
     used_rule_intent_fallback: bool = False
@@ -623,7 +630,13 @@ class TurnTraceRecord(BaseModel):
     cache_layer: Literal["l2", "l1", "miss"] | None = None
     prompt_version: str | None = None
     scoring_version: str | None = None
+    scoring_fingerprint: str | None = None
     catalog_version: str | None = None
+    breaker_states: dict[str, str] = Field(default_factory=dict)
+    stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
+    stage_spans: dict[str, tuple[str, str]] = Field(default_factory=dict)
+    app_env: str | None = None
+    app_release: str | None = None
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     cost: CostBreakdown | None = None
 
@@ -639,9 +652,16 @@ class SearchTraceRecord(BaseModel):
     cache_hit: bool = False
     total_candidates: int = Field(default=0, ge=0)
     returned_offers_count: int = Field(default=0, ge=0)
+    top_offers_summary: tuple[dict[str, Any], ...] = ()
     filtered_accessories_count: int = Field(default=0, ge=0)
     filtered_outliers_count: int = Field(default=0, ge=0)
     degraded_fewer_than_k: bool = False
+    scoring_version: str | None = None
+    catalog_version: str | None = None
+    breaker_states: dict[str, str] = Field(default_factory=dict)
+    stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
+    app_env: str | None = None
+    app_release: str | None = None
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     cost: CostBreakdown | None = None
 

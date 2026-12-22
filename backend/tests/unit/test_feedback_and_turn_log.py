@@ -24,6 +24,7 @@ from commerce_ai.api.feedback import (
 from commerce_ai.api.schemas import FeedbackRequest, FeedbackResponse
 from commerce_ai.api.turn_logging import (
     emit_chat_turn_completed_log,
+    emit_direct_search_completed_log,
     emit_feedback_recorded_log,
     emit_spend_recorded_log,
 )
@@ -450,6 +451,8 @@ def test_standardized_turn_spend_and_feedback_log_events() -> None:
         "request_id",
         "session_hash",
         "rating",
+        "app_env",
+        "release",
     }
     assert raw_secret not in stream.getvalue()
 
@@ -495,3 +498,134 @@ def test_standardized_turn_spend_and_feedback_log_events() -> None:
     assert keyed_lines[0]["session_hash"] == expected_keyed_hash
     assert keyed_lines[1]["session_hash"] == expected_keyed_hash
     assert raw_sid not in keyed_stream.getvalue()
+
+
+def test_f46_f67_f73_f77_f80_turn_logging_degraded_tier_tokens_and_direct_search() -> None:
+    """F-46/67/73/77/80 — degraded_reason flag, tier normalization, full fields & search log."""
+    settings = AppSettings(
+        _env_file=None,
+        log_json=True,
+        app_env="staging",
+        app_release="0.1.0-rc3",
+        catalog_version="v2026.12",
+        session_signing_secret=SecretStr("staging-turn-logging-secret-32-bytes!!"),
+    )
+    stream = io.StringIO()
+    configure_logging(settings, stream=stream)
+    try:
+        # F-67 + F-77 + F-80: status="ok" with non-null degraded_reason -> degraded=True;
+        # rule_fallback / tier2 normalized to "rule_fallback"; cache_hit_type + token fields.
+        emit_chat_turn_completed_log(
+            endpoint="chat",
+            cache_layer="l2",
+            prompt_version="1",
+            scoring_version="1",
+            catalog_version="v2026.12",
+            latency_ms=42.5,
+            request_id="req-f67-1",
+            session_hash="c" * 32,
+            settings=settings,
+            tier="tier2",
+            status="ok",
+            action="search",
+            degraded_reason="llm_provider_error:groq",
+            top_offers_count=3,
+            tokens_in=450,
+            cached_input_tokens=120,
+            tokens_out=95,
+            reasoning_tokens=20,
+            llm_provider="groq",
+            llm_model="groq/openai/gpt-oss-20b",
+            stage_latencies_ms={"session_load": 1.2, "intent_llm": 30.5, "l2_lookup": 0.9},
+        )
+        # F-77: refused turn mislabeled as tier0 normalizes cleanly to "guardrail".
+        emit_chat_turn_completed_log(
+            endpoint="chat",
+            cache_layer=None,
+            prompt_version="1",
+            scoring_version="1",
+            catalog_version="v2026.12",
+            latency_ms=1.1,
+            request_id="req-f77-refused",
+            session_hash="c" * 32,
+            settings=settings,
+            tier="tier0",
+            status="refused",
+            action="refuse",
+        )
+        # F-73 + F-80: spend_recorded emits model, tokens, versions, app_env, release.
+        emit_spend_recorded_log(
+            request_id="req-f67-1",
+            cost_usd=Decimal("0.001120"),
+            source="chat",
+            llm_model="groq/openai/gpt-oss-20b",
+            cached_input_tokens=120,
+            reasoning_tokens=20,
+            settings=settings,
+        )
+        # F-46: direct_search_completed structured log helper.
+        emit_direct_search_completed_log(
+            request_id="req-f46-search",
+            country="AE",
+            store="amazon",
+            language="en",
+            source_mode="live",
+            cache_hit=True,
+            total_candidates=9,
+            returned_offers_count=3,
+            filtered_accessories_count=2,
+            filtered_outliers_count=1,
+            degraded_fewer_than_k=False,
+            latency_ms=18.4,
+            cost_usd=Decimal("0.0"),
+            breaker_states={"serper": "closed"},
+            stage_latencies_ms={"catalog": 14.2, "ranking": 1.5},
+            settings=settings,
+        )
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    events = [json.loads(line) for line in stream.getvalue().strip().splitlines() if line.strip()]
+    assert len(events) == 4
+    turn_deg, turn_ref, spend_evt, search_evt = events
+
+    assert turn_deg["degraded"] is True
+    assert turn_deg["tier"] == "rule_fallback"
+    assert turn_deg["cache_hit"] is True
+    assert turn_deg["cache_hit_type"] == "l2"
+    assert turn_deg["llm_model"] == "groq/openai/gpt-oss-20b"
+    assert turn_deg["cached_input_tokens"] == 120
+    assert turn_deg["reasoning_tokens"] == 20
+    assert turn_deg["top_offers_count"] == 3
+    assert turn_deg["action"] == "search"
+    assert turn_deg["stage_latencies_ms"]["intent_llm"] == pytest.approx(30.5)
+    assert turn_deg["app_env"] == "staging"
+    assert turn_deg["release"] == "0.1.0-rc3"
+
+    assert turn_ref["tier"] == "guardrail"
+    assert turn_ref["cache_hit"] is False
+    assert turn_ref["cache_hit_type"] == "none"
+    assert turn_ref["degraded"] is False
+
+    assert spend_evt["event"] == "spend_recorded"
+    assert spend_evt["llm_model"] == "groq/openai/gpt-oss-20b"
+    assert spend_evt["cached_input_tokens"] == 120
+    assert spend_evt["reasoning_tokens"] == 20
+    assert spend_evt["scoring_version"] == "1"
+    assert spend_evt["catalog_version"] == "v2026.12"
+    assert spend_evt["app_env"] == "staging"
+    assert spend_evt["release"] == "0.1.0-rc3"
+
+    assert search_evt["event"] == "direct_search_completed"
+    assert search_evt["request_id"] == "req-f46-search"
+    assert search_evt["cache_hit_type"] == "l1"
+    assert search_evt["returned_offers_count"] == 3
+    assert search_evt["scoring_version"] == "1"
+    assert search_evt["catalog_version"] == "v2026.12"
+    assert search_evt["breaker_open"] is False
+    assert search_evt["app_env"] == "staging"
+    assert search_evt["release"] == "0.1.0-rc3"

@@ -350,6 +350,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
     try:
         turn_trace = _sample_turn_trace()
         await tracer.record_chat_turn(turn_trace)
+        await tracer.flush()
 
         assert len(captured_requests) == 1
         req, payload = captured_requests[0]
@@ -377,7 +378,10 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
         assert gen0["name"] == "intent_extraction"
         assert gen0["usage"]["input"] == 450
         assert gen0["usage"]["cached_input_tokens"] == 0
+        assert gen0["usage"]["reasoning_tokens"] == 0
         assert gen0["usage"]["output"] == 60
+        assert gen0["usageDetails"]["cached_input_tokens"] == 0
+        assert gen0["usageDetails"]["reasoning_tokens"] == 0
         assert gen0["costDetails"]["total"] > 0
 
         # REFUSED turn redacts raw PII input even if passed directly to LangfuseTracer.
@@ -394,6 +398,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
             guardrail_reason_code="sensitive_pii_payment",
         )
         await tracer.record_chat_turn(refused_trace)
+        await tracer.flush()
         _, refused_payload = captured_requests[1]
         refused_body = refused_payload["batch"][0]["body"]
         assert refused_body["input"]["message"] == "[REDACTED_REFUSED_INPUT]"
@@ -414,6 +419,7 @@ async def test_langfuse_tracer_ingestion_payload_and_refused_redaction() -> None
             latency_ms=85.2,
         )
         await tracer.record_direct_search(search_trace)
+        await tracer.flush()
         _, search_payload = captured_requests[2]
         assert [e["type"] for e in search_payload["batch"]] == ["trace-create", "span-create"]
         assert search_payload["batch"][0]["body"]["metadata"]["cost_usd"] == pytest.approx(0.0010)
@@ -565,6 +571,7 @@ async def test_langfuse_outage_timeout_and_401_secret_scrubbing(
                 http_client=client,
             )
             await tracer.record_chat_turn(trace)
+            await tracer.flush()
 
     # Malformed host also degrades silently without raising.
     bad_host_tracer = LangfuseTracer(
@@ -673,6 +680,7 @@ async def test_cached_input_token_pricing_discount_and_langfuse_usage() -> None:
                 catalog_version="2026-06",
             )
         )
+        await tracer.flush()
     assert len(captured) == 1
     trace_meta = next(
         e["body"]["metadata"] for e in captured[0]["batch"] if e["type"] == "trace-create"
@@ -719,6 +727,7 @@ async def test_langfuse_and_noop_record_feedback_score_create_and_outage(
         )
         await tracer.record_feedback(up_record)
         await tracer.record_feedback(down_record)
+        await tracer.flush()
 
     assert len(captured) == 2
     batch_up = captured[0]["batch"]
@@ -761,6 +770,7 @@ async def test_langfuse_and_noop_record_feedback_score_create_and_outage(
                 http_client=fail_hc,
             )
             await fail_tracer.record_feedback(up_record)
+            await fail_tracer.flush()
 
     assert "pk-lf-fb-pub-111" not in caplog.text
     assert "sk-lf-fb-sec-222" not in caplog.text
@@ -918,6 +928,7 @@ async def test_f05_langfuse_error_body_scrubbed_before_300_char_slice(
                 settings=settings,
             )
             await tracer.record_chat_turn(_sample_turn_trace())
+            await tracer.flush()
 
     assert opaque_serper not in caplog.text
     assert opaque_serper[:10] not in caplog.text
@@ -1212,6 +1223,7 @@ async def test_f11_telemetry_hmac_key_derivation_anti_forgery_and_pii_masking() 
                 latency_ms=10.0,
             )
         )
+        await tracer.flush()
 
     assert len(captured) == 2
     chat_body = captured[0]["batch"][0]["body"]
@@ -1304,3 +1316,325 @@ def test_pricing_fallback_used_emits_top_level_json_extra_and_scrubs_secrets() -
     assert scrub_rec["provider"] == "custom-vendor"
     assert api_secret not in scrub_rec["detail"]
     assert "gsk_SecretToken1234567890" not in scrub_rec["detail"]
+
+
+async def test_f49_f63_f83_langfuse_async_queue_breaker_sampling_and_factory_forwarding(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F-49/F-63/F-83 — Non-blocking queue, overflow drop, breaker, sampling & factory wiring."""
+    import asyncio
+    import time
+
+    from commerce_ai.domain.resilience import CircuitBreaker
+
+    # 1. Factory forwards serper_cost_per_call_usd and langfuse_sample_rate (F-83, F-63).
+    factory_settings = _make_settings(
+        observability_mode="langfuse",
+        langfuse_public_key=SecretStr("pk-lf-fac-1"),
+        langfuse_secret_key=SecretStr("sk-lf-fac-2"),
+        serper_cost_per_call_usd=Decimal("0.0015"),
+        langfuse_sample_rate=0.25,
+        app_env="staging",
+        app_release="0.1.0-rc3-test",
+        session_signing_secret=SecretStr("factory-staging-secret-32-bytes-long!!"),
+    )
+    created = create_telemetry_tracer(factory_settings)
+    assert isinstance(created, LangfuseTracer)
+    assert created.serper_cost_per_call_usd == Decimal("0.0015")
+    assert created.sample_rate == pytest.approx(0.25)
+    await created.aclose()
+
+    # 2. Hot-path record_chat_turn returns immediately (< 50ms) even with slow transport (F-49).
+    release_http = asyncio.Event()
+    delivered: list[dict[str, Any]] = []
+
+    class _SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await release_http.wait()
+            delivered.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(transport=_SlowTransport()) as slow_http:
+        tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-slow"),
+            secret_key=SecretStr("sk-lf-slow"),
+            host="https://langfuse.test",
+            timeout_seconds=1.5,
+            sample_rate=1.0,
+            queue_maxsize=2,
+            http_client=slow_http,
+            settings=factory_settings,
+        )
+        t0 = time.perf_counter()
+        await tracer.record_chat_turn(_sample_turn_trace(request_id="req-slow-1"))
+        hot_path_ms = (time.perf_counter() - t0) * 1000.0
+        assert hot_path_ms < 50.0
+
+        # Let worker pick up req-slow-1 and block on release_http, then fill queue (maxsize=2)
+        # and verify newest batch drops cleanly with warning counter on overflow.
+        await asyncio.sleep(0)
+        caplog.set_level(logging.WARNING)
+        caplog.clear()
+        await tracer.record_chat_turn(_sample_turn_trace(request_id="req-slow-2"))
+        await tracer.record_chat_turn(_sample_turn_trace(request_id="req-slow-3"))
+        await tracer.record_chat_turn(_sample_turn_trace(request_id="req-slow-4-drop"))
+        assert tracer.dropped_count == 1
+        assert "queue full" in caplog.text.lower()
+
+        release_http.set()
+        assert await tracer.flush(timeout_seconds=2.0) is True
+        assert len(delivered) == 3
+        await tracer.aclose()
+
+    # 3. CircuitBreaker protects Langfuse worker from repeatedly hammering a broken endpoint.
+    attempts = 0
+
+    def _always_500(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(500, text="langfuse down")
+
+    breaker = CircuitBreaker("langfuse", consecutive_failures=2, open_seconds=60.0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_always_500)) as fail_http:
+        cb_tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-cb"),
+            secret_key=SecretStr("sk-lf-cb"),
+            host="https://langfuse.test",
+            circuit_breaker=breaker,
+            http_client=fail_http,
+        )
+        for idx in range(5):
+            await cb_tracer.record_chat_turn(_sample_turn_trace(request_id=f"req-cb-{idx}"))
+        await cb_tracer.flush(timeout_seconds=2.0)
+        assert breaker.snapshot() == "open"
+        assert attempts == 2
+        assert cb_tracer.breaker_skipped_count == 3
+        await cb_tracer.aclose()
+
+    # 4. Deterministic sampling (F-63): 0.0 skips normal turns, ALWAYS traces errors/degraded/fb.
+    sampled_batches: list[dict[str, Any]] = []
+
+    def _capture_handler(req: httpx.Request) -> httpx.Response:
+        sampled_batches.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_capture_handler)) as samp_http:
+        zero_rate_tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-s0"),
+            secret_key=SecretStr("sk-lf-s0"),
+            host="https://langfuse.test",
+            sample_rate=0.0,
+            http_client=samp_http,
+        )
+        await zero_rate_tracer.record_chat_turn(_sample_turn_trace(request_id="req-normal-skip"))
+        assert zero_rate_tracer.sampled_out_count == 1
+        # Degraded turn, refused turn, and feedback MUST always be traced at 1.0!
+        await zero_rate_tracer.record_chat_turn(
+            _sample_turn_trace(
+                request_id="req-degraded-keep",
+                degraded_reason="llm_provider_error:groq",
+            )
+        )
+        await zero_rate_tracer.record_feedback(
+            FeedbackRecord(
+                request_id="req-degraded-keep",
+                session_hash="a" * 32,
+                rating=FeedbackRating.UP,
+            )
+        )
+        await zero_rate_tracer.flush(timeout_seconds=2.0)
+        assert len(sampled_batches) == 2
+        await zero_rate_tracer.aclose()
+
+
+async def test_f46_f73_f78_f79_f80_f81_langfuse_full_telemetry_207_and_httpx_silencing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F-46/73/78/79/80/81 — Spans, usageDetails/reasoning, env/release, 207 errors, httpx log."""
+    from commerce_ai.domain.models import IntentScope
+
+    captured: list[dict[str, Any]] = []
+    sec_key = "sk-lf-207-secret-999"
+
+    def _multistatus_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            207,
+            json={
+                "successes": [{"id": "ok-1"}],
+                "errors": [{"id": "bad-1", "status": 400, "message": f"bad field {sec_key}"}],
+            },
+        )
+
+    settings = _make_settings(
+        app_env="staging",
+        app_release="0.1.0-rc3",
+        catalog_version="v2026.12",
+        session_signing_secret=SecretStr("staging-telemetry-secret-32-bytes!!"),
+    )
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_multistatus_handler)) as hc:
+        tracer = LangfuseTracer(
+            public_key=SecretStr("pk-lf-full"),
+            secret_key=SecretStr(sec_key),
+            host="https://langfuse.test",
+            http_client=hc,
+            settings=settings,
+        )
+        trace = _sample_turn_trace(
+            request_id="req-full-tel-1",
+            scope=IntentScope.SHOPPING,
+            tier_used="tier1",
+            llm_calls=(
+                LLMCallUsage(
+                    task_name="intent_extraction",
+                    provider="groq",
+                    model="openai/gpt-oss-20b",
+                    input_tokens=500,
+                    cached_input_tokens=100,
+                    output_tokens=120,
+                    reasoning_tokens=35,
+                    latency_ms=45.0,
+                ),
+                LLMCallUsage(
+                    task_name="offer_explanation",
+                    provider="gemini",
+                    model="gemini-2.5-flash-lite",
+                    input_tokens=600,
+                    cached_input_tokens=200,
+                    output_tokens=150,
+                    reasoning_tokens=15,
+                    latency_ms=65.0,
+                ),
+            ),
+            cached_input_tokens=300,
+            reasoning_tokens=50,
+            breaker_states={"gemini": "closed", "groq": "closed", "serper": "closed"},
+            stage_latencies_ms={
+                "session_load": 2.1,
+                "intent_llm": 45.2,
+                "l2_lookup": 1.4,
+                "catalog": 32.8,
+                "ranking": 1.9,
+                "explain": 65.1,
+                "session_save": 2.3,
+            },
+            stage_spans={
+                "intent_llm": ("2026-12-22T12:00:00.000000Z", "2026-12-22T12:00:00.045000Z"),
+                "catalog": ("2026-12-22T12:00:00.047000Z", "2026-12-22T12:00:00.080000Z"),
+                "ranking": ("2026-12-22T12:00:00.080000Z", "2026-12-22T12:00:00.082000Z"),
+                "explain": ("2026-12-22T12:00:00.082000Z", "2026-12-22T12:00:00.147000Z"),
+            },
+            top_offers_summary=(
+                {
+                    "rank": 1,
+                    "offer_id": "eg-amazon-anker-r50i",
+                    "title": "Anker Soundcore R50i",
+                    "price": 1199.0,
+                    "currency": "EGP",
+                    "store": "amazon",
+                    "rating": 4.6,
+                    "review_count": 890,
+                    "value_score": 91.5,
+                },
+            ),
+            scoring_version="1",
+            catalog_version="v2026.12",
+            app_env="staging",
+            app_release="0.1.0-rc3",
+        )
+        await tracer.record_chat_turn(trace)
+        await tracer.record_direct_search(
+            SearchTraceRecord(
+                request_id="req-full-search-1",
+                intent=SearchIntent(query="Anker earbuds", country=CountryCode.AE, language="en"),
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                total_candidates=6,
+                returned_offers_count=3,
+                scoring_version="1",
+                catalog_version="v2026.12",
+                breaker_states={"serper": "closed"},
+                latency_ms=42.5,
+                app_env="staging",
+                app_release="0.1.0-rc3",
+            )
+        )
+        await tracer.flush(timeout_seconds=2.0)
+        await tracer.aclose()
+
+    assert len(captured) == 2
+    chat_events = captured[0]["batch"]
+    trace_body = chat_events[0]["body"]
+    meta = trace_body["metadata"]
+    assert trace_body["environment"] == "staging"
+    assert trace_body["release"] == "0.1.0-rc3"
+    assert "env:staging" in trace_body["tags"]
+    assert "tier:tier1" in trace_body["tags"]
+    assert "scope:shopping" in trace_body["tags"]
+    assert meta["scope"] == "shopping"
+    assert meta["tier_used"] == "tier1"
+    assert meta["breaker_states"] == {"gemini": "closed", "groq": "closed", "serper": "closed"}
+    assert meta["reasoning_tokens"] == 50
+    assert meta["cached_input_tokens"] == 300
+    assert meta["scoring_version"] == "1"
+    assert meta["catalog_version"] == "v2026.12"
+    assert meta["app_env"] == "staging"
+    assert meta["release"] == "0.1.0-rc3"
+    assert meta["intent"]["country"] == "EG"
+    assert meta["intent"]["store"] == "both"
+    assert len(meta["top_offers"]) == 1
+    assert meta["top_offers"][0]["offer_id"] == "eg-amazon-anker-r50i"
+    assert meta["stage_latencies_ms"]["catalog"] == pytest.approx(32.8)
+
+    gen0 = chat_events[1]["body"]
+    gen1 = chat_events[2]["body"]
+    span = chat_events[3]["body"]
+    assert gen0["startTime"] < gen0["endTime"]
+    assert gen1["startTime"] < gen1["endTime"]
+    assert gen0["endTime"] != gen1["endTime"]
+    assert span["startTime"] < span["endTime"]
+    assert gen0["usageDetails"] == {
+        "input": 500,
+        "output": 120,
+        "total": 620,
+        "cached_input_tokens": 100,
+        "reasoning_tokens": 35,
+    }
+    assert gen1["usageDetails"]["reasoning_tokens"] == 15
+
+    # Direct search trace includes versions, environment/release, and non-zero span duration.
+    search_events = captured[1]["batch"]
+    assert search_events[0]["body"]["environment"] == "staging"
+    assert search_events[0]["body"]["release"] == "0.1.0-rc3"
+    assert search_events[0]["body"]["metadata"]["scoring_version"] == "1"
+    assert search_events[0]["body"]["metadata"]["catalog_version"] == "v2026.12"
+    assert search_events[1]["body"]["startTime"] < search_events[1]["body"]["endTime"]
+
+    # HTTP 207 partial errors logged as scrubbed WARNING (never swallowed, zero secret leak).
+    assert "HTTP 207 reported 1 error(s)" in caplog.text
+    assert sec_key not in caplog.text
+
+    # F-81 & F-73: configure_logging silences httpx/httpcore to WARNING & injects app_env/release.
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+        logging.getLogger("httpx").info("noisy httpx info should not emit")
+        structlog.get_logger("commerce_ai.probe").info("probe_env_release")
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+    log_lines = [
+        json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+    ]
+    assert len(log_lines) == 1
+    assert log_lines[0]["event"] == "probe_env_release"
+    assert log_lines[0]["app_env"] == "staging"
+    assert log_lines[0]["release"] == "0.1.0-rc3"

@@ -1,12 +1,13 @@
 """Bounded LangGraph multi-turn shopping workflow orchestrating guardrails, memory, and ranking."""
 
+import asyncio
 import inspect
 import logging
 import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, TypedDict, cast
 
@@ -90,6 +91,48 @@ logger = logging.getLogger(__name__)
 _OBSERVED_PROVIDER_MODES: weakref.WeakKeyDictionary[Any, CatalogSourceMode] = (
     weakref.WeakKeyDictionary()
 )
+_BACKGROUND_TRACE_TASKS: set[asyncio.Task[None]] = set()
+_NON_BLOCKING_TRACE_GRACE_SECONDS = 0.015
+_MIN_STAGE_SPAN_US = 100
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _collect_breaker_states(
+    *,
+    circuit_breakers: Any = None,
+    llm_client: Any = None,
+    catalog_provider: Any = None,
+) -> dict[str, str]:
+    """Snapshot active CircuitBreaker states via duck typing without adapter imports (INV-02)."""
+    states: dict[str, str] = {}
+    if circuit_breakers is not None and callable(getattr(circuit_breakers, "snapshot", None)):
+        raw_snap = circuit_breakers.snapshot()
+        if isinstance(raw_snap, Mapping):
+            for name, state in raw_snap.items():
+                states[str(name)] = str(state)
+
+    def _inspect_breaker_holder(obj: Any, visited: set[int]) -> None:
+        if obj is None or id(obj) in visited:
+            return
+        visited.add(id(obj))
+        breaker = getattr(obj, "_circuit_breaker", None)
+        if breaker is not None and callable(getattr(breaker, "snapshot", None)):
+            breaker_name = getattr(breaker, "name", None)
+            if isinstance(breaker_name, str) and breaker_name:
+                states[breaker_name] = str(breaker.snapshot())
+        for attr in ("_primary", "_fallback", "_provider", "_inner"):
+            child = getattr(obj, attr, None)
+            if child is not None:
+                _inspect_breaker_holder(child, visited)
+
+    visited_ids: set[int] = set()
+    _inspect_breaker_holder(llm_client, visited_ids)
+    for node in _iter_catalog_provider_chain(catalog_provider):
+        _inspect_breaker_holder(node, visited_ids)
+    return states
 
 
 def _iter_catalog_provider_chain(provider: Any) -> list[Any]:
@@ -451,6 +494,8 @@ class _WorkflowState(TypedDict, total=False):
     status: TurnStatus
     reply: str
     used_template_summary: bool
+    stage_latencies_ms: dict[str, float]
+    stage_spans: dict[str, tuple[str, str]]
 
 
 class ShoppingAssistantWorkflow:
@@ -467,6 +512,7 @@ class ShoppingAssistantWorkflow:
         *,
         response_cache: CacheStore | None = None,
         catalog_source_mode: CatalogSourceMode | None = None,
+        circuit_breakers: Any = None,
         clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -478,9 +524,33 @@ class ShoppingAssistantWorkflow:
         self._telemetry_tracer = telemetry_tracer
         self._response_cache = response_cache
         self._catalog_source_mode = catalog_source_mode
+        self._circuit_breakers = circuit_breakers
         self._clock = clock
         self._utc_clock = utc_clock or (lambda: datetime.now(UTC))
         self._compiled_graph = self._build_graph()
+
+    def _with_stage_timing(
+        self,
+        state: _WorkflowState,
+        stage_name: str,
+        started_perf: float,
+        started_utc: datetime,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        elapsed_ms = round(max(0.0, (time.perf_counter() - started_perf) * 1000.0), 3)
+        ended_utc = self._now_utc()
+        if ended_utc <= started_utc:
+            ended_utc = started_utc + timedelta(
+                microseconds=max(_MIN_STAGE_SPAN_US, int(elapsed_ms * 1000.0))
+            )
+        latencies = dict(state.get("stage_latencies_ms", {}))
+        latencies[stage_name] = elapsed_ms
+        spans = dict(state.get("stage_spans", {}))
+        spans[stage_name] = (_iso_utc(started_utc), _iso_utc(ended_utc))
+        updated = dict(result)
+        updated["stage_latencies_ms"] = latencies
+        updated["stage_spans"] = spans
+        return updated
 
     def _now_utc(self) -> datetime:
         now = self._utc_clock()
@@ -573,6 +643,7 @@ class ShoppingAssistantWorkflow:
                 "language": language,
                 "action": TurnAction.REFUSE,
                 "status": TurnStatus.REFUSED,
+                "tier_used": "guardrail",
             }
         return {
             "guard_allowed": True,
@@ -587,6 +658,8 @@ class ShoppingAssistantWorkflow:
         return "respond_guard_or_clarify"
 
     async def _node_load_session(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
         session_id = state["session_id"]
         reasons = list(state.get("degraded_reasons", []))
         loaded: SessionState | None = None
@@ -601,12 +674,20 @@ class ShoppingAssistantWorkflow:
 
         if loaded is None:
             loaded = SessionState(session_id=session_id, market=state["default_country"])
-        return {
-            "loaded_session": loaded,
-            "degraded_reasons": reasons,
-        }
+        return self._with_stage_timing(
+            state,
+            "session_load",
+            t0,
+            ts_start,
+            {
+                "loaded_session": loaded,
+                "degraded_reasons": reasons,
+            },
+        )
 
     async def _node_parse(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
         loaded = state.get("loaded_session") or SessionState(
             session_id=state["session_id"],
             market=state["default_country"],
@@ -642,18 +723,25 @@ class ShoppingAssistantWorkflow:
             usages.extend(intent_res.failed_attempts_usage)
         if intent_res.llm_usage is not None:
             usages.append(intent_res.llm_usage)
-        return {
-            "action": intent_res.action,
-            "intent_scope": intent_res.scope,
-            "tier_used": intent_res.tier_used,
-            "active_intent": intent_res.intent,
-            "language": intent_res.language,
-            "clarification_question": intent_res.clarification_question,
-            "used_rule_intent_fallback": intent_res.used_rule_fallback,
-            "llm_calls": llm_calls,
-            "llm_call_usages": usages,
-            "degraded_reasons": reasons,
-        }
+        stage_name = "tier0" if intent_res.tier_used == "tier0" else "intent_llm"
+        return self._with_stage_timing(
+            state,
+            stage_name,
+            t0,
+            ts_start,
+            {
+                "action": intent_res.action,
+                "intent_scope": intent_res.scope,
+                "tier_used": intent_res.tier_used,
+                "active_intent": intent_res.intent,
+                "language": intent_res.language,
+                "clarification_question": intent_res.clarification_question,
+                "used_rule_intent_fallback": intent_res.used_rule_fallback,
+                "llm_calls": llm_calls,
+                "llm_call_usages": usages,
+                "degraded_reasons": reasons,
+            },
+        )
 
     async def _node_route(self, state: _WorkflowState) -> dict[str, Any]:
         action = state["action"]
@@ -753,6 +841,12 @@ class ShoppingAssistantWorkflow:
         )
 
     async def _node_l2_lookup(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
+        result = await self._exec_l2_lookup(state)
+        return self._with_stage_timing(state, "l2_lookup", t0, ts_start, result)
+
+    async def _exec_l2_lookup(self, state: _WorkflowState) -> dict[str, Any]:
         intent = state.get("active_intent")
         language = state["language"]
         if (
@@ -863,6 +957,12 @@ class ShoppingAssistantWorkflow:
         return "save_session"
 
     async def _node_fetch_catalog(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
+        result = await self._exec_fetch_catalog(state)
+        return self._with_stage_timing(state, "catalog", t0, ts_start, result)
+
+    async def _exec_fetch_catalog(self, state: _WorkflowState) -> dict[str, Any]:
         intent = state.get("active_intent")
         language = state["language"]
         if intent is None:
@@ -962,15 +1062,23 @@ class ShoppingAssistantWorkflow:
         return "rank_offers"
 
     async def _node_rank_offers(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
         intent = state["active_intent"]
         assert intent is not None
         offers = state.get("catalog_offers", ())
         ranking_result = rank_top_offers(offers, intent, config=self._scoring_config)
-        return {
-            "ranking_result": ranking_result,
-            "top_offers": list(ranking_result.ranked_offers),
-            "degraded_fewer_than_k": ranking_result.degraded_fewer_than_k,
-        }
+        return self._with_stage_timing(
+            state,
+            "ranking",
+            t0,
+            ts_start,
+            {
+                "ranking_result": ranking_result,
+                "top_offers": list(ranking_result.ranked_offers),
+                "degraded_fewer_than_k": ranking_result.degraded_fewer_than_k,
+            },
+        )
 
     async def _node_compare_saved(self, state: _WorkflowState) -> dict[str, Any]:
         loaded = state.get("loaded_session")
@@ -1044,6 +1152,12 @@ class ShoppingAssistantWorkflow:
         )
 
     async def _node_explain(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
+        result = await self._exec_explain(state)
+        return self._with_stage_timing(state, "explain", t0, ts_start, result)
+
+    async def _exec_explain(self, state: _WorkflowState) -> dict[str, Any]:
         top_offers = state.get("top_offers", [])
         language = state["language"]
         action = state["action"]
@@ -1221,6 +1335,8 @@ class ShoppingAssistantWorkflow:
         }
 
     async def _node_save_session(self, state: _WorkflowState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ts_start = self._now_utc()
         loaded = state.get("loaded_session") or SessionState(
             session_id=state["session_id"],
             market=state["default_country"],
@@ -1283,7 +1399,24 @@ class ShoppingAssistantWorkflow:
             )
             _append_reason(reasons, "session_save_error")
 
-        return {"degraded_reasons": reasons}
+        return self._with_stage_timing(
+            state,
+            "session_save",
+            t0,
+            ts_start,
+            {"degraded_reasons": reasons},
+        )
+
+    async def _emit_trace(self, trace_record: TurnTraceRecord) -> None:
+        if self._telemetry_tracer is None:
+            return
+        try:
+            await self._telemetry_tracer.record_chat_turn(trace_record)
+        except Exception as exc:
+            logger.warning(
+                "Telemetry tracer failed cleanly during chat turn: %s",
+                _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=self._settings),
+            )
 
     async def run_turn(
         self,
@@ -1340,6 +1473,8 @@ class ShoppingAssistantWorkflow:
             "used_template_summary": False,
             "top_offers": [],
             "ranking_result": None,
+            "stage_latencies_ms": {},
+            "stage_spans": {},
         }
 
         budget = DeadlineBudget(self._settings.request_deadline_seconds, clock=self._clock)
@@ -1405,6 +1540,43 @@ class ShoppingAssistantWorkflow:
             catalog_credits=catalog_billable_credits,
         )
 
+        tokens_in = sum(usage.input_tokens for usage in llm_call_usages)
+        tokens_cached_in = sum(usage.cached_input_tokens for usage in llm_call_usages)
+        tokens_out = sum(usage.output_tokens for usage in llm_call_usages)
+        tokens_reasoning = sum(usage.reasoning_tokens for usage in llm_call_usages)
+        llm_fallback_used = any(usage.used_fallback_model for usage in llm_call_usages)
+        distinct_providers = list(
+            dict.fromkeys(usage.provider for usage in llm_call_usages if usage.provider)
+        )
+        llm_provider = (
+            distinct_providers[0]
+            if len(distinct_providers) == 1
+            else "+".join(distinct_providers)
+            if distinct_providers
+            else "none"
+        )
+        distinct_models = list(
+            dict.fromkeys(
+                (usage.model if "/" in usage.model else f"{usage.provider}/{usage.model}")
+                for usage in llm_call_usages
+                if usage.model
+            )
+        )
+        llm_model = (
+            distinct_models[0]
+            if len(distinct_models) == 1
+            else "+".join(distinct_models)
+            if distinct_models
+            else None
+        )
+        stage_latencies_ms = dict(final_state.get("stage_latencies_ms", {}))
+        stage_spans = dict(final_state.get("stage_spans", {}))
+        breaker_states = _collect_breaker_states(
+            circuit_breakers=self._circuit_breakers,
+            llm_client=self._llm_client,
+            catalog_provider=self._catalog_provider,
+        )
+
         if self._telemetry_tracer is not None:
             raw_trace_input = final_state.get("sanitized_message") or message
             safe_user_input = (
@@ -1424,6 +1596,20 @@ class ShoppingAssistantWorkflow:
                 if active_intent is not None
                 else None
             )
+            top_offers_summary = tuple(
+                {
+                    "rank": item.rank,
+                    "offer_id": item.offer.offer_id,
+                    "title": mask_telemetry_pii(item.offer.title),
+                    "price": float(item.offer.price),
+                    "currency": item.offer.currency.value,
+                    "store": item.offer.store.value,
+                    "rating": item.offer.rating,
+                    "review_count": item.offer.review_count,
+                    "value_score": item.value_score,
+                }
+                for item in top_offers[:3]
+            )
             trace_record = TurnTraceRecord(
                 request_id=effective_request_id,
                 session_id=effective_session_id,
@@ -1436,11 +1622,15 @@ class ShoppingAssistantWorkflow:
                 country=active_intent.country if active_intent is not None else default_country,
                 intent=safe_trace_intent,
                 llm_calls=llm_call_usages,
+                cached_input_tokens=tokens_cached_in,
+                reasoning_tokens=tokens_reasoning,
                 catalog_called=telemetry.catalog_called,
                 catalog_cache_hit=telemetry.catalog_cache_hit,
                 catalog_source_mode=telemetry.catalog_source_mode,
+                catalog_billable_credits=catalog_billable_credits,
                 catalog_candidates_count=int(final_state.get("catalog_candidates_count", 0)),
                 top_offers_count=len(top_offers),
+                top_offers_summary=top_offers_summary,
                 filtered_accessories_count=(
                     ranking_result.filtered_accessories_count if ranking_result is not None else 0
                 ),
@@ -1454,31 +1644,26 @@ class ShoppingAssistantWorkflow:
                 cache_layer=cache_layer,
                 prompt_version=PROMPT_VERSION,
                 scoring_version=SCORING_VERSION,
+                scoring_fingerprint=self._settings.scoring_fingerprint,
                 catalog_version=self._settings.catalog_version,
+                breaker_states=breaker_states,
+                stage_latencies_ms=stage_latencies_ms,
+                stage_spans=stage_spans,
+                app_env=self._settings.app_env,
+                app_release=self._settings.app_release,
                 latency_ms=telemetry.latency_ms,
                 cost=turn_cost,
             )
-            try:
-                await self._telemetry_tracer.record_chat_turn(trace_record)
-            except Exception as exc:
-                logger.warning(
-                    "Telemetry tracer failed cleanly during chat turn: %s",
-                    _scrub_log_text(f"{type(exc).__name__}: {exc}", settings=self._settings),
+            if getattr(self._telemetry_tracer, "is_non_blocking", False):
+                await self._emit_trace(trace_record)
+            else:
+                trace_task = asyncio.create_task(
+                    self._emit_trace(trace_record),
+                    name="commerce_ai_trace_dispatch",
                 )
-
-        tokens_in = sum(usage.input_tokens for usage in llm_call_usages)
-        tokens_out = sum(usage.output_tokens for usage in llm_call_usages)
-        llm_fallback_used = any(usage.used_fallback_model for usage in llm_call_usages)
-        distinct_providers = list(
-            dict.fromkeys(usage.provider for usage in llm_call_usages if usage.provider)
-        )
-        llm_provider = (
-            distinct_providers[0]
-            if len(distinct_providers) == 1
-            else "+".join(distinct_providers)
-            if distinct_providers
-            else "none"
-        )
+                _BACKGROUND_TRACE_TASKS.add(trace_task)
+                trace_task.add_done_callback(_BACKGROUND_TRACE_TASKS.discard)
+                await asyncio.wait({trace_task}, timeout=_NON_BLOCKING_TRACE_GRACE_SECONDS)
 
         return ChatTurnResult(
             session_id=effective_session_id,
@@ -1494,6 +1679,9 @@ class ShoppingAssistantWorkflow:
             tier_used=final_state.get("tier_used"),
             llm_fallback_used=llm_fallback_used,
             tokens_in=tokens_in,
+            tokens_cached_in=tokens_cached_in,
             tokens_out=tokens_out,
+            tokens_reasoning=tokens_reasoning,
             llm_provider=llm_provider,
+            llm_model=llm_model,
         )

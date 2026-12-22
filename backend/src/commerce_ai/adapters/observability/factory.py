@@ -9,6 +9,7 @@ from commerce_ai.adapters.observability.langfuse import LangfuseTracer
 from commerce_ai.adapters.observability.noop import NoOpTracer
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.ports import TelemetryTracer
+from commerce_ai.domain.resilience import CircuitBreaker
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +40,22 @@ def create_telemetry_tracer(
 
     assert settings.langfuse_public_key is not None
     assert settings.langfuse_secret_key is not None
+    breaker = CircuitBreaker(
+        name="langfuse",
+        consecutive_failures=settings.circuit_breaker_consecutive_failures,
+        error_rate_threshold=settings.circuit_breaker_error_rate_threshold,
+        window_seconds=settings.circuit_breaker_window_seconds,
+        open_seconds=settings.circuit_breaker_open_seconds,
+        min_samples=settings.circuit_breaker_min_samples,
+    )
     return LangfuseTracer(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key,
         host=settings.langfuse_host,
         timeout_seconds=settings.langfuse_timeout_seconds,
+        serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
+        sample_rate=settings.langfuse_sample_rate,
+        circuit_breaker=breaker,
         http_client=http_client,
         settings=settings,
     )
