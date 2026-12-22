@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 import redis.asyncio as aioredis
+import structlog
 from pydantic import SecretStr
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -26,10 +27,11 @@ from commerce_ai.adapters.quota.memory import (
     usd_to_microdollars,
     utc_day_and_seconds_to_midnight,
 )
-from commerce_ai.config.settings import redact_url_password
+from commerce_ai.config.settings import redact_url_password, scrub_sensitive_text
 from commerce_ai.domain.models import QuotaCheckResult, SpendCheckResult
 
 logger = logging.getLogger(__name__)
+_SPEND_LOGGER = structlog.get_logger("commerce_ai.adapters.quota")
 
 
 async def _resolve_awaitable(value: Any) -> Any:
@@ -273,6 +275,8 @@ class RedisSpendLedger:
         self._key_prefix = cleaned_prefix
         self._operation_timeout_seconds = operation_timeout_seconds
         self._wall_clock: Callable[[], float] = clock if clock is not None else time.time
+        self._pending_unrecorded_micro_by_day: dict[str, int] = {}
+        self._pending_lock = asyncio.Lock()
 
         self._redacted_url: str | None = redact_url_password(redis_url)
         self._secret_password: SecretStr | None = extract_secret_password(redis_url)
@@ -300,12 +304,44 @@ class RedisSpendLedger:
             ) from None
         self._owns_client = True
 
+    def _utc_day_key(self) -> str:
+        day_key, _ = utc_day_and_seconds_to_midnight(self._wall_clock())
+        return day_key
+
+    def _prune_stale_pending_locked(self, active_day: str) -> None:
+        stale_days = [day for day in self._pending_unrecorded_micro_by_day if day != active_day]
+        for day in stale_days:
+            del self._pending_unrecorded_micro_by_day[day]
+
     def _redis_key(self, day_key: str) -> str:
         return f"{self._key_prefix}:{day_key}"
 
     def _format_error(self, exc: Exception) -> str:
         sanitized = sanitize_redis_text(str(exc), self._secret_password)
+        sanitized = scrub_sensitive_text(sanitized)
         return sanitized if sanitized else type(exc).__name__
+
+    async def _incr_redis_micro(
+        self,
+        redis_key: str,
+        delta_micro: int,
+        seconds_to_midnight: int,
+    ) -> int:
+        async def _incr_and_expire() -> int:
+            async with self._client.pipeline(transaction=False) as pipe:
+                pipe.incrby(redis_key, delta_micro)
+                pipe.ttl(redis_key)
+                results = await _resolve_awaitable(pipe.execute())
+            new_micro = int(results[0])
+            ttl = int(results[1])
+            if new_micro == delta_micro or ttl < 0:
+                await _resolve_awaitable(self._client.expire(redis_key, seconds_to_midnight))
+            return new_micro
+
+        return await asyncio.wait_for(
+            _incr_and_expire(),
+            timeout=self._operation_timeout_seconds,
+        )
 
     async def ping(self) -> bool:
         """Check Redis reachability with credential-scrubbed error wrapping."""
@@ -319,32 +355,74 @@ class RedisSpendLedger:
             ) from None
 
     async def check_spend_cap(self, *, cap_usd: Decimal) -> SpendCheckResult:
-        """Read today's UTC spend total; fail closed into spend_cap_mode on any Redis error."""
-        day_key, _ = utc_day_and_seconds_to_midnight(self._wall_clock())
+        """Read today's UTC spend total; flush any buffered delta or fail closed on outage."""
+        day_key, seconds_to_midnight = utc_day_and_seconds_to_midnight(self._wall_clock())
         redis_key = self._redis_key(day_key)
 
-        try:
-            raw: Any = await asyncio.wait_for(
-                _resolve_awaitable(self._client.get(redis_key)),
-                timeout=self._operation_timeout_seconds,
-            )
-            current_micro = max(0, int(raw)) if raw is not None else 0
-        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
-            target = self._redacted_url or "injected Redis client"
-            safe_reason = self._format_error(exc)
-            logger.error(
-                "Spend ledger unavailable (%s); failing closed into spend_cap degraded mode: %s",
-                target,
-                safe_reason,
-            )
-            return SpendCheckResult(
-                spend_cap_active=True,
-                cap_exceeded=False,
-                reason="spend_ledger_unavailable",
-                current_spend_usd=Decimal("0"),
-                cap_usd=cap_usd,
-                degraded=True,
-            )
+        flushed_micro: int | None = None
+        async with self._pending_lock:
+            self._prune_stale_pending_locked(day_key)
+            pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
+            if pending_micro > 0:
+                try:
+                    flushed_micro = await self._incr_redis_micro(
+                        redis_key,
+                        pending_micro,
+                        seconds_to_midnight,
+                    )
+                except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    target = self._redacted_url or "injected Redis client"
+                    safe_reason = self._format_error(exc)
+                    _SPEND_LOGGER.error(
+                        "spend_record_failed",
+                        stage="check_spend_cap_flush",
+                        target=target,
+                        reason=safe_reason,
+                        pending_unrecorded_usd=float(microdollars_to_usd(pending_micro)),
+                        utc_day=day_key,
+                        detail=(
+                            "Spend ledger failed flushing buffered USD spend; "
+                            "staying fail-closed in spend_cap degraded mode"
+                        ),
+                    )
+                    return SpendCheckResult(
+                        spend_cap_active=True,
+                        cap_exceeded=False,
+                        reason="spend_record_failed",
+                        current_spend_usd=microdollars_to_usd(pending_micro),
+                        cap_usd=cap_usd,
+                        degraded=True,
+                    )
+                self._pending_unrecorded_micro_by_day.pop(day_key, None)
+
+        if flushed_micro is not None:
+            current_micro = max(0, flushed_micro)
+        else:
+            try:
+                raw: Any = await asyncio.wait_for(
+                    _resolve_awaitable(self._client.get(redis_key)),
+                    timeout=self._operation_timeout_seconds,
+                )
+                current_micro = max(0, int(raw)) if raw is not None else 0
+            except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                target = self._redacted_url or "injected Redis client"
+                safe_reason = self._format_error(exc)
+                _SPEND_LOGGER.error(
+                    "spend_ledger_unavailable",
+                    stage="check_spend_cap",
+                    target=target,
+                    reason=safe_reason,
+                    utc_day=day_key,
+                    detail="Spend ledger unavailable; failing closed into spend_cap degraded mode",
+                )
+                return SpendCheckResult(
+                    spend_cap_active=True,
+                    cap_exceeded=False,
+                    reason="spend_ledger_unavailable",
+                    current_spend_usd=Decimal("0"),
+                    cap_usd=cap_usd,
+                    degraded=True,
+                )
 
         current_usd = microdollars_to_usd(current_micro)
         cap_exceeded = current_usd >= cap_usd
@@ -358,7 +436,7 @@ class RedisSpendLedger:
         )
 
     async def record_spend(self, amount_usd: Decimal) -> Decimal:
-        """Atomically increment today's UTC micro-dollar total with UTC-midnight TTL."""
+        """Atomically increment today's UTC micro-dollar total, latching fail-closed on error."""
         delta_micro = usd_to_microdollars(amount_usd)
         if delta_micro <= 0:
             return Decimal("0")
@@ -366,33 +444,37 @@ class RedisSpendLedger:
         day_key, seconds_to_midnight = utc_day_and_seconds_to_midnight(self._wall_clock())
         redis_key = self._redis_key(day_key)
 
-        try:
+        async with self._pending_lock:
+            self._prune_stale_pending_locked(day_key)
+            pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
+            total_to_write = pending_micro + delta_micro
+            try:
+                updated_micro = await self._incr_redis_micro(
+                    redis_key,
+                    total_to_write,
+                    seconds_to_midnight,
+                )
+            except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                self._pending_unrecorded_micro_by_day[day_key] = total_to_write
+                target = self._redacted_url or "injected Redis client"
+                safe_reason = self._format_error(exc)
+                _SPEND_LOGGER.error(
+                    "spend_record_failed",
+                    stage="record_spend",
+                    target=target,
+                    reason=safe_reason,
+                    unrecorded_usd=float(microdollars_to_usd(delta_micro)),
+                    pending_unrecorded_usd=float(microdollars_to_usd(total_to_write)),
+                    utc_day=day_key,
+                    detail=(
+                        "Spend ledger failed recording USD spend; latched fail-closed "
+                        "until pending spend flushes"
+                    ),
+                )
+                return Decimal("0")
 
-            async def _incr_and_expire() -> int:
-                async with self._client.pipeline(transaction=False) as pipe:
-                    pipe.incrby(redis_key, delta_micro)
-                    pipe.ttl(redis_key)
-                    results = await _resolve_awaitable(pipe.execute())
-                new_micro = int(results[0])
-                ttl = int(results[1])
-                if new_micro == delta_micro or ttl < 0:
-                    await _resolve_awaitable(self._client.expire(redis_key, seconds_to_midnight))
-                return new_micro
-
-            updated_micro = await asyncio.wait_for(
-                _incr_and_expire(),
-                timeout=self._operation_timeout_seconds,
-            )
+            self._pending_unrecorded_micro_by_day.pop(day_key, None)
             return microdollars_to_usd(updated_micro)
-        except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
-            target = self._redacted_url or "injected Redis client"
-            safe_reason = self._format_error(exc)
-            logger.error(
-                "Spend ledger failed recording USD spend (%s); continuing safely: %s",
-                target,
-                safe_reason,
-            )
-            return Decimal("0")
 
     async def aclose(self) -> None:
         """Close underlying Redis client connections when owned by this ledger."""
@@ -401,16 +483,18 @@ class RedisSpendLedger:
 
 
 class FailClosedSpendLedger:
-    """SpendLedger used when Redis URL is invalid so spend checks always fail closed."""
+    """SpendLedger used when Redis is misconfigured or unset in staging/production."""
 
     def __init__(self, *, reason: str) -> None:
-        self._reason = reason
+        self._reason = scrub_sensitive_text(reason) or "spend_ledger_unavailable"
 
     async def check_spend_cap(self, *, cap_usd: Decimal) -> SpendCheckResult:
-        """Always fail closed with spend_ledger_unavailable and log an ERROR alert."""
-        logger.error(
-            "Spend ledger misconfigured/unavailable (%s); failing closed into spend_cap mode",
-            self._reason,
+        """Always fail closed with spend_ledger_unavailable and emit structured ERROR alert."""
+        _SPEND_LOGGER.error(
+            "spend_ledger_unavailable",
+            stage="fail_closed_check",
+            reason=self._reason,
+            detail="Spend ledger unavailable; failing closed into spend_cap mode",
         )
         return SpendCheckResult(
             spend_cap_active=True,
@@ -422,9 +506,15 @@ class FailClosedSpendLedger:
         )
 
     async def record_spend(self, amount_usd: Decimal) -> Decimal:
-        """Log scrubbed error when spend cannot be recorded."""
+        """Emit structured scrubbed error when spend cannot be recorded; never raise."""
         if amount_usd > Decimal("0"):
-            logger.error("Cannot record spend (%s): spend ledger unavailable", self._reason)
+            _SPEND_LOGGER.error(
+                "spend_record_failed",
+                stage="fail_closed_record",
+                reason=self._reason,
+                unrecorded_usd=float(amount_usd),
+                detail="Cannot record spend: spend ledger unavailable",
+            )
         return Decimal("0")
 
     async def aclose(self) -> None:

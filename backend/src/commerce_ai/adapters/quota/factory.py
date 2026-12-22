@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 
+import structlog
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -22,10 +23,15 @@ from commerce_ai.adapters.quota.redis_store import (
     RedisDailyQuotaStore,
     RedisSpendLedger,
 )
-from commerce_ai.config.settings import AppSettings, redact_url_password
+from commerce_ai.config.settings import (
+    AppSettings,
+    redact_url_password,
+    scrub_sensitive_text,
+)
 from commerce_ai.domain.ports import DailyQuotaStore, SpendLedger
 
 logger = logging.getLogger(__name__)
+_SPEND_LOGGER = structlog.get_logger("commerce_ai.adapters.quota")
 
 
 async def create_quota_store(
@@ -108,8 +114,13 @@ async def create_spend_ledger(
     ping_timeout_seconds: float = 1.0,
     clock: Callable[[], float] | None = None,
 ) -> SpendLedger:
-    """Return InMemorySpendLedger when redis_url is None; fail-closed RedisSpendLedger otherwise."""
+    """Return InMemorySpendLedger only in development without redis_url; fail closed otherwise."""
     secret_pw = extract_secret_password(settings.redis_url)
+
+    def _scrub_reason(exc: Exception) -> str:
+        sanitized = sanitize_redis_text(str(exc), secret_pw)
+        sanitized = scrub_sensitive_text(sanitized)
+        return sanitized if sanitized else type(exc).__name__
 
     if redis_client is not None:
         injected_ledger = RedisSpendLedger(
@@ -123,15 +134,32 @@ async def create_spend_ledger(
             await asyncio.wait_for(injected_ledger.ping(), timeout=ping_timeout_seconds)
         except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
             redacted = redact_url_password(settings.redis_url) or "injected Redis client"
-            safe_reason = sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
-            logger.error(
-                "Redis spend ledger unavailable at startup (%s); spend checks will fail closed: %s",
-                redacted,
-                safe_reason,
+            safe_reason = _scrub_reason(exc)
+            _SPEND_LOGGER.error(
+                "spend_ledger_unavailable",
+                stage="startup_ping",
+                app_env=settings.app_env,
+                target=redacted,
+                reason=safe_reason,
+                detail="Spend ledger unavailable at startup; spend checks will fail closed",
             )
         return injected_ledger
 
     if not settings.redis_url:
+        if settings.app_env in {"staging", "production"}:
+            reason = f"redis_url not configured in {settings.app_env}"
+            _SPEND_LOGGER.error(
+                "spend_ledger_unavailable",
+                stage="startup_config",
+                app_env=settings.app_env,
+                target="unconfigured",
+                reason=reason,
+                detail=(
+                    "Spend ledger unavailable: redis_url unset in staging/production; "
+                    "failing closed"
+                ),
+            )
+            return FailClosedSpendLedger(reason=reason)
         return InMemorySpendLedger(clock=clock)
 
     redacted_url = redact_url_password(settings.redis_url)
@@ -143,21 +171,27 @@ async def create_spend_ledger(
             clock=clock,
         )
     except ValueError as exc:
-        safe_reason = sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
-        logger.error(
-            "Invalid Redis spend ledger configuration (%s); failing closed: %s",
-            redacted_url,
-            safe_reason,
+        safe_reason = _scrub_reason(exc)
+        _SPEND_LOGGER.error(
+            "spend_ledger_unavailable",
+            stage="startup_config",
+            app_env=settings.app_env,
+            target=redacted_url,
+            reason=safe_reason,
+            detail="Spend ledger unavailable due to invalid Redis configuration; failing closed",
         )
         return FailClosedSpendLedger(reason=f"invalid config ({redacted_url}): {safe_reason}")
 
     try:
         await asyncio.wait_for(owned_ledger.ping(), timeout=ping_timeout_seconds)
     except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
-        safe_reason = sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
-        logger.error(
-            "Redis spend ledger unreachable at startup (%s); spend checks will fail closed: %s",
-            redacted_url,
-            safe_reason,
+        safe_reason = _scrub_reason(exc)
+        _SPEND_LOGGER.error(
+            "spend_ledger_unavailable",
+            stage="startup_ping",
+            app_env=settings.app_env,
+            target=redacted_url,
+            reason=safe_reason,
+            detail="Spend ledger unavailable at startup; spend checks will fail closed",
         )
     return owned_ledger

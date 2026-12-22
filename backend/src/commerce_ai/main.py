@@ -2,7 +2,7 @@
 
 import inspect
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -10,6 +10,7 @@ import httpx
 import structlog
 from fastapi import FastAPI
 from pydantic import ValidationError
+from starlette.datastructures import State
 
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
@@ -25,6 +26,7 @@ from commerce_ai.adapters.observability.factory import create_telemetry_tracer
 from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.adapters.quota.factory import create_quota_store, create_spend_ledger
 from commerce_ai.adapters.quota.memory import InMemoryDailyQuotaStore, InMemorySpendLedger
+from commerce_ai.adapters.quota.redis_store import FailClosedSpendLedger
 from commerce_ai.adapters.ratelimit.factory import create_rate_limiter
 from commerce_ai.adapters.ratelimit.redis_limiter import RedisSlidingWindowRateLimiter
 from commerce_ai.adapters.session.factory import create_session_repository
@@ -64,6 +66,59 @@ _OPENAPI_TAGS: list[dict[str, Any]] = [
     {"name": "markets", "description": "Supported regional markets, currencies, and stores."},
     {"name": "system", "description": "Operational health and readiness probes."},
 ]
+
+
+class _LazyAppState(State):
+    """Starlette State deferring heavy fallback adapter construction until read or lifespan."""
+
+    def __init__(
+        self,
+        state: dict[str, Any] | None = None,
+        *,
+        lazy_builders: dict[str, Callable[[], Any]] | None = None,
+    ) -> None:
+        super().__init__(state)
+        object.__setattr__(self, "_lazy_builders", dict(lazy_builders or {}))
+
+    def __setattr__(self, key: Any, value: Any) -> None:
+        builders: dict[str, Callable[[], Any]] = object.__getattribute__(self, "_lazy_builders")
+        builders.pop(key, None)
+        super().__setattr__(key, value)
+
+    def _resolve(self, key: Any) -> Any:
+        state_map: dict[str, Any] = object.__getattribute__(self, "_state")
+        if key in state_map:
+            return state_map[key]
+        builders: dict[str, Callable[[], Any]] = object.__getattribute__(self, "_lazy_builders")
+        builder = builders.get(key)
+        if builder is not None:
+            value = builder()
+            builders.pop(key, None)
+            state_map[key] = value
+            return value
+        raise KeyError(key)
+
+    def __getattr__(self, key: Any) -> Any:
+        try:
+            return self._resolve(key)
+        except KeyError:
+            message = "'{}' object has no attribute '{}'"
+            raise AttributeError(message.format(self.__class__.__name__, key)) from None
+
+    def __getitem__(self, key: str) -> Any:
+        return self._resolve(key)
+
+    def peek_materialized(self, key: str) -> Any:
+        """Return an already-materialized attribute without triggering lazy construction."""
+        state_map: dict[str, Any] = object.__getattribute__(self, "_state")
+        return state_map.get(key)
+
+
+def _peek_state(application: FastAPI, key: str) -> Any:
+    state = application.state
+    if isinstance(state, _LazyAppState):
+        return state.peek_materialized(key)
+    return getattr(state, key, None)
 
 
 def _describe_distributed_lock(lock: DistributedLock | None) -> str:
@@ -147,8 +202,8 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.circuit_breakers = circuit_breakers
 
         if application.state._owns_cache_store and application.state._owns_catalog_provider:
-            previous_catalog = application.state.catalog_provider
-            previous_cache = application.state.cache_store
+            previous_catalog = _peek_state(application, "catalog_provider")
+            previous_cache = _peek_state(application, "cache_store")
             upgraded_cache = await create_cache_store(settings)
             application.state.cache_store = upgraded_cache
             if isinstance(upgraded_cache, RedisCacheStore):
@@ -161,7 +216,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 upgraded_cache._client if isinstance(upgraded_cache, RedisCacheStore) else None
             )
             if application.state._owns_distributed_lock:
-                previous_lock = application.state.distributed_lock
+                previous_lock = _peek_state(application, "distributed_lock")
                 upgraded_lock = create_distributed_lock(
                     settings,
                     redis_client=shared_redis_for_lock,
@@ -182,7 +237,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             await _safe_close_resource(previous_cache, settings=settings)
 
         if application.state._owns_llm_client:
-            previous_llm = application.state.llm_client
+            previous_llm = _peek_state(application, "llm_client")
             application.state.llm_client = create_llm_client(
                 settings,
                 http_client=shared_http_client,
@@ -191,7 +246,7 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             await _safe_close_resource(previous_llm, settings=settings)
 
         if application.state._owns_telemetry_tracer:
-            previous_tracer = application.state.telemetry_tracer
+            previous_tracer = _peek_state(application, "telemetry_tracer")
             application.state.telemetry_tracer = create_telemetry_tracer(
                 settings,
                 http_client=shared_http_client,
@@ -300,25 +355,35 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         if application.state._owns_spend_ledger:
-            await _safe_close_resource(application.state.spend_ledger, settings=settings)
+            await _safe_close_resource(_peek_state(application, "spend_ledger"), settings=settings)
         if application.state._owns_daily_quota_store:
-            await _safe_close_resource(application.state.daily_quota_store, settings=settings)
+            await _safe_close_resource(
+                _peek_state(application, "daily_quota_store"), settings=settings
+            )
         if application.state._owns_rate_limiter:
-            await _safe_close_resource(application.state.rate_limiter, settings=settings)
+            await _safe_close_resource(_peek_state(application, "rate_limiter"), settings=settings)
         if application.state._owns_catalog_provider:
-            await _safe_close_resource(application.state.catalog_provider, settings=settings)
+            await _safe_close_resource(
+                _peek_state(application, "catalog_provider"), settings=settings
+            )
         if application.state._owns_distributed_lock:
-            await _safe_close_resource(application.state.distributed_lock, settings=settings)
+            await _safe_close_resource(
+                _peek_state(application, "distributed_lock"), settings=settings
+            )
         if application.state._owns_cache_store:
-            await _safe_close_resource(application.state.cache_store, settings=settings)
+            await _safe_close_resource(_peek_state(application, "cache_store"), settings=settings)
         if application.state._owns_llm_client:
-            await _safe_close_resource(application.state.llm_client, settings=settings)
+            await _safe_close_resource(_peek_state(application, "llm_client"), settings=settings)
         if application.state._owns_telemetry_tracer:
-            await _safe_close_resource(application.state.telemetry_tracer, settings=settings)
+            await _safe_close_resource(
+                _peek_state(application, "telemetry_tracer"), settings=settings
+            )
         if shared_http_client is not None:
             await _safe_close_resource(shared_http_client, settings=settings)
         if application.state._owns_session_repository:
-            await _safe_close_resource(application.state.session_repository, settings=settings)
+            await _safe_close_resource(
+                _peek_state(application, "session_repository"), settings=settings
+            )
 
 
 def create_app(
@@ -372,11 +437,9 @@ def create_app(
 
     resolved_cache_store: CacheStore | None
     resolved_distributed_lock: DistributedLock | None
-    resolved_catalog_provider: CatalogProvider
     if catalog_provider is not None:
         resolved_cache_store = None
         resolved_distributed_lock = distributed_lock
-        resolved_catalog_provider = catalog_provider
         cache_backend = "custom"
     else:
         resolved_cache_store = InMemoryTTLCache()
@@ -385,25 +448,8 @@ def create_app(
             if distributed_lock is not None
             else create_distributed_lock(resolved_settings)
         )
-        resolved_catalog_provider = create_catalog_provider(
-            resolved_settings,
-            cache=resolved_cache_store,
-            circuit_breakers=resolved_circuit_breakers,
-            distributed_lock=resolved_distributed_lock,
-        )
         cache_backend = "memory"
     distributed_lock_backend = _describe_distributed_lock(resolved_distributed_lock)
-
-    resolved_llm_client: LLMClient | None
-    if llm_client is not None:
-        resolved_llm_client = llm_client
-    elif workflow is not None:
-        resolved_llm_client = None
-    else:
-        resolved_llm_client = create_llm_client(
-            resolved_settings,
-            circuit_breakers=resolved_circuit_breakers,
-        )
 
     resolved_session_repo = (
         session_repository
@@ -413,12 +459,6 @@ def create_app(
     session_backend, session_degraded = _describe_session_repository(
         resolved_session_repo,
         resolved_settings,
-    )
-
-    resolved_tracer = (
-        telemetry_tracer
-        if telemetry_tracer is not None
-        else create_telemetry_tracer(resolved_settings)
     )
 
     resolved_rate_limiter: RateLimiter = (
@@ -436,26 +476,17 @@ def create_app(
     resolved_quota_store: DailyQuotaStore = (
         daily_quota_store if daily_quota_store is not None else InMemoryDailyQuotaStore()
     )
-    resolved_spend_ledger: SpendLedger = (
-        spend_ledger if spend_ledger is not None else InMemorySpendLedger()
-    )
-
-    resolved_response_cache = (
-        resolved_cache_store if resolved_settings.response_cache_enabled else None
-    )
-    resolved_workflow = (
-        workflow
-        if workflow is not None
-        else ShoppingAssistantWorkflow(
-            settings=resolved_settings,
-            catalog_provider=resolved_catalog_provider,
-            session_repository=resolved_session_repo,
-            llm_client=resolved_llm_client,
-            scoring_config=resolved_settings.scoring,
-            telemetry_tracer=resolved_tracer,
-            response_cache=resolved_response_cache,
+    if spend_ledger is not None:
+        resolved_spend_ledger: SpendLedger = spend_ledger
+    elif resolved_settings.app_env in {"staging", "production"}:
+        init_reason = (
+            f"redis_url not configured in {resolved_settings.app_env}"
+            if not resolved_settings.redis_url
+            else "spend_ledger_not_initialized"
         )
-    )
+        resolved_spend_ledger = FailClosedSpendLedger(reason=init_reason)
+    else:
+        resolved_spend_ledger = InMemorySpendLedger()
 
     application = FastAPI(
         title="AI for E-Commerce API",
@@ -468,6 +499,36 @@ def create_app(
         lifespan=_lifespan,
     )
 
+    lazy_builders: dict[str, Callable[[], Any]] = {}
+    if catalog_provider is None:
+        lazy_builders["catalog_provider"] = lambda: create_catalog_provider(
+            resolved_settings,
+            cache=application.state.cache_store,
+            circuit_breakers=resolved_circuit_breakers,
+            distributed_lock=application.state.distributed_lock,
+        )
+    if owns_llm_client:
+        lazy_builders["llm_client"] = lambda: create_llm_client(
+            resolved_settings,
+            circuit_breakers=resolved_circuit_breakers,
+        )
+    if owns_telemetry_tracer:
+        lazy_builders["telemetry_tracer"] = lambda: create_telemetry_tracer(resolved_settings)
+    if owns_workflow:
+        lazy_builders["workflow"] = lambda: ShoppingAssistantWorkflow(
+            settings=resolved_settings,
+            catalog_provider=application.state.catalog_provider,
+            session_repository=application.state.session_repository,
+            llm_client=application.state.llm_client,
+            scoring_config=resolved_settings.scoring,
+            telemetry_tracer=application.state.telemetry_tracer,
+            response_cache=(
+                application.state.cache_store if resolved_settings.response_cache_enabled else None
+            ),
+        )
+
+    application.state = _LazyAppState(lazy_builders=lazy_builders)
+
     application.state.settings = resolved_settings
     application.state.cache_store = resolved_cache_store
     application.state.feedback_store = InMemoryTTLCache(max_entries=10_000)
@@ -475,12 +536,17 @@ def create_app(
     application.state.cache_degraded = False
     application.state.distributed_lock = resolved_distributed_lock
     application.state.distributed_lock_backend = distributed_lock_backend
-    application.state.catalog_provider = resolved_catalog_provider
-    application.state.llm_client = resolved_llm_client
+    if catalog_provider is not None:
+        application.state.catalog_provider = catalog_provider
+    if llm_client is not None:
+        application.state.llm_client = llm_client
+    elif workflow is not None:
+        application.state.llm_client = None
     application.state.session_repository = resolved_session_repo
     application.state.session_backend = session_backend
     application.state.session_degraded = session_degraded
-    application.state.telemetry_tracer = resolved_tracer
+    if telemetry_tracer is not None:
+        application.state.telemetry_tracer = telemetry_tracer
     application.state.rate_limiter = resolved_rate_limiter
     application.state.rate_limiter_backend = rate_limiter_backend
     application.state.rate_limiter_degraded = rate_limiter_degraded
@@ -488,7 +554,8 @@ def create_app(
     application.state.daily_quota_store = resolved_quota_store
     application.state.spend_ledger = resolved_spend_ledger
     application.state.circuit_breakers = resolved_circuit_breakers
-    application.state.workflow = resolved_workflow
+    if workflow is not None:
+        application.state.workflow = workflow
 
     application.state._owns_cache_store = owns_cache_store
     application.state._owns_catalog_provider = owns_catalog_provider

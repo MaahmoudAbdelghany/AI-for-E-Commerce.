@@ -110,30 +110,61 @@ def test_app_settings_session_secret_redaction_and_production_rules(
     assert dev_defaults.daily_spend_cap_usd == Decimal("5.00")
     assert dev_defaults.spend_cap_enabled is True
     assert dev_defaults.spend_ledger_key_prefix == "commerce_ai:spend"
-    assert dev_defaults.serper_cost_per_call_usd == Decimal("0.0005")
+    assert dev_defaults.serper_cost_per_call_usd == Decimal("0.0010")
 
     dev_signer = SessionTokenSigner.from_settings(dev_defaults)
     assert dev_signer.is_ephemeral is True
 
-    # Production requires non-empty >= 32-byte session_signing_secret
-    with pytest.raises(ValidationError, match="session_signing_secret"):
-        AppSettings(_env_file=None, app_env="production")
+    # Staging & production require non-empty >= 32-byte session_signing_secret
+    for strict_env in ("staging", "production"):
+        with pytest.raises(ValidationError, match="session_signing_secret"):
+            AppSettings(_env_file=None, app_env=strict_env)
 
-    with pytest.raises(ValidationError, match="session_signing_secret"):
-        AppSettings(_env_file=None, app_env="production", session_signing_secret=SecretStr("   "))
+        with pytest.raises(ValidationError, match="session_signing_secret"):
+            AppSettings(
+                _env_file=None,
+                app_env=strict_env,
+                session_signing_secret=SecretStr("   "),
+            )
 
-    with pytest.raises(ValidationError, match="32 bytes"):
-        AppSettings(
-            _env_file=None,
-            app_env="production",
-            session_signing_secret=SecretStr("too-short-31-bytes-secret-value"),
+        with pytest.raises(ValidationError, match="32 bytes"):
+            AppSettings(
+                _env_file=None,
+                app_env=strict_env,
+                session_signing_secret=SecretStr("too-short-31-bytes-secret-value"),
+            )
+
+        # Defense-in-depth: SessionTokenSigner.from_settings also rejects bypassing validators
+        missing_construct = AppSettings.model_construct(
+            app_env=strict_env,
+            session_signing_secret=None,
         )
+        with pytest.raises(ValueError, match="session_signing_secret"):
+            SessionTokenSigner.from_settings(missing_construct)
+
+        short_construct = AppSettings.model_construct(
+            app_env=strict_env,
+            session_signing_secret=SecretStr("short-31-byte-secret-value-1234"),
+        )
+        with pytest.raises(ValueError, match="32 bytes"):
+            SessionTokenSigner.from_settings(short_construct)
+
+    staging_settings = AppSettings(
+        _env_file=None,
+        app_env="staging",
+        session_signing_secret=SecretStr("staging-hmac-signing-secret-32b!!"),
+    )
+    staging_signer = SessionTokenSigner.from_settings(staging_settings)
+    assert staging_signer.is_ephemeral is False
 
     raw_prod_secret = "prod-hmac-signing-secret-0123456789abcdef"
     prod_settings = AppSettings(
         _env_file=None,
         app_env="production",
         session_signing_secret=SecretStr(raw_prod_secret),
+        database_url="postgresql+asyncpg://commerce:pass@db.internal:5432/commerce_ai",
+        redis_url="redis://:pass@redis.internal:6379/0",
+        cors_allowed_origins=["https://shop.example.com"],
         daily_spend_cap_usd=Decimal("40.00"),
     )
     prod_signer = SessionTokenSigner.from_settings(prod_settings)
@@ -150,7 +181,7 @@ def test_app_settings_session_secret_redaction_and_production_rules(
     assert summary["daily_session_quota"] == 150
     assert summary["daily_ip_quota"] == 500
     assert summary["daily_spend_cap_usd"] == "40.00"
-    assert summary["serper_cost_per_call_usd"] == "0.0005"
+    assert summary["serper_cost_per_call_usd"] == "0.0010"
     assert raw_prod_secret not in json.dumps(summary)
 
     scrubbed = scrub_sensitive_text(

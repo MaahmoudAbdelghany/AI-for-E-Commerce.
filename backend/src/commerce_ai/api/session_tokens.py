@@ -40,19 +40,22 @@ class SessionTokenSigner:
 
     @property
     def is_ephemeral(self) -> bool:
-        """Return True when backed by a process-local CSPRNG key (non-production default)."""
+        """Return True when backed by a process-local CSPRNG key (development default)."""
         return self._ephemeral
 
     @classmethod
     def from_settings(cls, settings: AppSettings) -> SessionTokenSigner:
-        """Construct a signer from AppSettings, enforcing production key length rules."""
-        if settings.app_env == "production":
+        """Construct a signer from AppSettings, enforcing staging/production key length rules."""
+        if settings.app_env in {"staging", "production"}:
             if settings.session_signing_secret is None:
                 raise ValueError(
-                    "session_signing_secret must be configured when app_env is 'production'"
+                    "session_signing_secret must be configured when "
+                    f"app_env is '{settings.app_env}'"
                 )
             if len(settings.session_signing_secret.get_secret_value().encode("utf-8")) < 32:
-                raise ValueError("session_signing_secret must be at least 32 bytes in production")
+                raise ValueError(
+                    f"session_signing_secret must be at least 32 bytes in {settings.app_env}"
+                )
         return cls(settings.session_signing_secret)
 
     def _compute_signature(self, session_id: str) -> str:

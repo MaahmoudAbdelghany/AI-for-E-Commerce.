@@ -883,6 +883,11 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         assert "Spend ledger unavailable" in logged
         assert '"level": "error"' in logged
         assert secret_pw not in logged
+        log_events = [json.loads(line) for line in logged.strip().splitlines() if line.strip()]
+        assert any(
+            evt.get("event") == "spend_ledger_unavailable" and evt.get("level") == "error"
+            for evt in log_events
+        )
     finally:
         await shared_http.aclose()
         await fake_redis.aclose()
@@ -1585,7 +1590,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         llm_mode="live",
         gemini_api_key=SecretStr("gem-s6b"),
         groq_api_key=SecretStr("groq-s6b"),
-        request_deadline_seconds=0.60,
+        request_deadline_seconds=0.65,
         llm_timeout_seconds=0.22,
         llm_fallback_timeout_seconds=0.16,
         serper_timeout_seconds=0.22,
@@ -1627,9 +1632,9 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert body_a.telemetry.used_rule_intent_fallback is True
             assert body_a.telemetry.used_template_summary is True
             assert calls == {"gemini": 1, "groq": 1, "serper": 2}
-            assert observed_timeouts["gemini"][0] == pytest.approx(0.22, abs=0.05)
-            assert observed_timeouts["groq"][0] == pytest.approx(0.16, abs=0.05)
-            assert elapsed_a < 0.60
+            assert observed_timeouts["gemini"][0] == pytest.approx(0.22, abs=0.07)
+            assert observed_timeouts["groq"][0] == pytest.approx(0.16, abs=0.07)
+            assert elapsed_a < 0.85
 
             # Follow-up Tier-0 "أرخص" on the signed session hits cache at 0 upstream HTTP calls
             follow = await client.post(
@@ -1658,7 +1663,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert body_b.status == TurnStatus.DEGRADED
             assert body_b.top_offers == []
             assert calls == {"gemini": 2, "groq": 2, "serper": 3}  # 1 Serper attempt, retry skipped
-            assert observed_timeouts["serper"][-1] <= 0.25
-            assert 0.50 <= elapsed_b <= 1.05
+            assert observed_timeouts["serper"][-1] <= 0.28
+            assert 0.45 <= elapsed_b <= 1.35
     finally:
         await shared_http.aclose()

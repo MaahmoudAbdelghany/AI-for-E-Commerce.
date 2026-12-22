@@ -34,7 +34,7 @@ _EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>\\]+")
 _KV_SECRET_KEY_PATTERN = (
     r"(?:password|passwd|pwd|sslpassword|secret|token|api[_-]?key|apikey|"
     r"x[_-]api[_-]key|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"session[_-]?token|session_signing_secret|x[_-]session[_-]token|"
+    r"session[_-]?token|session_signing_secret|telemetry_hmac_key|x[_-]session[_-]token|"
     r"serper_api_key|gemini_api_key|groq_api_key|openai_api_key|"
     r"langfuse_public_key|langfuse_secret_key|x[_-]amz[_-]signature)"
 )
@@ -89,6 +89,7 @@ _ENV_SECRET_KEYS = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "SESSION_SIGNING_SECRET",
+    "TELEMETRY_HMAC_KEY",
 )
 _ENV_URL_KEYS = ("REDIS_URL", "DATABASE_URL", "LANGFUSE_HOST")
 
@@ -162,6 +163,32 @@ def _mask_standalone_basic(match: re.Match[str]) -> str:
     if _looks_like_basic_b64(token):
         return f"{scheme} ***"
     return match.group(0)
+
+
+def _is_disallowed_production_cors_origin(origin: str) -> bool:
+    """Return True if a CORS origin is a wildcard, localhost, loopback, or malformed."""
+    cleaned = origin.strip()
+    if not cleaned or "*" in cleaned:
+        return True
+    candidate = cleaned if "://" in cleaned else f"http://{cleaned}"
+    try:
+        parsed = urlsplit(candidate)
+        _ = parsed.port
+    except ValueError:
+        return True
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        return True
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    mapped_v4 = getattr(ip, "ipv4_mapped", None)
+    return bool(mapped_v4 is not None and (mapped_v4.is_loopback or mapped_v4.is_unspecified))
 
 
 def _strip_inline_comment(raw: str) -> str:
@@ -289,6 +316,7 @@ def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
+        "telemetry_hmac_key",
     ):
         secret_obj = getattr(settings, attr, None)
         if secret_obj is not None:
@@ -405,6 +433,7 @@ class AppSettings(BaseSettings):
         default_factory=lambda: ["127.0.0.1/32", "::1/128"]
     )
     session_signing_secret: SecretStr | None = None
+    telemetry_hmac_key: SecretStr | None = None
     daily_session_quota: int = Field(default=150, ge=0)
     daily_ip_quota: int = Field(default=500, ge=0)
     quota_key_prefix: str = "commerce_ai:quota"
@@ -417,10 +446,11 @@ class AppSettings(BaseSettings):
     spend_cap_enabled: bool = True
     spend_ledger_key_prefix: str = "commerce_ai:spend"
     serper_cost_per_call_usd: Decimal = Field(
-        default=Decimal("0.0005"),
+        default=Decimal("0.0010"),
         ge=Decimal("0"),
         allow_inf_nan=False,
     )
+    serper_num_results: int = Field(default=20, ge=10, le=40)
 
     observability_mode: Literal["auto", "noop", "langfuse"] = "auto"
     langfuse_public_key: SecretStr | None = None
@@ -449,6 +479,7 @@ class AppSettings(BaseSettings):
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
+        "telemetry_hmac_key",
         mode="before",
     )
     @classmethod
@@ -578,6 +609,7 @@ class AppSettings(BaseSettings):
         "daily_spend_cap_usd",
         "spend_cap_enabled",
         "serper_cost_per_call_usd",
+        "serper_num_results",
         "observability_mode",
         "langfuse_timeout_seconds",
         "log_json",
@@ -597,13 +629,34 @@ class AppSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> Self:
-        if self.app_env == "production":
+        if self.app_env in {"staging", "production"}:
             if self.session_signing_secret is None:
                 raise ValueError(
-                    "session_signing_secret must be configured when app_env is 'production'"
+                    f"session_signing_secret must be configured when app_env is '{self.app_env}'"
                 )
             if len(self.session_signing_secret.get_secret_value().encode("utf-8")) < 32:
-                raise ValueError("session_signing_secret must be at least 32 bytes in production")
+                raise ValueError(
+                    f"session_signing_secret must be at least 32 bytes in {self.app_env}"
+                )
+        if self.app_env == "production":
+            db_lower = self.database_url.strip().lower()
+            if not db_lower.startswith("postgresql+asyncpg://") or len(db_lower) <= len(
+                "postgresql+asyncpg://"
+            ):
+                raise ValueError(
+                    "database_url must start with 'postgresql+asyncpg://' "
+                    "when app_env is 'production'"
+                )
+            if self.redis_url is None or not self.redis_url.strip():
+                raise ValueError("redis_url must be configured when app_env is 'production'")
+            if any(
+                _is_disallowed_production_cors_origin(origin)
+                for origin in self.cors_allowed_origins
+            ):
+                raise ValueError(
+                    "cors_allowed_origins must not contain wildcard or localhost/loopback "
+                    "origins when app_env is 'production'"
+                )
         return self
 
     @field_serializer("redis_url", "database_url", when_used="always")
@@ -665,6 +718,7 @@ class AppSettings(BaseSettings):
             "rate_limit_redis_cooldown_seconds": self.rate_limit_redis_cooldown_seconds,
             "trusted_proxy_cidrs": list(self.trusted_proxy_cidrs),
             "session_signing_secret": "***" if self.session_signing_secret is not None else None,
+            "telemetry_hmac_key": "***" if self.telemetry_hmac_key is not None else None,
             "daily_session_quota": self.daily_session_quota,
             "daily_ip_quota": self.daily_ip_quota,
             "quota_key_prefix": self.quota_key_prefix,
@@ -673,6 +727,7 @@ class AppSettings(BaseSettings):
             "spend_cap_enabled": self.spend_cap_enabled,
             "spend_ledger_key_prefix": self.spend_ledger_key_prefix,
             "serper_cost_per_call_usd": str(self.serper_cost_per_call_usd),
+            "serper_num_results": self.serper_num_results,
             "observability_mode": self.observability_mode,
             "langfuse_public_key": "***" if self.langfuse_public_key is not None else None,
             "langfuse_secret_key": "***" if self.langfuse_secret_key is not None else None,

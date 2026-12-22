@@ -231,6 +231,9 @@ def test_app_settings_defaults_and_env_loading(
         "CORS_ALLOWED_ORIGINS",
         "RATE_LIMIT_RPM",
         "TRUSTED_PROXY_CIDRS",
+        "TELEMETRY_HMAC_KEY",
+        "SERPER_COST_PER_CALL_USD",
+        "SERPER_NUM_RESULTS",
         "DISTRIBUTED_LOCK_ENABLED",
         "DISTRIBUTED_LOCK_TTL_MS",
         "DISTRIBUTED_LOCK_POLL_INTERVAL_MS",
@@ -247,6 +250,9 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.cache_ttl_seconds == 1800
     assert defaults.serper_timeout_seconds == 1.0
     assert defaults.serper_max_retries == 1
+    assert defaults.serper_cost_per_call_usd == Decimal("0.0010")
+    assert defaults.serper_num_results == 20
+    assert defaults.telemetry_hmac_key is None
     assert defaults.serper_api_key is None
     assert defaults.redis_url is None
     assert defaults.scoring == ScoringConfig()
@@ -302,6 +308,9 @@ def test_app_settings_defaults_and_env_loading(
     assert summary["llm_fallback_timeout_seconds"] == 0.8
     assert summary["serper_timeout_seconds"] == 1.0
     assert summary["serper_max_retries"] == 1
+    assert summary["serper_cost_per_call_usd"] == "0.0010"
+    assert summary["serper_num_results"] == 20
+    assert summary["telemetry_hmac_key"] is None
     assert summary["circuit_breaker_consecutive_failures"] == 5
     assert summary["circuit_breaker_error_rate_threshold"] == 0.5
     assert summary["circuit_breaker_window_seconds"] == 30.0
@@ -1642,3 +1651,205 @@ def test_f04_f05_scrub_regex_gaps_and_redis_username_token() -> None:
     assert "commerce:***@db.internal:5432/commerce_ai" in short_kv_url_scrubbed
     assert "password=***" in short_kv_url_scrubbed
     assert "token=***" in short_kv_url_scrubbed
+
+
+def test_f06_staging_and_production_validators_telemetry_hmac_and_serper_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-06 / F-57 — Strict staging/production config validators, telemetry_hmac_key, serper."""
+    from commerce_ai.config.settings import collect_env_secrets
+
+    valid_secret = SecretStr("prod-valid-signing-secret-32-bytes!!")
+    valid_pg = "postgresql+asyncpg://commerce:pgsecret99@db.internal:5432/commerce_ai"
+    valid_redis = "redis://:redissecret99@redis.internal:6379/0"
+    valid_cors = ["https://shop.example.com"]
+
+    # 1. telemetry_hmac_key cleaning, secret collection, masking, and scrubbing
+    hmac_secret = "SYNTH_TELEMETRY_HMAC_KEY_99887766"
+    monkeypatch.setenv("TELEMETRY_HMAC_KEY", f"{hmac_secret}  # inline note")
+    monkeypatch.setenv("SERPER_NUM_RESULTS", "25  # custom page size")
+    env_secrets = collect_env_secrets()
+    assert hmac_secret in env_secrets
+
+    env_loaded = AppSettings(_env_file=None)
+    assert env_loaded.telemetry_hmac_key is not None
+    assert env_loaded.telemetry_hmac_key.get_secret_value() == hmac_secret
+    assert env_loaded.serper_num_results == 25
+    assert hmac_secret in collect_settings_secrets(env_loaded)
+    assert hmac_secret not in repr(env_loaded)
+    assert hmac_secret not in str(env_loaded)
+    assert hmac_secret not in env_loaded.model_dump_json()
+    assert env_loaded.safe_summary()["telemetry_hmac_key"] == "***"
+    assert env_loaded.safe_summary()["serper_num_results"] == 25
+    assert hmac_secret not in json.dumps(env_loaded.safe_summary())
+    scrubbed_hmac = scrub_sensitive_text(
+        f"telemetry_hmac_key={hmac_secret} raw={hmac_secret}",
+        settings=env_loaded,
+    )
+    assert hmac_secret not in scrubbed_hmac
+
+    monkeypatch.setenv("TELEMETRY_HMAC_KEY", "   # blank comment")
+    monkeypatch.delenv("SERPER_NUM_RESULTS", raising=False)
+    blank_hmac = AppSettings(_env_file=None)
+    assert blank_hmac.telemetry_hmac_key is None
+    assert blank_hmac.serper_num_results == 20
+
+    # 2. serper_num_results bounds [10, 40]
+    assert AppSettings(_env_file=None, serper_num_results=10).serper_num_results == 10
+    assert AppSettings(_env_file=None, serper_num_results=40).serper_num_results == 40
+    for bad_num in (9, 41, 0, -5):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, serper_num_results=bad_num)
+
+    # 3. staging requires >= 32 UTF-8 byte session_signing_secret without leaking secret on error
+    with pytest.raises(ValidationError, match="session_signing_secret"):
+        AppSettings(_env_file=None, app_env="staging")
+
+    short_staging_secret = "SYNTH_SHORT_STAGING_KEY_12345"
+    with pytest.raises(ValidationError, match="32 bytes") as staging_exc:
+        AppSettings(
+            _env_file=None,
+            app_env="staging",
+            session_signing_secret=SecretStr(short_staging_secret),
+        )
+    assert short_staging_secret not in str(staging_exc.value)
+
+    staging_ok = AppSettings(
+        _env_file=None,
+        app_env="staging",
+        session_signing_secret=valid_secret,
+    )
+    assert staging_ok.app_env == "staging"
+
+    # 4. production requires postgresql+asyncpg://, non-empty redis_url, and safe CORS origins
+    prod_ok = AppSettings(
+        _env_file=None,
+        app_env="production",
+        session_signing_secret=valid_secret,
+        database_url=valid_pg,
+        redis_url=valid_redis,
+        cors_allowed_origins=valid_cors,
+    )
+    assert prod_ok.app_env == "production"
+
+    # Rejects default SQLite and non-asyncpg database_url in production without leaking creds
+    for bad_db in (
+        "sqlite+aiosqlite:///./commerce_ai.db",
+        "postgresql://commerce:pgsecret99@db.internal:5432/commerce_ai",
+    ):
+        with pytest.raises(ValidationError, match="postgresql\\+asyncpg") as db_exc:
+            AppSettings(
+                _env_file=None,
+                app_env="production",
+                session_signing_secret=valid_secret,
+                database_url=bad_db,
+                redis_url=valid_redis,
+                cors_allowed_origins=valid_cors,
+            )
+        assert "pgsecret99" not in str(db_exc.value)
+
+    # Rejects unset/blank redis_url in production
+    for bad_redis in (None, "   "):
+        with pytest.raises(ValidationError, match="redis_url"):
+            AppSettings(
+                _env_file=None,
+                app_env="production",
+                session_signing_secret=valid_secret,
+                database_url=valid_pg,
+                redis_url=bad_redis,
+                cors_allowed_origins=valid_cors,
+            )
+
+    # Rejects default localhost CORS, wildcards, 127.0.0.1, [::1], and mixed bad origins
+    with pytest.raises(ValidationError, match="cors_allowed_origins"):
+        AppSettings(
+            _env_file=None,
+            app_env="production",
+            session_signing_secret=valid_secret,
+            database_url=valid_pg,
+            redis_url=valid_redis,
+        )
+
+    for bad_origins in (
+        ["*"],
+        ["https://*.example.com"],
+        ["http://localhost:3000"],
+        ["https://localhost"],
+        ["http://sub.localhost:8080"],
+        ["http://127.0.0.1:3000"],
+        ["https://127.0.0.1"],
+        ["http://[::1]:3000"],
+        ["[::1]"],
+        ["https://shop.example.com", "http://localhost:3000"],
+    ):
+        with pytest.raises(ValidationError, match="cors_allowed_origins"):
+            AppSettings(
+                _env_file=None,
+                app_env="production",
+                session_signing_secret=valid_secret,
+                database_url=valid_pg,
+                redis_url=valid_redis,
+                cors_allowed_origins=bad_origins,
+            )
+
+
+async def test_f01_create_app_single_instantiation_in_lifespan_and_non_lifespan_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-01 — Lifespan builds SeedCatalogProvider & workflow once; non-lifespan still works."""
+    from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
+    from commerce_ai.agent.graph import ShoppingAssistantWorkflow
+    from commerce_ai.main import create_app
+
+    seed_inits = 0
+    workflow_inits = 0
+    orig_seed_init = SeedCatalogProvider.__init__
+    orig_wf_init = ShoppingAssistantWorkflow.__init__
+
+    def _counting_seed_init(self: SeedCatalogProvider, *args: object, **kwargs: object) -> None:
+        nonlocal seed_inits
+        seed_inits += 1
+        orig_seed_init(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _counting_wf_init(self: ShoppingAssistantWorkflow, *args: object, **kwargs: object) -> None:
+        nonlocal workflow_inits
+        workflow_inits += 1
+        orig_wf_init(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SeedCatalogProvider, "__init__", _counting_seed_init)
+    monkeypatch.setattr(ShoppingAssistantWorkflow, "__init__", _counting_wf_init)
+
+    settings = AppSettings(
+        _env_file=None,
+        database_url="sqlite+aiosqlite:///:memory:",
+        catalog_mode="seed",
+        llm_mode="fake",
+    )
+
+    # 1. Lifespan-managed app: create_app() + lifespan enters -> EXACTLY 1 init each
+    app = create_app(settings)
+    assert seed_inits == 0
+    assert workflow_inits == 0
+    async with app.router.lifespan_context(app):
+        assert app.state.catalog_provider is not None
+        assert isinstance(app.state.workflow, ShoppingAssistantWorkflow)
+    assert seed_inits == 1
+    assert workflow_inits == 1
+
+    # 2. Non-lifespan ASGI fallback: direct attribute read still initializes lazily once
+    seed_inits = 0
+    workflow_inits = 0
+    fallback_app = create_app(settings)
+    assert isinstance(fallback_app.state.workflow, ShoppingAssistantWorkflow)
+    assert fallback_app.state.catalog_provider is not None
+    assert seed_inits == 1
+    assert workflow_inits == 1
+
+    # 3. Cached seed providers in conftest are mutation-isolated across instances (#23)
+    p1 = SeedCatalogProvider()
+    p2 = SeedCatalogProvider()
+    orig_title = p2._datasets[CountryCode.EG].items[0].offer.title
+    p1._datasets[CountryCode.EG].items[0].offer.title = "MUTATED_IN_TEST"
+    p1._indexed[CountryCode.EG][0].tokens.add("mutated_token_only_p1")
+    assert p2._datasets[CountryCode.EG].items[0].offer.title == orig_title
+    assert "mutated_token_only_p1" not in p2._indexed[CountryCode.EG][0].tokens

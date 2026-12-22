@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import io
+import json
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -11,10 +13,13 @@ from typing import Any, cast
 
 import fakeredis.aioredis
 import pytest
+from pydantic import SecretStr
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.adapters.quota import (
+    FailClosedSpendLedger,
     InMemoryDailyQuotaStore,
     InMemorySpendLedger,
     RedisDailyQuotaStore,
@@ -283,15 +288,215 @@ async def test_redis_spend_ledger_fails_closed_with_scrubbed_error_alert(
     assert isinstance(await create_spend_ledger(offline_settings), InMemorySpendLedger)
 
     bad_url_settings = AppSettings(_env_file=None, redis_url=secret_url)
-    down_ledger = await create_spend_ledger(
-        bad_url_settings,
-        redis_client=cast(Redis, _DownRedis()),
-    )
-    assert isinstance(down_ledger, RedisSpendLedger)
-    down_check = await down_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
-    assert down_check.spend_cap_active is True
-    assert down_check.reason == "spend_ledger_unavailable"
+    log_stream = io.StringIO()
+    configure_logging(AppSettings(_env_file=None, log_json=True), stream=log_stream)
+    try:
+        down_ledger = await create_spend_ledger(
+            bad_url_settings,
+            redis_client=cast(Redis, _DownRedis()),
+        )
+        assert isinstance(down_ledger, RedisSpendLedger)
+        down_check = await down_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert down_check.spend_cap_active is True
+        assert down_check.reason == "spend_ledger_unavailable"
+
+        # Structured JSON events emitted with $.event == "spend_ledger_unavailable"
+        raw_log = log_stream.getvalue()
+        assert secret_pw not in raw_log
+        events = [json.loads(line) for line in raw_log.strip().splitlines() if line.strip()]
+        assert any(
+            evt.get("event") == "spend_ledger_unavailable" and evt.get("level") == "error"
+            for evt in events
+        )
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
     assert secret_pw not in caplog.text
+
+
+async def test_f06_create_spend_ledger_fails_closed_when_redis_unset_in_staging_or_prod() -> None:
+    """F-06 / F-09 — Unset redis_url in staging/production returns FailClosedSpendLedger."""
+    log_stream = io.StringIO()
+    configure_logging(AppSettings(_env_file=None, log_json=True), stream=log_stream)
+    try:
+        staging_settings = AppSettings(
+            _env_file=None,
+            app_env="staging",
+            session_signing_secret=SecretStr("staging-secret-key-at-least-32-bytes!!"),
+            redis_url=None,
+        )
+        staging_ledger = await create_spend_ledger(staging_settings)
+        assert isinstance(staging_ledger, FailClosedSpendLedger)
+        assert not isinstance(staging_ledger, InMemorySpendLedger)
+
+        staging_check = await staging_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert staging_check.spend_cap_active is True
+        assert staging_check.reason == "spend_ledger_unavailable"
+        assert staging_check.degraded is True
+
+        # Recording spend on FailClosedSpendLedger degrades safely and logs spend_record_failed
+        recorded = await staging_ledger.record_spend(Decimal("0.0025"))
+        assert recorded == Decimal("0")
+
+        # Defense-in-depth for production if AppSettings validator is bypassed via model_construct
+        prod_bypass = AppSettings.model_construct(
+            app_env="production",
+            redis_url=None,
+            spend_ledger_key_prefix="commerce_ai:spend",
+        )
+        prod_ledger = await create_spend_ledger(prod_bypass)
+        assert isinstance(prod_ledger, FailClosedSpendLedger)
+
+        events = [
+            json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+        ]
+        unavailable_events = [
+            evt
+            for evt in events
+            if evt.get("event") == "spend_ledger_unavailable" and evt.get("level") == "error"
+        ]
+        record_failed_events = [
+            evt
+            for evt in events
+            if evt.get("event") == "spend_record_failed" and evt.get("level") == "error"
+        ]
+        assert len(unavailable_events) >= 3
+        assert len(record_failed_events) >= 1
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+
+async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
+    """F-09 — Failed record_spend buffers micro-dollars, latches fail-closed, flushes, rolls."""
+    secret_pw = "f09-latch-redis-secret-pw"
+    secret_url = f"redis://default:{secret_pw}@redis.internal:6379/0"
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    class _WriteFlakyRedis:
+        def __init__(self) -> None:
+            self.fail_writes = False
+            self.fail_reads = False
+
+        async def ping(self) -> bool:
+            if self.fail_reads or self.fail_writes:
+                raise RedisConnectionError(f"PING down {secret_url}")
+            return True
+
+        async def get(self, key: str) -> Any:
+            if self.fail_reads:
+                raise RedisConnectionError(f"GET down {secret_url} password={secret_pw}")
+            return await fake_redis.get(key)
+
+        def pipeline(self, *, transaction: bool = False) -> Any:
+            if self.fail_writes:
+                raise RedisConnectionError(f"PIPE down {secret_url} password={secret_pw}")
+            return fake_redis.pipeline(transaction=transaction)
+
+        async def expire(self, key: str, seconds: int) -> Any:
+            if self.fail_writes:
+                raise RedisConnectionError(f"EXPIRE down {secret_url}")
+            return await fake_redis.expire(key, seconds)
+
+    flaky = _WriteFlakyRedis()
+    clock = _FakeClock(datetime(2026, 12, 10, 23, 50, 0, tzinfo=UTC))
+    ledger = RedisSpendLedger(
+        client=cast(Redis, flaky),
+        redis_url=secret_url,
+        key_prefix="test:f09",
+        clock=clock,
+    )
+
+    log_stream = io.StringIO()
+    configure_logging(AppSettings(_env_file=None, log_json=True), stream=log_stream)
+    try:
+        # 1. Initial healthy spend: $2.00 recorded in Redis
+        total_1 = await ledger.record_spend(Decimal("2.00"))
+        assert total_1 == Decimal("2.00")
+
+        # 2. Redis writes fail while reads still work -> record_spend buffers $1.50 + $1.00
+        flaky.fail_writes = True
+        assert await ledger.record_spend(Decimal("1.50")) == Decimal("0")
+        assert await ledger.record_spend(Decimal("1.00")) == Decimal("0")
+        assert ledger._pending_unrecorded_micro_by_day == {"20261210": 2_500_000}
+
+        # 3. check_spend_cap stays fail-closed (even though GET would only see $2.00 < $5.00!)
+        latched = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert latched.spend_cap_active is True
+        assert latched.cap_exceeded is False
+        assert latched.degraded is True
+        assert latched.reason == "spend_record_failed"
+        assert ledger._pending_unrecorded_micro_by_day == {"20261210": 2_500_000}
+
+        # 4. Redis writes recover -> check_spend_cap atomically flushes $2.50 -> total $4.50 < $5
+        flaky.fail_writes = False
+        recovered_under = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert recovered_under.spend_cap_active is False
+        assert recovered_under.cap_exceeded is False
+        assert recovered_under.degraded is False
+        assert recovered_under.current_spend_usd == Decimal("4.500000")
+        assert ledger._pending_unrecorded_micro_by_day == {}
+        assert await fake_redis.get("test:f09:20261210") == "4500000"
+        assert 0 < await fake_redis.ttl("test:f09:20261210") <= 600
+
+        # 5. Another write outage pushing spend over cap -> flush on recovery enforces cap!
+        flaky.fail_writes = True
+        assert await ledger.record_spend(Decimal("0.60")) == Decimal("0")
+        assert ledger._pending_unrecorded_micro_by_day == {"20261210": 600_000}
+        flaky.fail_writes = False
+        recovered_over = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert recovered_over.spend_cap_active is True
+        assert recovered_over.cap_exceeded is True
+        assert recovered_over.degraded is False
+        assert recovered_over.reason == "spend_cap_exceeded"
+        assert recovered_over.current_spend_usd == Decimal("5.100000")
+        assert ledger._pending_unrecorded_micro_by_day == {}
+
+        # 6. Recovery flush via subsequent record_spend also flushes buffered delta + clears latch
+        flaky.fail_writes = True
+        assert await ledger.record_spend(Decimal("0.20")) == Decimal("0")
+        flaky.fail_writes = False
+        flushed_by_record = await ledger.record_spend(Decimal("0.30"))
+        assert flushed_by_record == Decimal("5.600000")
+        assert ledger._pending_unrecorded_micro_by_day == {}
+
+        # 7. UTC day rollover prunes stale prior-day buffered spend and clears the latch
+        flaky.fail_writes = True
+        assert await ledger.record_spend(Decimal("0.40")) == Decimal("0")
+        assert ledger._pending_unrecorded_micro_by_day == {"20261210": 400_000}
+        flaky.fail_writes = False
+        clock.advance(605.0)  # Crosses into 20261211 UTC
+        next_day_check = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert next_day_check.spend_cap_active is False
+        assert next_day_check.degraded is False
+        assert next_day_check.current_spend_usd == Decimal("0")
+        assert ledger._pending_unrecorded_micro_by_day == {}
+
+        # 8. Verify JSON structured logs: $.event == "spend_record_failed" and zero secret leak
+        raw_log = log_stream.getvalue()
+        assert secret_pw not in raw_log
+        events = [json.loads(line) for line in raw_log.strip().splitlines() if line.strip()]
+        record_failed = [
+            evt
+            for evt in events
+            if evt.get("event") == "spend_record_failed" and evt.get("level") == "error"
+        ]
+        assert len(record_failed) >= 4
+        assert any(evt.get("stage") == "record_spend" for evt in record_failed)
+        assert any(evt.get("stage") == "check_spend_cap_flush" for evt in record_failed)
+    finally:
+        await fake_redis.aclose()
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
 
 
 def test_hexagonal_boundary_zero_redis_imports_in_domain_agent_api() -> None:
