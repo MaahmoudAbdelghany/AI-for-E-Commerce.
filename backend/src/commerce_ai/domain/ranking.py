@@ -42,15 +42,17 @@ _ACCESSORY_CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
     (
         "cases?",
         "covers?",
-        r"(?:ال)?جراب(?:ات)?",
+        r"(?:ب|ل|ال)?جراب(?:ات)?",
         r"(?:ال)?كفر(?:ات)?",
         r"(?:ال)?حافظ(?:ه|ات)",
     ),
     # screen protectors
     (
         "protectors?",
+        r"tempered\s+glass",
         r"(?:ال)?اسكرين(?:ه|ات)?",
-        r"(?:و)?(?:ال)?حمايه\s+(?:و)?(?:ال)?شاشه",
+        r"(?:و)?(?:ال)?حمايه\s+(?:و)?(?:ل|لل|ال)?شاشه",
+        r"(?:ال)?(?:حامي|واقي)\s+(?:ل|لل|ال)?شاشه",
     ),
     # chargers / adapters
     (
@@ -64,12 +66,14 @@ _ACCESSORY_CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
         "cords?",
         r"(?:ال)?وصل(?:ه|ات)",
         r"(?:ال)?كابل(?:ات)?",
+        r"(?:ال)?كيبل(?:ات)?",
         r"(?:ال)?(?:سلك|اسلاك)",
     ),
     # straps
     (
         "straps?",
         r"(?:ال)?سوار",
+        r"(?:ال)?(?:استراب|ستراب)(?:ات)?",
     ),
     # holders / mounts / sleeves / skins
     (
@@ -79,7 +83,54 @@ _ACCESSORY_CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
         "sleeves?",
         r"(?:ال)?حامل",
     ),
+    # appliance / air-fryer liners & parchment paper
+    (
+        r"parchment\s+paper(?:\s+liners?)?",
+        r"(?:paper|silicone|disposable|air\s+fryer)\s+liners?",
+        r"liners?",
+        r"(?:ال)?ورق\s+(?:ال)?زبده",
+        r"(?:ال)?ورق\s+(?:ال)?قلايه",
+    ),
 )
+
+# Standard in-box bundled-accessory clauses on primary product listings (F-33).
+# Always require non-empty primary product text before the connector so standalone
+# accessory listings ("Charging Case for ...", "Replacement Strap for ...") are never exempted.
+_EN_BUNDLED_ITEM = (
+    r"(?:(?:a|an|the)\s+)?"
+    r"(?:"
+    r"(?:(?:wireless|magsafe|magnetic|usb[- ]?c|type[- ]?c|fast|portable|compact|smart|"
+    r"original|official)\s+)*charging\s+case"
+    r"|(?:(?:sport|silicone|fluoroelastomer|nylon|leather|metal|stainless|milanese|magnetic|"
+    r"alpine|trail|ocean|woven|midnight|starlight|black|white|blue|green|orange|original|"
+    r"official|extra|spare)\s+)+strap"
+    r"|(?:(?:built[- ]in|integrated|attached)\s+(?:[\w-]+\s+){0,3}"
+    r"|(?:(?:original|official|fast|usb[- ]?c|type[- ]?c|lightning|braided|charging)\s+)+)cable"
+    r"|(?:(?:original|official|genuine|fast|super\s+fast|quick|turbo|wall|wireless|magnetic|"
+    r"magsafe|usb[- ]?c|gan|\d{1,3}w)\s+)+charger(?:\s+(?:adapter|brick))?"
+    r")"
+)
+_EN_BUNDLED_CLAUSE_RE = re.compile(
+    rf"(?<=\S)(?:\s+(?:with|w/|including|includes)\s+|\s*\+\s*)"
+    rf"{_EN_BUNDLED_ITEM}(?:\s+(?:and|&)\s+{_EN_BUNDLED_ITEM})*\b"
+)
+_EN_BUILTIN_CABLE_RE = re.compile(
+    r"(?<=\S)\s+(?:built[- ]in|integrated)\s+(?:[\w-]+\s+){0,3}cable\b"
+)
+
+_AR_BUNDLED_ITEM = (
+    r"(?:"
+    r"(?:ال)?(?:حافظه|علبه)\s+(?:ال)?شحن"
+    r"(?:\s+(?:لاسلكي(?:ه)?|سريع(?:ه)?|مغناطيسي(?:ه)?|اصلي(?:ه)?))*"
+    r"|(?:ال)?شاحن(?:\s+(?:اصلي|سريع|لاسلكي|مغناطيسي|\d{1,3}\s*(?:وات|واط|w)))+"
+    r"|(?:ال)?سوار(?:\s+(?:رياضي|سيليكون|جلد(?:ي)?|معدن(?:ي)?|قماش(?:ي)?|اصلي|اضافي))+"
+    r"|(?:ال)?(?:كيبل|كابل)(?:\s+(?:شحن|مدمج|سريع|تايب\s*سي|usb[- ]?c|اصلي))+"
+    r")"
+)
+_AR_BUNDLED_CLAUSE_RE = re.compile(
+    rf"(?<=\S)(?:\s+مع\s+|\s*\+\s*){_AR_BUNDLED_ITEM}(?:\s+و\s*{_AR_BUNDLED_ITEM})*\b"
+)
+_AR_BUILTIN_CABLE_RE = re.compile(r"(?<=\S)\s+ب(?:كيبل|كابل)\s+(?:شحن\s+)?مدمج\b")
 
 _ACCESSORY_GROUP_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(rf"\b(?:{'|'.join(group)})\b") for group in _ACCESSORY_CONCEPT_GROUPS
@@ -175,6 +226,25 @@ def _passes_hard_filters(
     return not any(pattern.search(normalized_title) for pattern in exclude_patterns)
 
 
+def _strip_bundled_accessory_phrases(normalized_title: str) -> str:
+    """Remove standard in-box bundled-accessory clauses without hiding standalone accessories."""
+    cleaned = _EN_BUNDLED_CLAUSE_RE.sub(" ", normalized_title)
+    cleaned = _EN_BUILTIN_CABLE_RE.sub(" ", cleaned)
+    cleaned = _AR_BUNDLED_CLAUSE_RE.sub(" ", cleaned)
+    cleaned = _AR_BUILTIN_CABLE_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def has_standalone_accessory_keyword(title: str) -> bool:
+    """Return True if a title contains a standalone (non-bundled) EN/AR accessory keyword."""
+    all_disallowed = (True,) * len(_ACCESSORY_CONCEPT_GROUPS)
+    disallowed_regex = _get_disallowed_accessories_regex(all_disallowed)
+    if disallowed_regex is None:
+        return False
+    stripped = _strip_bundled_accessory_phrases(_normalize_text(title))
+    return disallowed_regex.search(stripped) is not None
+
+
 def _filter_stage1_accessories(
     candidates: Sequence[_Candidate],
     normalized_query: str,
@@ -195,7 +265,8 @@ def _filter_stage1_accessories(
     surviving: list[_Candidate] = []
     filtered_count = 0
     for candidate in candidates:
-        if disallowed_regex.search(candidate.normalized_title) is not None:
+        title_for_stage1 = _strip_bundled_accessory_phrases(candidate.normalized_title)
+        if disallowed_regex.search(title_for_stage1) is not None:
             filtered_count += 1
         else:
             surviving.append(candidate)

@@ -19,7 +19,7 @@ from commerce_ai.domain.models import (
     StoreFilter,
     StoreId,
 )
-from commerce_ai.domain.ranking import rank_top_offers
+from commerce_ai.domain.ranking import has_standalone_accessory_keyword, rank_top_offers
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 RANKING_MODULE_PATH = BACKEND_DIR / "src" / "commerce_ai" / "domain" / "ranking.py"
@@ -885,3 +885,174 @@ def test_ranking_ignores_fetched_at_while_preserving_offer_timestamp() -> None:
     assert stamped_by_id["o1"] == t_old
     assert stamped_by_id["o2"] == t_new
     assert stamped_by_id["o3"] is None
+
+
+def test_f33_bundled_accessory_flagships_are_not_dropped() -> None:
+    """F-33 — Standard in-box bundled-accessory flagship titles survive Stage 1 cleanly."""
+    bundled_cases: list[tuple[str, str, str, str]] = [
+        (
+            "bundle-charging-case",
+            "Anker Soundcore R50i True Wireless Earbuds with Charging Case",
+            "Anker earbuds",
+            "1199.00",
+        ),
+        (
+            "bundle-sport-strap",
+            "Apple Watch Series 9 GPS 45mm with Sport Strap",
+            "Apple Watch Series 9",
+            "18999.00",
+        ),
+        (
+            "bundle-builtin-usbc-cable",
+            "Anker PowerCore 10000 Power Bank with Built-in USB-C Cable",
+            "Anker Power Bank",
+            "1650.00",
+        ),
+        (
+            "bundle-ar-charging-case",
+            "سماعة بلوتوث أنكر ساوندكور R50i مع حافظة شحن",
+            "سماعة بلوتوث أنكر",
+            "1250.00",
+        ),
+        (
+            "bundle-plus-original-fast-charger",
+            "Samsung Galaxy A55 5G 256GB + Original Fast Charger",
+            "Samsung Galaxy A55",
+            "18499.00",
+        ),
+        (
+            "bundle-with-original-charger",
+            "Xiaomi Redmi Note 13 Pro 256GB with Original Charger",
+            "Xiaomi Redmi Note 13 Pro",
+            "13999.00",
+        ),
+    ]
+
+    for offer_id, title, query, price in bundled_cases:
+        assert has_standalone_accessory_keyword(title) is False, f"False positive on {title!r}"
+        res = rank_top_offers(
+            [_make_offer(offer_id, title=title, price=price, rating=4.7, review_count=320)],
+            SearchIntent(query=query, country=CountryCode.EG),
+        )
+        assert res.filtered_accessories_count == 0, f"Flagship dropped: {title!r}"
+        assert [item.offer.offer_id for item in res.ranked_offers] == [offer_id]
+
+    # Exact offline F-33 repro: bundled flagship survives while regional accessory leak is dropped.
+    repro_pool = [
+        _make_offer(
+            "b1",
+            title="Anker Soundcore R50i Earbuds with Charging Case",
+            price="1199.00",
+            rating=4.6,
+            review_count=890,
+        ),
+        _make_offer(
+            "l1",
+            title="Tempered Glass Anker R50i كيبل شحن",
+            price="95.00",
+            rating=4.9,
+            review_count=500,
+        ),
+    ]
+    repro_res = rank_top_offers(
+        repro_pool,
+        SearchIntent(query="Anker R50i earbuds", country=CountryCode.EG),
+    )
+    assert repro_res.filtered_accessories_count == 1
+    assert [item.offer.offer_id for item in repro_res.ranked_offers] == ["b1"]
+
+
+def test_f33_regional_standalone_accessories_and_adversarial_wrappers_filtered() -> None:
+    """F-33 — All 9+ regional standalone accessories & replacement listings are filtered out."""
+    regional_leaks: list[tuple[str, str]] = [
+        ("leak-ar-keybel", "كيبل شحن سريع تايب سي أنكر 2 متر"),
+        ("leak-ar-kabel", "كابل شحن آيفون أصلي USB-C"),
+        ("leak-ar-estrap", "استراب سيليكون رياضي لساعة أبل 45 مم"),
+        ("leak-ar-hami-shasha", "حامي شاشة زجاج مقوى لآيفون 15 برو"),
+        ("leak-ar-waqi-shasha", "واقي شاشة زجاجي لسامسونج جالكسي S24"),
+        ("leak-en-tempered-glass", "Tempered Glass for iPhone 15 Pro Max 3-Pack"),
+        ("leak-en-parchment-liners", "Air Fryer Disposable Parchment Paper Liners 100 Pack"),
+        ("leak-ar-waraq-zebda", "ورق زبدة للقلاية الهوائية فيليبس 100 ورقة"),
+        ("leak-en-standalone-charging-case", "Charging Case for AirPods Pro 2 USB-C"),
+        ("leak-en-replacement-strap", "Replacement Strap for Apple Watch Series 9 45mm"),
+        # Additional regional & adversarial standalone combinations:
+        ("leak-ar-himaya-lilshasha", "حماية للشاشة آيفون 15 أصلية"),
+        ("leak-ar-bijirab", "بجراب سيليكون لحماية سماعة أنكر"),
+        (
+            "leak-adv-replacement-case-with-cable",
+            "Replacement Charging Case with USB-C Cable for AirPods Pro",
+        ),
+        ("leak-adv-case-with-strap", "Silicone Case for AirPods Pro with Sport Strap"),
+        ("leak-adv-charger-with-builtin-cable", "Anker 30W Fast Charger with Built-in USB-C Cable"),
+        ("leak-adv-no-primary-prefix-en", "with Charging Case"),
+        ("leak-adv-no-primary-prefix-plus", "+ Original Fast Charger"),
+        ("leak-adv-no-primary-prefix-ar", "مع حافظة شحن"),
+    ]
+    primary_offer = _make_offer(
+        "primary-flagship",
+        title="Anker Soundcore R50i True Wireless Earbuds with Charging Case",
+        price="1199.00",
+        rating=4.7,
+        review_count=450,
+    )
+    pool = [
+        primary_offer,
+        *(_make_offer(oid, title=title, price="120.00") for oid, title in regional_leaks),
+    ]
+
+    for _oid, title in regional_leaks:
+        assert has_standalone_accessory_keyword(title) is True, f"Leak missed: {title!r}"
+
+    search_intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+    result_first = rank_top_offers(pool, search_intent)
+    result_second = rank_top_offers(pool, search_intent)
+    assert result_first == result_second
+    assert result_first.filtered_accessories_count == len(regional_leaks)
+    assert result_first.filtered_outliers_count == 0
+    assert [item.offer.offer_id for item in result_first.ranked_offers] == ["primary-flagship"]
+
+
+def test_f33_positive_regional_accessory_queries_unlock_matching_concept_group() -> None:
+    """F-33 — Explicit regional accessory searches unlock their own group while filtering others."""
+    cases: list[tuple[str, str, str, str]] = [
+        ("كيبل شحن أنكر", "كيبل شحن سريع تايب سي أنكر", "Anker USB-C Cable 2m", "حامي شاشة آيفون"),
+        (
+            "استراب ساعة أبل",
+            "استراب سيليكون رياضي لساعة أبل",
+            "Replacement Strap for Apple Watch",
+            "كيبل شحن سريع",
+        ),
+        (
+            "حامي شاشة آيفون 15",
+            "حامي شاشة زجاج مقوى آيفون 15",
+            "Tempered Glass for iPhone 15",
+            "استراب ساعة أبل",
+        ),
+        (
+            "واقي شاشة سامسونج",
+            "واقي شاشة زجاجي سامسونج S24",
+            "Tempered Glass Samsung S24",
+            "ورق زبدة قلاية هوائية",
+        ),
+        (
+            "ورق زبدة قلاية هوائية",
+            "ورق زبدة للقلاية الهوائية فيليبس",
+            "Air Fryer Parchment Paper Liners",
+            "كيبل شحن تايب سي",
+        ),
+        (
+            "Charging Case for AirPods",
+            "Charging Case for AirPods Pro 2",
+            "حافظة شحن لسماعة أبل",
+            "Replacement Strap for Apple Watch",
+        ),
+    ]
+    for query, match_a, match_b, unrelated_acc in cases:
+        pool = [
+            _make_offer("match-a", title=match_a, price="150.00"),
+            _make_offer("match-b", title=match_b, price="180.00"),
+            _make_offer("other-acc", title=unrelated_acc, price="140.00"),
+        ]
+        res = rank_top_offers(pool, SearchIntent(query=query, country=CountryCode.EG))
+        assert res.filtered_accessories_count == 1, f"Failed group unlock for query={query!r}"
+        assert {item.offer.offer_id for item in res.ranked_offers} == {"match-a", "match-b"}
