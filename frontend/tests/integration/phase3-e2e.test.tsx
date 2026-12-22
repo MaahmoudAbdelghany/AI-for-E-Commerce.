@@ -1154,7 +1154,7 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
     const arDict = getDictionary("ar");
 
     vi.stubEnv("BETA_ACCESS_ENABLED", "true");
-    vi.stubEnv("BETA_INVITE_CODES", "BETA-E2E-2026");
+    vi.stubEnv("BETA_INVITE_CODES", "BETA-E2E-2026-9X4K7M2P");
     vi.stubEnv("BETA_ACCESS_SIGNING_SECRET", "e2e-beta-signing-secret-32-bytes-minimum");
 
     const { upstreamSpy } = installFullStackRouteBridge(async (url, init) => {
@@ -1162,7 +1162,9 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
         return jsonResponse(MOCK_MARKETS);
       }
       if (url === `${UPSTREAM_BASE}/api/v1/chat`) {
-        expect(new Headers(init?.headers).get("x-beta-invite-code")).toBe("BETA-E2E-2026");
+        expect(new Headers(init?.headers).get("x-beta-invite-code")).toBe(
+          "BETA-E2E-2026-9X4K7M2P",
+        );
         return jsonResponse(makeChatResponse({ reply: "تم التفعيل والبحث بنجاح." }), 200, {
           "X-Session-Token": "v1.betae2e.sig",
         });
@@ -1177,7 +1179,10 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
       const dialog = await screen.findByRole("dialog", { name: arDict.betaGate.title });
       expect(dialog).toBeInTheDocument();
 
-      await user.type(screen.getByLabelText(arDict.betaGate.inviteCodeLabel), "BETA-E2E-2026");
+      await user.type(
+        screen.getByLabelText(arDict.betaGate.inviteCodeLabel),
+        "BETA-E2E-2026-9X4K7M2P",
+      );
       await user.click(screen.getByRole("checkbox"));
       await user.click(screen.getByRole("button", { name: arDict.betaGate.submitButton }));
 

@@ -3,13 +3,20 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   BETA_ACCESS_COOKIE_MAX_AGE_SECONDS,
   BETA_ACCESS_COOKIE_NAME,
+  checkBetaUnlockRateLimit,
   getConfiguredBetaInviteCodes,
+  hasBetaSigningKey,
   isBetaAccessEnabled,
   mintBetaAccessCookieValue,
+  recordBetaUnlockFailure,
   verifyBetaAccessCookieValue,
   verifyInviteCode,
 } from "@/lib/beta-access";
-import { readBoundedPostBody, shouldUseSecureCookie } from "@/lib/proxy";
+import {
+  readBoundedPostBody,
+  sanitizeTrustedForwardedFor,
+  shouldUseSecureCookie,
+} from "@/lib/proxy";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +24,7 @@ function buildJsonResponse(
   status: number,
   body: Record<string, unknown>,
   requestId: string,
+  extraHeaders?: Record<string, string>,
 ): NextResponse {
   return new NextResponse(JSON.stringify(body), {
     status,
@@ -25,8 +33,22 @@ function buildJsonResponse(
       "X-Content-Type-Options": "nosniff",
       "X-Request-ID": requestId,
       "Cache-Control": "no-store",
+      ...(extraHeaders ?? {}),
     },
   });
+}
+
+/**
+ * Extract the rightmost proxy-appended client IP from the right-to-left validated
+ * X-Forwarded-For chain so attackers cannot rotate spoofed leftmost headers to bypass throttling.
+ */
+function resolveRateLimitClientIp(request: NextRequest): string | null {
+  const sanitizedXff = sanitizeTrustedForwardedFor(request);
+  if (!sanitizedXff) {
+    return null;
+  }
+  const hops = sanitizedXff.split(",").map((hop) => hop.trim()).filter(Boolean);
+  return hops.length > 0 ? hops[hops.length - 1]! : null;
 }
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
@@ -98,7 +120,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
-  if (getConfiguredBetaInviteCodes().length === 0) {
+  if (getConfiguredBetaInviteCodes().length === 0 || !hasBetaSigningKey()) {
     return buildJsonResponse(
       503,
       {
@@ -113,9 +135,28 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     );
   }
 
+  const clientIp = resolveRateLimitClientIp(request);
+  const limitCheck = checkBetaUnlockRateLimit(clientIp);
+  if (!limitCheck.allowed) {
+    return buildJsonResponse(
+      429,
+      {
+        code: "rate_limit_exceeded",
+        error_code: "rate_limit_exceeded",
+        message: "Too many invalid invite code attempts. Please try again later.",
+        retriable: true,
+        request_id: requestId,
+        details: null,
+      },
+      requestId,
+      { "Retry-After": String(limitCheck.retryAfterSeconds) },
+    );
+  }
+
   const rawInviteCode = typeof parsedBody.invite_code === "string" ? parsedBody.invite_code : "";
   const matchedCode = verifyInviteCode(rawInviteCode);
   if (!matchedCode) {
+    recordBetaUnlockFailure(clientIp);
     return buildJsonResponse(
       403,
       {

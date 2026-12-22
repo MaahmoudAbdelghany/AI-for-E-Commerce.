@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,7 +28,14 @@ import {
   POST as v1Post,
   PUT as v1Put,
 } from "@/app/api/v1/[...path]/route";
-import { BETA_ACCESS_COOKIE_NAME } from "@/lib/beta-access";
+import {
+  BETA_ACCESS_COOKIE_MAX_AGE_SECONDS,
+  BETA_ACCESS_COOKIE_NAME,
+  BETA_UNLOCK_MAX_INVALID_ATTEMPTS,
+  getBetaAttemptBucketKeysForTests,
+  mintBetaAccessCookieValue,
+  resetBetaAttemptLimiterForTests,
+} from "@/lib/beta-access";
 import {
   FRONTEND_APP_VERSION,
   proxyHealthRequest,
@@ -57,6 +65,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     delete process.env.BETA_ACCESS_SIGNING_SECRET;
     delete process.env.SESSION_SIGNING_SECRET;
     resetHealthCacheForTests();
+    resetBetaAttemptLimiterForTests();
   });
 
   afterEach(() => {
@@ -96,6 +105,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       process.env.SESSION_SIGNING_SECRET = originalSessionSecret;
     }
     resetHealthCacheForTests();
+    resetBetaAttemptLimiterForTests();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -1423,7 +1433,7 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(badAll.status).toBe(422);
   });
 
-  it("enforces closed-beta invite gate (F-98): blocks protected /api/v1/* with 403 until signed cookie unlocked, rejects tampered/revoked cookies, and strips spoofed headers", async () => {
+  it("enforces closed-beta invite gate (F-98): blocks protected /api/v1/* with 403 until signed cookie unlocked, rejects tampered/revoked/expired cookies, enforces entropy & keyed fingerprint, and rate-limits guesses", async () => {
     expect(betaAccessDynamic).toBe("force-dynamic");
     process.env.BACKEND_API_URL = "http://backend-api.internal:8000";
 
@@ -1443,10 +1453,26 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(disabledStatus.headers.get("cache-control")).toBe("no-store");
     expect(await disabledStatus.json()).toEqual({ enabled: false, authorized: true });
 
-    // 2. Enable beta gate with invite codes & signing secret
+    // 2. Weak/short (< 16 chars) or low-entropy invite codes fail closed with 503 beta_access_misconfigured
     process.env.BETA_ACCESS_ENABLED = "true";
-    process.env.BETA_INVITE_CODES = "BETA-EG-2026, BETA-SA-2026";
     process.env.BETA_ACCESS_SIGNING_SECRET = "super-secret-beta-signing-key-32bytes-minimum";
+    for (const weakCodes of ["SHORT-123", "aaaaaaaaaaaaaaaa", "1234567890123456", "abcdefghijklmnop"]) {
+      process.env.BETA_INVITE_CODES = weakCodes;
+      const misconfRes = await betaAccessPost(
+        new NextRequest("http://localhost:3000/api/beta-access", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ invite_code: weakCodes, beta_acknowledged: true }),
+        }),
+      );
+      expect(misconfRes.status).toBe(503);
+      expect(await misconfRes.json()).toMatchObject({ code: "beta_access_misconfigured" });
+    }
+
+    // 3. Configure valid >=16-char high-entropy invite codes
+    const validCodeEg = "BETA-EG-2026-9F4K7M2P";
+    const validCodeSa = "BETA-SA-2026-3X8Q5W1R";
+    process.env.BETA_INVITE_CODES = `${validCodeEg}, ${validCodeSa}`;
 
     const lockedStatus = await betaAccessGet(
       new NextRequest("http://localhost:3000/api/beta-access"),
@@ -1454,14 +1480,14 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(lockedStatus.status).toBe(200);
     expect(await lockedStatus.json()).toEqual({ enabled: true, authorized: false });
 
-    // 3. Protected routes (/chat, /chat/stream, /search, /feedback, /session-reset) blocked with 403 BEFORE backend call
+    // 4. Protected routes (/chat, /chat/stream, /search, /feedback, /session-reset) blocked with 403 BEFORE backend call
     for (const segments of [["chat"], ["chat", "stream"], ["search"], ["feedback"], ["session-reset"]]) {
       const blockedRes = await v1Post(
         new NextRequest(`http://localhost:3000/api/v1/${segments.join("/")}`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-Beta-Invite-Code": "BETA-EG-2026", // spoofed header must NOT bypass cookie gate!
+            "X-Beta-Invite-Code": validCodeEg, // spoofed header must NOT bypass cookie gate!
           },
           body: JSON.stringify({ message: "hi", query: "hi", country: "EG" }),
         }),
@@ -1476,12 +1502,12 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     }
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // 4. POST /api/beta-access requires beta_acknowledged: true (422) and valid invite code (403)
+    // 5. POST /api/beta-access requires beta_acknowledged: true (422) and valid invite code (403)
     const missingAck = await betaAccessPost(
       new NextRequest("http://localhost:3000/api/beta-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ invite_code: "BETA-EG-2026", beta_acknowledged: false }),
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: false }),
       }),
     );
     expect(missingAck.status).toBe(422);
@@ -1491,19 +1517,19 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
       new NextRequest("http://localhost:3000/api/beta-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ invite_code: "WRONG-CODE", beta_acknowledged: true }),
+        body: JSON.stringify({ invite_code: "WRONG-INVITE-CODE-0000", beta_acknowledged: true }),
       }),
     );
     expect(wrongCode.status).toBe(403);
     expect(await wrongCode.json()).toMatchObject({ code: "beta_invite_invalid" });
     expect(wrongCode.headers.get("set-cookie")).toBeNull();
 
-    // 5. Valid invite + acknowledgement sets signed HttpOnly cookie without exposing raw code
+    // 6. Valid invite + acknowledgement sets signed HttpOnly cookie with keyed fingerprint & signed iat
     const unlockRes = await betaAccessPost(
       new NextRequest("https://beta.example.com/api/beta-access", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ invite_code: "BETA-EG-2026", beta_acknowledged: true }),
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: true }),
       }),
     );
     expect(unlockRes.status).toBe(200);
@@ -1512,13 +1538,35 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
 
     const betaSetCookie = unlockRes.headers.get("set-cookie") ?? "";
     expect(betaSetCookie).toContain(`${BETA_ACCESS_COOKIE_NAME}=`);
-    expect(betaSetCookie).not.toContain("BETA-EG-2026");
+    expect(betaSetCookie).not.toContain(validCodeEg);
     expect(betaSetCookie.toLowerCase()).toContain("httponly");
     expect(betaSetCookie.toLowerCase()).toContain("samesite=lax");
     expect(betaSetCookie.toLowerCase()).toContain("secure");
     const betaCookieHeader = betaSetCookie.split(";")[0]!;
+    const rawCookieVal = decodeURIComponent(
+      betaCookieHeader.slice(`${BETA_ACCESS_COOKIE_NAME}=`.length),
+    );
+    const cookieParts = rawCookieVal.split(".");
+    expect(cookieParts).toHaveLength(4); // v1.<keyed-fp>.<iat>.<hmac>
+    expect(cookieParts[0]).toBe("v1");
+    expect(cookieParts[1]).toMatch(/^[0-9a-f]{16}$/);
+    expect(cookieParts[2]).toMatch(/^\d+$/);
+    expect(cookieParts[3]).toMatch(/^[0-9a-f]{64}$/);
 
-    // 6. GET /api/beta-access with signed cookie reports authorized: true
+    // Fingerprint MUST be keyed HMAC (never unkeyed SHA-256 of prefix+code)
+    const unkeyedSha = createHash("sha256")
+      .update(`commerce-ai:beta-code:v1:${validCodeEg}`, "utf8")
+      .digest("hex")
+      .slice(0, 16);
+    expect(cookieParts[1]).not.toBe(unkeyedSha);
+
+    const prevSecret = process.env.BETA_ACCESS_SIGNING_SECRET;
+    process.env.BETA_ACCESS_SIGNING_SECRET = "different-beta-signing-secret-32bytes-minimum";
+    const diffKeyCookie = mintBetaAccessCookieValue(validCodeEg);
+    expect(diffKeyCookie?.split(".")[1]).not.toBe(cookieParts[1]);
+    process.env.BETA_ACCESS_SIGNING_SECRET = prevSecret;
+
+    // 7. GET /api/beta-access with signed cookie reports authorized: true
     const authedStatus = await betaAccessGet(
       new NextRequest("http://localhost:3000/api/beta-access", {
         headers: { Cookie: betaCookieHeader },
@@ -1526,14 +1574,14 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(await authedStatus.json()).toEqual({ enabled: true, authorized: true });
 
-    // 7. Protected /api/v1/search succeeds with signed cookie and forwards verified X-Beta-Invite-Code
+    // 8. Protected /api/v1/search succeeds with signed cookie and forwards verified X-Beta-Invite-Code
     const allowedSearch = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/search", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Cookie: betaCookieHeader,
-          "X-Beta-Invite-Code": "SPOOFED-CODE",
+          "X-Beta-Invite-Code": "SPOOFED-CODE-12345678",
         },
         body: JSON.stringify({ query: "air fryer", country: "EG" }),
       }),
@@ -1542,10 +1590,34 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(allowedSearch.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((fetchMock.mock.calls[0]?.[1]?.headers as Headers).get("x-beta-invite-code")).toBe(
-      "BETA-EG-2026",
+      validCodeEg,
     );
 
-    // 8. Tampered cookie -> 403 before forwarding
+    // 9. Server-side token expiry: cookie minted > 7 days ago is rejected with 403 even if signature is valid!
+    const expiredCookieVal = mintBetaAccessCookieValue(
+      validCodeEg,
+      Date.now() - (BETA_ACCESS_COOKIE_MAX_AGE_SECONDS + 60) * 1_000,
+    );
+    expect(expiredCookieVal).not.toBeNull();
+    const expiredCookieHeader = `${BETA_ACCESS_COOKIE_NAME}=${expiredCookieVal}`;
+    const expiredStatus = await betaAccessGet(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        headers: { Cookie: expiredCookieHeader },
+      }),
+    );
+    expect(await expiredStatus.json()).toEqual({ enabled: true, authorized: false });
+    const expiredChatRes = await v1Post(
+      new NextRequest("http://localhost:3000/api/v1/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: expiredCookieHeader },
+        body: JSON.stringify({ message: "hi" }),
+      }),
+      { params: Promise.resolve({ path: ["chat"] }) },
+    );
+    expect(expiredChatRes.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 10. Tampered cookie (signature or iat) -> 403 before forwarding
     const tamperedCookie = `${betaCookieHeader.slice(0, -1)}${betaCookieHeader.endsWith("a") ? "b" : "a"}`;
     const tamperedRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
@@ -1558,8 +1630,8 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     expect(tamperedRes.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // 9. Rotating BETA_INVITE_CODES immediately revokes old signed cookies
-    process.env.BETA_INVITE_CODES = "BETA-NEW-2027";
+    // 11. Rotating BETA_INVITE_CODES immediately revokes old signed cookies
+    process.env.BETA_INVITE_CODES = "BETA-NEW-2027-8K2M9P4Q";
     const revokedRes = await v1Post(
       new NextRequest("http://localhost:3000/api/v1/chat", {
         method: "POST",
@@ -1570,5 +1642,112 @@ describe("runtime proxy Route Handlers (integration & security)", () => {
     );
     expect(revokedRes.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 12. Per-IP attempt throttling (10 invalid attempts / 10 min -> 429) keyed by hashed rightmost XFF IP (F-85)
+    resetBetaAttemptLimiterForTests();
+    process.env.TRUST_PROXY_HEADERS = "true";
+    process.env.BETA_INVITE_CODES = validCodeEg;
+    const attackerRealIp = "203.0.113.77";
+
+    for (let attempt = 0; attempt < BETA_UNLOCK_MAX_INVALID_ATTEMPTS; attempt += 1) {
+      // Attacker rotates spoofed leftmost XFF hop every attempt — rightmost ALB IP stays throttled!
+      const badAttempt = await betaAccessPost(
+        new NextRequest("http://localhost:3000/api/beta-access", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Forwarded-For": `198.51.100.${attempt + 1}, x, ${attackerRealIp}`,
+          },
+          body: JSON.stringify({ invite_code: `GUESS-CODE-ATTEMPT-${attempt}`, beta_acknowledged: true }),
+        }),
+      );
+      expect(badAttempt.status).toBe(403);
+    }
+
+    // 11th attempt from same real IP (even with a valid code or different spoofed prefix) -> 429 + Retry-After
+    const throttledRes = await betaAccessPost(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": `spoofed, ${attackerRealIp}`,
+        },
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: true }),
+      }),
+    );
+    expect(throttledRes.status).toBe(429);
+    expect(Number(throttledRes.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await throttledRes.json()).toMatchObject({
+      code: "rate_limit_exceeded",
+      error_code: "rate_limit_exceeded",
+      retriable: true,
+    });
+
+    // F-85: bucket keys in memory must NEVER contain raw IP strings
+    const bucketKeys = getBetaAttemptBucketKeysForTests();
+    expect(bucketKeys.length).toBeGreaterThan(0);
+    for (const bucketKey of bucketKeys) {
+      expect(bucketKey).not.toContain(attackerRealIp);
+      expect(bucketKey).not.toContain("203.0.113");
+      expect(bucketKey).toMatch(/^[0-9a-f]{32}$/);
+    }
+
+    // Different client IP is NOT blocked by attacker's throttle
+    const otherUserRes = await betaAccessPost(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "x, 203.0.113.88",
+        },
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: true }),
+      }),
+    );
+    expect(otherUserRes.status).toBe(200);
+
+    // 13. IPv6 /64 bucketing shares one throttle bucket across interface IDs without storing raw IPv6
+    resetBetaAttemptLimiterForTests();
+    for (let attempt = 0; attempt < BETA_UNLOCK_MAX_INVALID_ATTEMPTS; attempt += 1) {
+      const v6Bad = await betaAccessPost(
+        new NextRequest("http://localhost:3000/api/beta-access", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Forwarded-For": `2001:db8:abcd:12::${attempt + 1}`,
+          },
+          body: JSON.stringify({ invite_code: `BAD-V6-${attempt}`, beta_acknowledged: true }),
+        }),
+      );
+      expect(v6Bad.status).toBe(403);
+    }
+    const v6Throttled = await betaAccessPost(
+      new NextRequest("http://localhost:3000/api/beta-access", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "2001:db8:abcd:12::9999",
+        },
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: true }),
+      }),
+    );
+    expect(v6Throttled.status).toBe(429);
+    const v6Keys = getBetaAttemptBucketKeysForTests();
+    expect(v6Keys).toHaveLength(1);
+    expect(v6Keys[0]).not.toContain("2001:db8");
+    expect(v6Keys[0]).toMatch(/^[0-9a-f]{32}$/);
+
+    // 14. Production without signing secret fails closed with 503 beta_access_misconfigured
+    vi.stubEnv("NODE_ENV", "production");
+    delete process.env.BETA_ACCESS_SIGNING_SECRET;
+    delete process.env.SESSION_SIGNING_SECRET;
+    const prodNoSecret = await betaAccessPost(
+      new NextRequest("https://beta.example.com/api/beta-access", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_code: validCodeEg, beta_acknowledged: true }),
+      }),
+    );
+    expect(prodNoSecret.status).toBe(503);
+    expect(await prodNoSecret.json()).toMatchObject({ code: "beta_access_misconfigured" });
   });
 });
