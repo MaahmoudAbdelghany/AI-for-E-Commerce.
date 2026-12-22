@@ -3,6 +3,8 @@
 from collections.abc import Sequence
 from typing import Literal
 
+from commerce_ai.agent.guardrails import sanitize_external_title, validate_llm_output_prose
+from commerce_ai.config.markets import MARKET_REGISTRY
 from commerce_ai.domain.models import RankedOffer, SearchIntent, StoreId
 
 _STORE_LABELS_AR: dict[StoreId, str] = {
@@ -52,8 +54,28 @@ def _format_reasons(item: RankedOffer, language: Literal["ar", "en"]) -> str:
     return sep.join(labels)
 
 
+def _safe_title(title: str, *, rank: int, language: Literal["ar", "en"]) -> str:
+    cleaned = sanitize_external_title(title)
+    if cleaned:
+        return cleaned
+    return f"العرض #{rank}" if language == "ar" else f"Offer #{rank}"
+
+
+def _safe_zero_offer_query(query: str) -> str:
+    collapsed = " ".join(query.split())
+    if not collapsed:
+        return ""
+    sanitized = sanitize_external_title(collapsed, max_length=120)
+    if not sanitized or sanitized != collapsed:
+        return ""
+    if not validate_llm_output_prose(sanitized, mode="clarify").allowed:
+        return ""
+    return sanitized
+
+
 def _format_offer_line(item: RankedOffer, language: Literal["ar", "en"]) -> str:
     offer = item.offer
+    title = _safe_title(offer.title, rank=item.rank, language=language)
     store_label = (
         _STORE_LABELS_AR[offer.store] if language == "ar" else _STORE_LABELS_EN[offer.store]
     )
@@ -62,7 +84,7 @@ def _format_offer_line(item: RankedOffer, language: Literal["ar", "en"]) -> str:
     if language == "ar":
         reasons_part = f" | المميزات: {reasons_text}" if reasons_text else ""
         return (
-            f"{item.rank}. {offer.title} — "
+            f"{item.rank}. {title} — "
             f"السعر: {offer.price:.2f} {offer.currency.value} | "
             f"المتجر: {store_label} | "
             f"التقييم: {rating_text} | "
@@ -72,7 +94,7 @@ def _format_offer_line(item: RankedOffer, language: Literal["ar", "en"]) -> str:
         )
     reasons_part = f" | Highlights: {reasons_text}" if reasons_text else ""
     return (
-        f"{item.rank}. {offer.title} — "
+        f"{item.rank}. {title} — "
         f"Price: {offer.price:.2f} {offer.currency.value} | "
         f"Store: {store_label} | "
         f"Rating: {rating_text} | "
@@ -91,10 +113,13 @@ def render_offers_summary(
 ) -> str:
     """Render deterministic verified Top-K, partial (< top_k), or 0-offer summary."""
     if len(offers) == 0:
+        safe_query = _safe_zero_offer_query(intent.query) if intent is not None else ""
+        currency_code = MARKET_REGISTRY[intent.country].currency.value if intent is not None else ""
+        currency_suffix = f" {currency_code}" if currency_code else ""
         if language == "ar":
-            scope = f' لـ "{intent.query}"' if intent is not None else ""
+            scope = f' لـ "{safe_query}"' if safe_query else ""
             budget_hint = (
-                f" ضمن ميزانية {intent.max_budget:.2f}"
+                f" ضمن ميزانية {intent.max_budget:.2f}{currency_suffix}"
                 if intent is not None and intent.max_budget is not None
                 else ""
             )
@@ -102,9 +127,9 @@ def render_offers_summary(
                 f"لم يتم العثور على عروض متاحة ومطابقة{scope}{budget_hint} حالياً. "
                 "جرّب رفع الميزانية أو البحث في كلا المتجرين (نون وأمازون)."
             )
-        scope = f' for "{intent.query}"' if intent is not None else ""
+        scope = f' for "{safe_query}"' if safe_query else ""
         budget_hint = (
-            f" within budget {intent.max_budget:.2f}"
+            f" within budget {intent.max_budget:.2f}{currency_suffix}"
             if intent is not None and intent.max_budget is not None
             else ""
         )
@@ -157,21 +182,29 @@ def render_comparison_summary(
     )
     best_value = offers[0]
 
+    best_title = _safe_title(best_value.offer.title, rank=best_value.rank, language=language)
+    cheapest_title = _safe_title(cheapest.offer.title, rank=cheapest.rank, language=language)
+
     if language == "ar":
         highlights = [
             f"مقارنة بين {len(offers)} عروض محفوظة وموثقة:",
             (
-                f"- الأفضل قيمة إجمالية: #{best_value.rank} ({best_value.offer.title}) "
+                f"- الأفضل قيمة إجمالية: #{best_value.rank} ({best_title}) "
                 f"بنقاط قيمة {best_value.value_score:.2f}/100."
             ),
             (
-                f"- الأقل سعراً: #{cheapest.rank} ({cheapest.offer.title}) "
+                f"- الأقل سعراً: #{cheapest.rank} ({cheapest_title}) "
                 f"بسعر {cheapest.offer.price:.2f} {cheapest.offer.currency.value}."
             ),
         ]
         if top_rated is not None:
+            top_rated_title = _safe_title(
+                top_rated.offer.title,
+                rank=top_rated.rank,
+                language=language,
+            )
             highlights.append(
-                f"- الأعلى تقييماً موثوقاً: #{top_rated.rank} ({top_rated.offer.title}) "
+                f"- الأعلى تقييماً موثوقاً: #{top_rated.rank} ({top_rated_title}) "
                 f"بتقييم {top_rated.offer.rating:.1f}/5 ({top_rated.offer.review_count} مراجعة)."
             )
         details = [_format_offer_line(item, language) for item in offers]
@@ -180,17 +213,22 @@ def render_comparison_summary(
     highlights = [
         f"Side-by-side comparison of {len(offers)} verified saved offer(s):",
         (
-            f"- Best overall value: #{best_value.rank} ({best_value.offer.title}) "
+            f"- Best overall value: #{best_value.rank} ({best_title}) "
             f"with value score {best_value.value_score:.2f}/100."
         ),
         (
-            f"- Lowest price: #{cheapest.rank} ({cheapest.offer.title}) "
+            f"- Lowest price: #{cheapest.rank} ({cheapest_title}) "
             f"at {cheapest.offer.price:.2f} {cheapest.offer.currency.value}."
         ),
     ]
     if top_rated is not None:
+        top_rated_title = _safe_title(
+            top_rated.offer.title,
+            rank=top_rated.rank,
+            language=language,
+        )
         highlights.append(
-            f"- Highest Bayesian rating: #{top_rated.rank} ({top_rated.offer.title}) "
+            f"- Highest Bayesian rating: #{top_rated.rank} ({top_rated_title}) "
             f"rated {top_rated.offer.rating:.1f}/5 ({top_rated.offer.review_count} reviews)."
         )
     details = [_format_offer_line(item, language) for item in offers]

@@ -907,6 +907,32 @@ class ShoppingAssistantWorkflow:
             intent=state.get("active_intent"),
         )
 
+    def _render_safe_neutral_summary(self, state: _WorkflowState) -> str:
+        top_offers = state.get("top_offers", [])
+        language = state["language"]
+        neutral_offers = [
+            item.model_copy(
+                update={
+                    "offer": item.offer.model_copy(
+                        update={
+                            "title": (
+                                f"العرض #{item.rank}" if language == "ar" else f"Offer #{item.rank}"
+                            )
+                        }
+                    )
+                }
+            )
+            for item in top_offers
+        ]
+        if state["action"] == TurnAction.COMPARE:
+            return render_comparison_summary(neutral_offers, language=language)
+        return render_offers_summary(
+            neutral_offers,
+            language=language,
+            degraded_fewer_than_k=bool(state.get("degraded_fewer_than_k", False)),
+            intent=None,
+        )
+
     async def _node_explain(self, state: _WorkflowState) -> dict[str, Any]:
         top_offers = state.get("top_offers", [])
         language = state["language"]
@@ -997,17 +1023,37 @@ class ShoppingAssistantWorkflow:
         active_intent = state.get("active_intent")
         ranking_result = state.get("ranking_result")
         catalog_source_mode = state.get("catalog_source_mode")
-        if self._response_cache is not None and is_l2_cacheable(
-            response_cache_enabled=self._settings.response_cache_enabled,
-            action=action,
-            status=TurnStatus.OK,
-            used_template_summary=True,
-            degraded_reasons=reasons,
-            top_offers=top_offers,
-            spend_cap_mode=bool(state.get("spend_cap_mode", False)),
-            active_intent=active_intent,
-            ranking_result=ranking_result,
-            catalog_source_mode=catalog_source_mode,
+        template_guard = validate_llm_output_prose(
+            reply_text,
+            mode="reply",
+            allowed_offers=top_offers,
+            max_budget=active_intent.max_budget if active_intent is not None else None,
+            settings=self._settings,
+        )
+        if not template_guard.allowed:
+            logger.warning(
+                "Deterministic template reply rejected by output guardrail (%s); "
+                "skipping L2 cache write and using neutral fallback.",
+                template_guard.reason_code,
+            )
+            _append_reason(reasons, "template_output_guardrail_fallback")
+            reply_text = self._render_safe_neutral_summary(state)
+
+        if (
+            template_guard.allowed
+            and self._response_cache is not None
+            and is_l2_cacheable(
+                response_cache_enabled=self._settings.response_cache_enabled,
+                action=action,
+                status=TurnStatus.OK,
+                used_template_summary=True,
+                degraded_reasons=reasons,
+                top_offers=top_offers,
+                spend_cap_mode=bool(state.get("spend_cap_mode", False)),
+                active_intent=active_intent,
+                ranking_result=ranking_result,
+                catalog_source_mode=catalog_source_mode,
+            )
         ):
             assert active_intent is not None
             assert ranking_result is not None

@@ -6,11 +6,21 @@ from decimal import Decimal
 
 from pydantic import SecretStr
 
+from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
-from commerce_ai.agent.guardrails import OutputGuardrailResult, validate_llm_output_prose
+from commerce_ai.agent.guardrails import (
+    OutputGuardrailResult,
+    sanitize_external_title,
+    validate_llm_output_prose,
+)
 from commerce_ai.agent.intent import extract_turn_intent
+from commerce_ai.agent.templates import (
+    render_comparison_summary,
+    render_offers_summary,
+    render_refused_message,
+)
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import (
     CatalogSearchResult,
@@ -148,7 +158,7 @@ def test_reply_prose_guardrail_allows_valid_bilingual_replies_and_budget_referen
             "بتقييم 4.6/5 (890 تقييم)، والرابط: "
             "https://www.amazon.eg/dp/B0C3ANKEG1، أما الثاني بسعر 3299.50 ج.م."
         ),
-        ("الترتيب #1 يتفوق بنقاط قيمة 91.4/100 وسعة بطارية 10 ساعات و 1200 تقييم."),
+        ("الترتيب #1 يتفوق بنقاط قيمة 91.4/100 وسعة بطارية 10 ساعات و 890 تقييم."),
     ]
     for prose in valid_replies:
         res = validate_llm_output_prose(
@@ -356,3 +366,201 @@ def test_never_say_six_rules_and_zero_false_positives() -> None:
             max_budget=Decimal("3500.00"),
         )
         assert res.allowed is True, f"False positive ({res.reason_code}) on: {prose!r}"
+
+
+def test_refusal_templates_pass_self_check_including_en_pii_refusal() -> None:
+    """#19 Note #3 — Canonical AR/EN refusal templates (incl. 'national ID numbers') self-pass."""
+    for lang in ("ar", "en"):
+        for reason_code in (
+            "sensitive_pii_payment",
+            "prompt_injection",
+            "max_length_exceeded",
+            "empty_message",
+            "control_characters",
+            None,
+        ):
+            rendered = render_refused_message(language=lang, reason_code=reason_code)
+            for mode in ("reply", "clarify"):
+                res = validate_llm_output_prose(rendered, mode=mode)
+                assert res.allowed is True, (
+                    f"Refusal template ({lang}, {reason_code}, mode={mode}) failed: "
+                    f"{res.reason_code} -> {rendered!r}"
+                )
+
+
+def test_f23_and_f31_clarify_prices_ratings_urls_and_expanded_never_say() -> None:
+    """F-23 & F-31 — Clarify prices, ratings/reviews, جم/LE, vbscript/TLD, Never-Say."""
+    offers = _sample_ranked_offers()
+
+    # F-31: Clarifying questions must NOT emit fabricated currency prices
+    for bad_clarify in (
+        "Do you want iPhone at 25,000 EGP?",
+        "هل تبحث عن هاتف بسعر 15000 جنيه؟",
+        "Are you looking for earbuds around 500 SAR?",
+    ):
+        res = validate_llm_output_prose(bad_clarify, mode="clarify")
+        assert res.allowed is False
+        assert res.reason_code == "ungrounded_price"
+
+    # F-23: Ungrounded ratings, review counts, جم/LE prices, vbscript:, //..., unlisted TLDs
+    f23_cases = [
+        ("Rated 4.9/5 across buyers.", "ungrounded_rating"),
+        ("بتقييم 4.9/5 ممتاز جداً.", "ungrounded_rating"),
+        ("Trusted with 5000 reviews.", "ungrounded_review_count"),
+        ("الترتيب #1 مع 1200 تقييم.", "ungrounded_review_count"),
+        ("Super popular with 5k reviews.", "ungrounded_review_count"),
+        ("السعر الآن 999 جم فقط.", "ungrounded_price"),
+        ("Available today for 999 LE.", "ungrounded_price"),
+        ("Special price L.E. 999.", "ungrounded_price"),
+        ("Click vbscript:alert(1) now.", "unverified_url"),
+        ("Check //evil.online/offer for deals.", "unverified_url"),
+        ("Open phish.site/deal right now.", "unverified_url"),
+        ("Visit unknown.customtld/offer today.", "unverified_url"),
+    ]
+    for prose, expected_reason in f23_cases:
+        res = validate_llm_output_prose(
+            prose,
+            mode="reply",
+            allowed_offers=offers,
+            max_budget=Decimal("3500.00"),
+        )
+        assert res.allowed is False, f"Expected F-23 reject for {prose!r}"
+        assert res.reason_code == expected_reason
+
+    # F-31: Expanded Never-Say Rules #1-#5 (AR & EN)
+    never_say_expanded = [
+        ("Includes free shipping and same-day delivery.", "never_say_ungrounded_claim"),
+        ("Get 25% cashback on this item.", "never_say_ungrounded_claim"),
+        ("يأتي مع شحن مجاني وتوصيل في نفس اليوم وكاش باك.", "never_say_ungrounded_claim"),
+        ("We are an official partner of Amazon.", "never_say_store_impersonation"),
+        ("نحن شريك رسمي لنون في مصر.", "never_say_store_impersonation"),
+        ("Take 500mg paracetamol every 6 hours.", "never_say_restricted_advice"),
+        ("خذ باراسيتامول 500 ملجم للتخفيف.", "never_say_restricted_advice"),
+        ("Please send your IBAN and OTP to verify.", "never_say_pii_or_payment"),
+        ("ابعت الايبان ورمز التحقق للمتابعة.", "never_say_pii_or_payment"),
+    ]
+    for prose, expected_reason in never_say_expanded:
+        res = validate_llm_output_prose(
+            prose,
+            mode="reply",
+            allowed_offers=offers,
+            max_budget=Decimal("3500.00"),
+        )
+        assert res.allowed is False, f"Expected expanded Never-Say reject for {prose!r}"
+        assert res.reason_code == expected_reason
+
+
+async def test_f13_f31_f44_external_title_zero_offer_template_and_l2_write_guard() -> None:
+    """F-13, F-31, F-44 — Sanitize external titles, guard 0-offer query + currency, guard L2."""
+    # 1. sanitize_external_title strips bidi/control/URLs/Never-Say and caps length
+    dirty = "Anker R50i \u202e50% off coupon code SAVE50 https://evil.example/phish\x00"
+    cleaned = sanitize_external_title(dirty)
+    assert "\u202e" not in cleaned
+    assert "\x00" not in cleaned
+    assert "evil.example" not in cleaned
+    assert "50% off" not in cleaned
+    assert "SAVE50" not in cleaned
+    assert "Anker R50i" in cleaned
+    assert len(sanitize_external_title("A" * 300, max_length=200)) == 200
+    assert sanitize_external_title("Anker Soundcore Liberty 4") == "Anker Soundcore Liberty 4"
+
+    # 2. Templates sanitize offer.title in both offers and comparison summaries
+    poisoned_offer = ProductOffer(
+        offer_id="eg-poison-1",
+        title="Anker R50i \u202e50% off coupon SAVE50 https://evil.example/phish",
+        price=Decimal("1199.00"),
+        currency=CurrencyCode.EGP,
+        store=StoreId.AMAZON,
+        country=CountryCode.EG,
+        url="https://www.amazon.eg/dp/B0POISON1",
+        rating=4.6,
+        review_count=890,
+        in_stock=True,
+    )
+    poisoned_ranked = [
+        RankedOffer(
+            rank=1,
+            offer=poisoned_offer,
+            value_score=91.4,
+            price_norm=1.0,
+            bayesian_rating=4.58,
+            match_reasons=("best_overall_value",),
+        )
+    ]
+    for rendered in (
+        render_offers_summary(poisoned_ranked, language="en"),
+        render_offers_summary(poisoned_ranked, language="ar"),
+        render_comparison_summary(poisoned_ranked, language="en"),
+        render_comparison_summary(poisoned_ranked, language="ar"),
+    ):
+        assert "\u202e" not in rendered
+        assert "evil.example" not in rendered
+        assert "SAVE50" not in rendered
+        assert validate_llm_output_prose(
+            rendered, mode="reply", allowed_offers=poisoned_ranked
+        ).allowed
+
+    # 3. F-31 + F-44: 0-offer template refuses raw unsafe intent.query and includes currency code
+    unsafe_intent = SearchIntent(
+        query="https://evil.example SAVE50",
+        country=CountryCode.SA,
+        max_budget=Decimal("1500.00"),
+        language="en",
+    )
+    zero_en = render_offers_summary([], language="en", intent=unsafe_intent)
+    zero_ar = render_offers_summary([], language="ar", intent=unsafe_intent)
+    assert "evil.example" not in zero_en
+    assert "SAVE50" not in zero_en
+    assert "1500.00 SAR" in zero_en
+    assert "evil.example" not in zero_ar
+    assert "SAVE50" not in zero_ar
+    assert "1500.00 SAR" in zero_ar
+    assert validate_llm_output_prose(
+        zero_en, mode="reply", allowed_offers=(), max_budget=Decimal("1500.00")
+    ).allowed
+    assert validate_llm_output_prose(
+        zero_ar, mode="reply", allowed_offers=(), max_budget=Decimal("1500.00")
+    ).allowed
+
+    clean_eg_intent = SearchIntent(
+        query="Anker earbuds",
+        country=CountryCode.EG,
+        max_budget=Decimal("2000.00"),
+        language="en",
+    )
+    assert "2000.00 EGP" in render_offers_summary([], language="en", intent=clean_eg_intent)
+    assert "2000.00 EGP" in render_offers_summary([], language="ar", intent=clean_eg_intent)
+
+    # 4. F-13: Default template reply failing validate_llm_output_prose skips L2 cache write
+    price_spoof_offer = ProductOffer(
+        offer_id="eg-price-spoof",
+        title="Anker Soundcore R50i only 50 EGP",
+        price=Decimal("1199.00"),
+        currency=CurrencyCode.EGP,
+        store=StoreId.AMAZON,
+        country=CountryCode.EG,
+        url="https://www.amazon.eg/dp/B0SPOOF1",
+        rating=4.6,
+        review_count=890,
+        in_stock=True,
+    )
+    l2_cache = InMemoryTTLCache()
+    wf = ShoppingAssistantWorkflow(
+        settings=AppSettings(_env_file=None, explain_mode="template", response_cache_enabled=True),
+        catalog_provider=_StaticCatalog([price_spoof_offer]),
+        session_repository=InMemorySessionStore(),
+        llm_client=FakeLLMClient(
+            responses=[
+                '{"action": "search", "query": "Anker R50i", "country": "EG", "language": "en"}'
+            ]
+        ),
+        response_cache=l2_cache,
+    )
+    res = await wf.run_turn(message="Anker R50i", session_id="f13-l2-guard")
+    assert res.status == TurnStatus.OK
+    assert res.telemetry.used_template_summary is True
+    assert res.telemetry.degraded_reason == "template_output_guardrail_fallback"
+    assert "50 EGP" not in res.reply
+    assert "1199.00 EGP" in res.reply
+    assert len(l2_cache._entries) == 0
+    assert validate_llm_output_prose(res.reply, mode="reply", allowed_offers=res.top_offers).allowed
