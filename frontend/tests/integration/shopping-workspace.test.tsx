@@ -8,6 +8,7 @@ import { ShoppingWorkspace } from "@/components/workspace/ShoppingWorkspace";
 import { ShopSessionProvider } from "@/context/ShopSessionContext";
 import {
   ApiClientError,
+  fetchBetaAccessStatus,
   fetchHealth,
   fetchMarkets,
   searchOffers,
@@ -29,6 +30,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ...actual,
+    fetchBetaAccessStatus: vi.fn(),
     fetchMarkets: vi.fn(),
     fetchHealth: vi.fn(),
     streamChatTurn: vi.fn(),
@@ -37,6 +39,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
+const mockedFetchBetaAccessStatus = vi.mocked(fetchBetaAccessStatus);
 const mockedFetchMarkets = vi.mocked(fetchMarkets);
 const mockedFetchHealth = vi.mocked(fetchHealth);
 const mockedStreamChatTurn = vi.mocked(streamChatTurn);
@@ -218,6 +221,7 @@ function renderWorkspaceWithShell() {
 
 describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
   beforeEach(() => {
+    mockedFetchBetaAccessStatus.mockResolvedValue({ enabled: false, authorized: true });
     mockedFetchMarkets.mockResolvedValue(MOCK_MARKETS);
     mockedFetchHealth.mockResolvedValue(MOCK_HEALTH);
     mockedStreamChatTurn.mockReset();
@@ -1401,5 +1405,125 @@ describe("ShoppingWorkspace & HomePage (integration & edge)", () => {
     expect(
       screen.getByRole("button", { name: enDict.workspace.feedback.thumbsUpLabel }),
     ).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("renders bilingual degradation notice when degraded_reason is non-null on status=ok turns (F-36) and maps Direct Search 503 catalog_unavailable to degraded banner (F-61)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+    const enDict = getDictionary("en");
+
+    mockedStreamChatTurn.mockResolvedValueOnce(
+      makeChatResponse({
+        status: "ok",
+        reply: "تم العثور على عروض باستخدام القواعد البديلة.",
+        top_offers: makeTop3Offers("EG"),
+        telemetry: {
+          llm_calls: 1,
+          catalog_called: true,
+          catalog_cache_hit: false,
+          catalog_source_mode: "live",
+          used_rule_intent_fallback: true,
+          used_template_summary: true,
+          degraded_reason: "llm_provider_error:groq",
+          latency_ms: 910,
+        },
+        request_id: "req-f36-fallback-ok",
+      }),
+    );
+
+    mockedSearchOffers.mockRejectedValueOnce(
+      new ApiClientError({
+        status: 503,
+        errorCode: "catalog_unavailable",
+        message: "Catalog provider temporarily degraded.",
+        retriable: true,
+        requestId: "req-f61-503",
+      }),
+    );
+
+    renderWorkspaceWithShell();
+
+    // 1. F-36: status === "ok" + non-null degraded_reason still renders offers AND shows bilingual degradation banner
+    const composer = screen.getByLabelText(arDict.workspace.composer.chatLabel);
+    await user.type(composer, "سماعة أنكر{Enter}");
+
+    await waitFor(() => {
+      expect(screen.getByText("Anker Soundcore Liberty 4 NC")).toBeInTheDocument();
+    });
+    expect(screen.getByText(arDict.workspace.banners.degradedFallbackTitle)).toBeInTheDocument();
+
+    // Switch to EN -> fallback notice translates immediately
+    await user.click(screen.getByRole("button", { name: arDict.shell.languageToggleLabel }));
+    expect(screen.getByText(enDict.workspace.banners.degradedFallbackTitle)).toBeInTheDocument();
+
+    // 2. F-61: Direct Search 503 catalog_unavailable maps to "degraded" banner instead of "network_error"
+    await user.click(screen.getByRole("tab", { name: enDict.workspace.searchModeLabel }));
+    await user.type(screen.getByLabelText(enDict.workspace.composer.searchLabel), "air fryer");
+    await user.click(screen.getByRole("button", { name: enDict.workspace.composer.searchButton }));
+
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(enDict.workspace.banners.degradedTitle);
+      expect(alert).not.toHaveTextContent(enDict.workspace.banners.networkErrorTitle);
+    });
+  });
+
+  it("renders FeedbackButtons on Direct Search results when request_id is returned and submits/reverts cleanly (F-89)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+
+    mockedSearchOffers.mockResolvedValueOnce(
+      makeSearchResponse({
+        request_id: "req-search-fb-ui-1",
+      }),
+    );
+    mockedSendFeedback
+      .mockResolvedValueOnce({
+        request_id: "req-search-fb-ui-1",
+        rating: "up",
+        status: "recorded",
+      })
+      .mockRejectedValueOnce(new Error("feedback failed"));
+
+    renderWorkspaceWithShell();
+
+    await user.click(screen.getByRole("tab", { name: arDict.workspace.searchModeLabel }));
+    await user.type(screen.getByLabelText(arDict.workspace.composer.searchLabel), "air fryer");
+    await user.click(screen.getByRole("button", { name: arDict.workspace.composer.searchButton }));
+
+    const feedbackGroup = await screen.findByRole("group", {
+      name: arDict.workspace.feedback.searchGroupLabel,
+    });
+    const upButton = within(feedbackGroup).getByRole("button", {
+      name: arDict.workspace.feedback.thumbsUpLabel,
+    });
+    const downButton = within(feedbackGroup).getByRole("button", {
+      name: arDict.workspace.feedback.thumbsDownLabel,
+    });
+
+    await user.click(upButton);
+    await waitFor(() => {
+      expect(mockedSendFeedback).toHaveBeenCalledWith(
+        {
+          request_id: "req-search-fb-ui-1",
+          rating: "up",
+          country: "EG",
+          language: "ar",
+        },
+        expect.any(AbortSignal),
+      );
+      expect(upButton).toHaveAttribute("aria-pressed", "true");
+    });
+
+    const persistedRaw = window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY) ?? "";
+    expect(persistedRaw).toContain('"feedback":"up"');
+
+    // Failure on toggle reverts back to previous "up" rating with localized error
+    await user.click(downButton);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(arDict.workspace.feedback.errorText);
+    });
+    expect(upButton).toHaveAttribute("aria-pressed", "true");
+    expect(downButton).toHaveAttribute("aria-pressed", "false");
   });
 });

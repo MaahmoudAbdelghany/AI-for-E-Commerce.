@@ -24,10 +24,12 @@ import {
   STARTER_PROMPTS,
 } from "@/lib/i18n";
 import {
+  clearAllMarketSessions,
   clearMarketSession,
   DEFAULT_USER_PREFERENCES,
   loadMarketSessions,
   loadPreferences,
+  MARKET_SESSION_TTL_MS,
   MARKET_SESSIONS_STORAGE_KEY,
   PREFS_STORAGE_KEY,
   saveMarketSessions,
@@ -371,7 +373,7 @@ describe("format, i18n, and storage (unit & edge)", () => {
     );
 
     expect(loadPreferences()).toEqual(DEFAULT_USER_PREFERENCES);
-    const reloaded = loadMarketSessions();
+    const reloaded = loadMarketSessions(Date.parse("2026-11-16T21:00:00Z"));
     expect(reloaded.EG).toEqual({
       hasActiveSession: false,
       messages: [
@@ -383,6 +385,7 @@ describe("format, i18n, and storage (unit & edge)", () => {
         },
       ],
       activeComparison: null,
+      savedAtMs: Date.parse("2026-11-16T20:00:00Z"),
     });
     // Legacy sessionId fields stored before Feature 5.1 are ignored completely (cookie-only session).
     expect(reloaded.SA.hasActiveSession).toBe(false);
@@ -516,11 +519,83 @@ describe("format, i18n, and storage (unit & edge)", () => {
       }),
     );
 
-    const restored = loadMarketSessions();
+    const restored = loadMarketSessions(Date.parse("2026-06-01T12:30:00Z"));
     expect(restored.EG.messages[0]?.telemetry?.cache_layer).toBe("l2");
     expect(restored.EG.messages[0]?.feedback).toBe("up");
     expect(restored.EG.messages[1]?.feedback).toBeUndefined();
     expect(restored.EG.activeComparison?.rankedOffers[0]?.offer.fetched_at).toBe(validTs);
     expect(restored.EG.activeComparison?.rankedOffers[1]?.offer.fetched_at).toBeUndefined();
+  });
+
+  it("enforces 24-hour TTL on localStorage market sessions, preserves Direct Search feedback, and clears all markets (F-87, F-89)", () => {
+    const t0 = Date.parse("2026-12-22T12:00:00Z");
+    const sessions = loadMarketSessions(t0);
+    sessions.EG = {
+      hasActiveSession: true,
+      messages: [
+        {
+          id: "m-eg-ttl",
+          role: "user",
+          content: "سماعة أنكر",
+          createdAtIso: "2026-12-22T12:00:00Z",
+        },
+      ],
+      activeComparison: {
+        mode: "search",
+        queryLabel: "Anker",
+        rankedOffers: [],
+        rankingResult: null,
+        sourceMode: "seed",
+        cacheHit: false,
+        llmCalls: 0,
+        latencyMs: 10,
+        requestId: "req-search-fb",
+        degradedReason: null,
+        status: "search_ok",
+        updatedAtIso: "2026-12-22T12:00:00Z",
+        feedback: "up",
+      },
+      savedAtMs: t0,
+    };
+    sessions.SA = {
+      hasActiveSession: true,
+      messages: [
+        {
+          id: "m-sa-ttl",
+          role: "user",
+          content: "قلاية هوائية",
+          createdAtIso: "2026-12-22T18:00:00Z",
+        },
+      ],
+      activeComparison: null,
+      savedAtMs: t0 + 6 * 3_600_000,
+    };
+    saveMarketSessions(sessions, t0);
+
+    // 23h59m later -> EG & SA both still valid, Direct Search feedback preserved
+    const stillFresh = loadMarketSessions(t0 + MARKET_SESSION_TTL_MS - 60_000);
+    expect(stillFresh.EG.hasActiveSession).toBe(true);
+    expect(stillFresh.EG.messages).toHaveLength(1);
+    expect(stillFresh.EG.activeComparison?.feedback).toBe("up");
+    expect(stillFresh.SA.hasActiveSession).toBe(true);
+
+    // 24h01m after EG save (18h01m after SA save) -> EG auto-pruned while SA survives!
+    const afterEgExpiry = loadMarketSessions(t0 + MARKET_SESSION_TTL_MS + 60_000);
+    expect(afterEgExpiry.EG.hasActiveSession).toBe(false);
+    expect(afterEgExpiry.EG.messages).toEqual([]);
+    expect(afterEgExpiry.EG.activeComparison).toBeNull();
+    expect(afterEgExpiry.SA.hasActiveSession).toBe(true);
+    expect(afterEgExpiry.SA.messages).toHaveLength(1);
+
+    // Pruning also persisted back to localStorage
+    const rawAfterPrune = JSON.parse(window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY) ?? "{}");
+    expect(rawAfterPrune.EG.hasActiveSession).toBe(false);
+
+    // clearAllMarketSessions removes the storage key and resets all 3 markets
+    const cleared = clearAllMarketSessions();
+    expect(cleared.EG.hasActiveSession).toBe(false);
+    expect(cleared.SA.hasActiveSession).toBe(false);
+    expect(cleared.AE.hasActiveSession).toBe(false);
+    expect(window.localStorage.getItem(MARKET_SESSIONS_STORAGE_KEY)).toBeNull();
   });
 });

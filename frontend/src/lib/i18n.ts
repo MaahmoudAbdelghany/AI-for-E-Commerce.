@@ -38,7 +38,7 @@ export const STARTER_PROMPTS: Record<CountryCode, StarterPrompt[]> = {
       labelAr: "آيفون 15",
       labelEn: "iPhone 15",
       queryAr: "أفضل سعر لهاتف أبل آيفون 15 في مصر",
-      queryEn: "Best verified Apple iPhone 15 deal in Egypt",
+      queryEn: "Best Apple iPhone 15 deal in Egypt",
     },
   ],
   SA: [
@@ -84,7 +84,7 @@ export const STARTER_PROMPTS: Record<CountryCode, StarterPrompt[]> = {
       labelAr: "آيفون 15",
       labelEn: "iPhone 15",
       queryAr: "أفضل عرض آيفون 15 في الإمارات",
-      queryEn: "Best verified Apple iPhone 15 offer in UAE",
+      queryEn: "Best Apple iPhone 15 offer in UAE",
     },
   ],
 };
@@ -137,6 +137,7 @@ export interface TranslationDictionary {
   brand: {
     title: string;
     subtitle: string;
+    betaBadge: string;
     skipToMain: string;
   };
   shell: {
@@ -180,6 +181,7 @@ export interface TranslationDictionary {
     turnStatuses: Record<TurnStatus, string>;
     feedback: {
       groupLabel: string;
+      searchGroupLabel: string;
       thumbsUpLabel: string;
       thumbsDownLabel: string;
       errorText: string;
@@ -222,6 +224,7 @@ export interface TranslationDictionary {
       imageFallbackAlt: string;
       outOfStockBadge: string;
       lastUpdatedPrefix: string;
+      dynamicPriceDisclaimer: string;
     };
     telemetry: {
       title: string;
@@ -247,6 +250,8 @@ export interface TranslationDictionary {
       redactedUserMessage: string;
       degradedTitle: string;
       degradedHint: string;
+      degradedFallbackTitle: string;
+      degradedFallbackHint: string;
       partialResultsTitle: string;
       partialResultsHint: string;
       noResultsTitle: string;
@@ -266,12 +271,69 @@ export interface TranslationDictionary {
     };
     matchReasons: Record<MatchReasonCode, string>;
   };
+  legal: {
+    footerRegionLabel: string;
+    nonAffiliationBanner: string;
+    privacyButton: string;
+    termsButton: string;
+    cookiesButton: string;
+    contactButton: string;
+    clearAllDataButton: string;
+    clearAllDataAria: string;
+    clearAllDataDone: string;
+    modalTitle: string;
+    modalCloseLabel: string;
+    privacy: {
+      heading: string;
+      summary: string;
+      sessionRetention: string;
+      telemetryPrivacy: string;
+      crossBorder: string;
+      rightsAndDeletion: string;
+    };
+    terms: {
+      heading: string;
+      betaStatus: string;
+      dynamicPrices: string;
+      readOnlyAdvisor: string;
+      nonAffiliation: string;
+    };
+    cookies: {
+      heading: string;
+      sessionCookie: string;
+      betaCookie: string;
+      localStorageNotice: string;
+      noTrackingNotice: string;
+    };
+    contact: {
+      heading: string;
+      emailLabel: string;
+      unconfiguredNotice: string;
+      inAppFeedbackNote: string;
+    };
+  };
+  betaGate: {
+    badge: string;
+    title: string;
+    subtitle: string;
+    inviteCodeLabel: string;
+    inviteCodePlaceholder: string;
+    acknowledgementLabel: string;
+    disclosureSummary: string;
+    submitButton: string;
+    submittingButton: string;
+    errorCodeRequired: string;
+    errorAckRequired: string;
+    errorInvalidCode: string;
+    errorGeneric: string;
+  };
 }
 
 const AR_DICTIONARY: TranslationDictionary = {
   brand: {
     title: "مساعد التسوق الذكي",
-    subtitle: "مقارنة موثقة لأفضل 3 عروض من نون وأمازون في مصر والسعودية والإمارات",
+    subtitle: "مقارنة لأفضل 3 عروض من الكتالوج عبر نون وأمازون في مصر والسعودية والإمارات",
+    betaBadge: "نسخة تجريبية",
     skipToMain: "انتقل إلى مساحة التسوق",
   },
   shell: {
@@ -321,13 +383,13 @@ const AR_DICTIONARY: TranslationDictionary = {
     chatThreadLabel: "سجل المحادثة",
     emptyChatTitle: "ابدأ بسؤال عن أي منتج",
     emptyChatBody:
-      "اكتب اسم المنتج ومواصفاته أو اختر أحد الاقتراحات السريعة لعرض أفضل 3 عروض موثقة.",
+      "اكتب اسم المنتج ومواصفاته أو اختر أحد الاقتراحات السريعة لعرض أفضل 3 عروض من الكتالوج.",
     userRoleLabel: "أنت",
     assistantRoleLabel: "المساعد",
-    loadingResponse: "جارٍ البحث ومقارنة العروض الموثقة...",
+    loadingResponse: "جارٍ البحث ومقارنة عروض الكتالوج...",
     streamingProgressIntent: "جارٍ تحليل طلبك والبحث في المتاجر...",
     streamingProgressOffers: "تم تجهيز العروض، جارٍ كتابة الملخص...",
-    offersCountBadge: "عروض موثقة",
+    offersCountBadge: "عروض من الكتالوج",
     turnActions: {
       search: "بحث",
       compare: "مقارنة",
@@ -344,6 +406,7 @@ const AR_DICTIONARY: TranslationDictionary = {
     },
     feedback: {
       groupLabel: "تقييم الإجابة",
+      searchGroupLabel: "تقييم نتائج البحث المباشر",
       thumbsUpLabel: "إجابة مفيدة",
       thumbsDownLabel: "إجابة غير مفيدة",
       errorText: "تعذر حفظ تقييمك الآن. يرجى المحاولة مرة أخرى.",
@@ -372,10 +435,10 @@ const AR_DICTIONARY: TranslationDictionary = {
       comparisonHeading: "أفضل العروض",
     },
     comparison: {
-      panelTitle: "أفضل 3 عروض موثقة",
+      panelTitle: "أفضل 3 عروض من الكتالوج",
       panelEmptyTitle: "لا توجد عروض معروضة بعد",
       panelEmptyBody:
-        "عند إرسال طلبك أو إجراء بحث مباشر ستظهر هنا أفضل العروض الموثقة من نون وأمازون مرتبة حسب القيمة.",
+        "عند إرسال طلبك أو إجراء بحث مباشر ستظهر هنا أفضل العروض من الكتالوج في نون وأمازون مرتبة حسب القيمة.",
       offersFoundLabel: "عروض معروضة",
       rankPrefix: "#",
       valueScoreLabel: "نقاط القيمة",
@@ -387,6 +450,8 @@ const AR_DICTIONARY: TranslationDictionary = {
       imageFallbackAlt: "صورة غير متوفرة للمنتج",
       outOfStockBadge: "غير متوفر حالياً",
       lastUpdatedPrefix: "آخر تحديث:",
+      dynamicPriceDisclaimer:
+        "أداة مستقلة غير تابعة لشركة نون أو أمازون (بدون روابط عمولة). الأسعار والتوافر والتقييمات لقطات متغيرة — تحقق دائماً من السعر النهائي في صفحة الدفع بالمتجر. المساعد للعرض فقط ولا يقبل المدفوعات أو البيانات الحساسة.",
     },
     telemetry: {
       title: "بيانات المصدر والتكلفة",
@@ -404,7 +469,7 @@ const AR_DICTIONARY: TranslationDictionary = {
     },
     banners: {
       clarifyTitle: "نحتاج مزيداً من التفاصيل",
-      clarifyHint: "أضف اسم المنتج أو الفئة لنبحث لك عن أفضل العروض الموثقة.",
+      clarifyHint: "أضف اسم المنتج أو الفئة لنبحث لك عن أفضل العروض من الكتالوج.",
       offTopicTitle: "الطلب خارج نطاق التسوق",
       offTopicHint: "يمكنني مساعدتك فقط في البحث ومقارنة المنتجات على نون وأمازون.",
       refusedTitle: "تم حجب الإدخال لحماية الأمان والخصوصية",
@@ -412,7 +477,10 @@ const AR_DICTIONARY: TranslationDictionary = {
       redactedUserMessage: "[رسالة محجوبة لحماية الخصوصية]",
       degradedTitle: "تعذر جلب عروض جديدة مؤقتاً",
       degradedHint: "خدمة مزود العروض متأثرة حالياً؛ يمكنك إعادة المحاولة بعد قليل.",
-      partialResultsTitle: "نتائج جزئية موثقة (أقل من 3 عروض)",
+      degradedFallbackTitle: "تم تفعيل الوضع الاحتياطي الذكي",
+      degradedFallbackHint:
+        "تمت معالجة الطلب عبر القواعد البديلة مؤقتاً بسبب تأثر مزود الذكاء الاصطناعي؛ العروض المعروضة أدناه مأخوذة من الكتالوج.",
+      partialResultsTitle: "نتائج جزئية من الكتالوج (أقل من 3 عروض)",
       partialResultsHint: "نلتزم بعرض العروض الحقيقية المؤهلة فقط دون اختلاق نتائج إضافية.",
       noResultsTitle: "لا توجد عروض مطابقة حالياً",
       noResultsHint: "جرّب توسيع المتجر إلى (الكل) أو رفع الحد الأقصى للميزانية أو تعديل البحث.",
@@ -439,12 +507,88 @@ const AR_DICTIONARY: TranslationDictionary = {
       strong_value_runner_up: MATCH_REASON_LABELS.strong_value_runner_up.ar,
     },
   },
+  legal: {
+    footerRegionLabel: "إشعارات الخصوصية والشروط وعدم الانتماء",
+    nonAffiliationBanner:
+      "أداة مستقلة في نسخة تجريبية مغلقة — غير تابعة لشركة نون أو أمازون ولا تحتوي على روابط عمولة. الأسعار والتوافر متغيرة عند المتجر.",
+    privacyButton: "الخصوصية ومعالجة البيانات",
+    termsButton: "الشروط وإخلاء المسؤولية",
+    cookiesButton: "ملفات تعريف الارتباط والتخزين المحلي",
+    contactButton: "الدعم وحقوق البيانات",
+    clearAllDataButton: "مسح بيانات جميع الأسواق",
+    clearAllDataAria: "حذف جميع بيانات المحادثات والجلسات في مصر والسعودية والإمارات",
+    clearAllDataDone: "تم مسح جميع البيانات المحلية وجلسات الأسواق الثلاثة.",
+    modalTitle: "إشعارات النسخة التجريبية والخصوصية",
+    modalCloseLabel: "إغلاق نافذة الإشعارات القانونية",
+    privacy: {
+      heading: "إشعار الخصوصية والمعالجة العابرة للحدود",
+      summary:
+        "تعمل هذه الخدمة بجلسات مجهولة الهوية دون إنشاء حسابات أو جمع بيانات دفع أو هوية شخصية (ممنوع إدخال أرقام البطاقات أو كلمات المرور أو أرقام الهوية).",
+      sessionRetention:
+        "يتم حفظ حالة الجلسة على الخادم لكل سوق لمدة أقصاها 24 ساعة ثم تنتهي تلقائياً، كما تنتهي السجلات المحفوظة في متصفحك تلقائياً بعد 24 ساعة.",
+      telemetryPrivacy:
+        "يتم تمويه معرّفات الجلسات وعناوين الشبكة المستخدمة في قياس الأداء وحدود الاستخدام عبر توقيع تشفيري (HMAC) قبل التخزين أو التسجيل.",
+      crossBorder:
+        "قد تتم معالجة استعلامات التسوق غير الحساسة عبر مزودي البحث والذكاء الاصطناعي والمراقبة المستضافين خارج بلدك (الولايات المتحدة والاتحاد الأوروبي وخدمات AWS السحابية).",
+      rightsAndDeletion:
+        "يمكنك في أي وقت مسح جميع محادثاتك المحلية وإرسال طلب حذف فوري لجلسات جميع الأسواق عبر زر «مسح بيانات جميع الأسواق».",
+    },
+    terms: {
+      heading: "شروط النسخة التجريبية وإخلاء مسؤولية الأسعار والذكاء الاصطناعي",
+      betaStatus:
+        "هذه الخدمة نسخة تجريبية مغلقة مخصصة للمقارنة الاسترشادية فقط وتخضع لحدود استخدام وميزانية تشغيل يومية.",
+      dynamicPrices:
+        "الأسعار والتقييمات وتوافر المنتجات المعروضة هي لقطات من الكتالوج وقد تتغير في أي لحظة على نون أو أمازون؛ السعر المعتمد هو سعر صفحة الدفع في المتجر.",
+      readOnlyAdvisor:
+        "المساعد يعمل بوضع القراءة فقط: لا يُنفّذ عمليات شراء، ولا يقبل مدفوعات، ولا يقدّم استشارات طبية أو مالية أو قانونية.",
+      nonAffiliation:
+        "هذه الأداة مستقلة تماماً وليست تابعة أو معتمدة من نون أو أمازون، ولا نستخدم أي روابط إحالة أو عمولة.",
+    },
+    cookies: {
+      heading: "إشعار ملفات تعريف الارتباط والتخزين المحلي",
+      sessionCookie:
+        "ملف الارتباط الضروري commerce_ai_sessions (محمي بخصائص HttpOnly و SameSite=Lax لمدة 24 ساعة) يُستخدم فقط لربط جلستك المجهولة بكل سوق بأمان.",
+      betaCookie:
+        "ملف الارتباط commerce_ai_beta_access (محمي بخصائص HttpOnly و SameSite=Lax لمدة 7 أيام عند تفعيل بوابة الدعوة) يُستخدم للتحقق من صلاحية دخول النسخة التجريبية.",
+      localStorageNotice:
+        "يُستخدم التخزين المحلي للمتصفح (localStorage) لحفظ تفضيلات اللغة والسوق والمتجر وسجل المحادثة المؤقت لمدة أقصاها 24 ساعة مع حذف تلقائي عند انتهاء الصلاحية.",
+      noTrackingNotice:
+        "لا نستخدم أي ملفات ارتباط إعلانية أو أدوات تتبع خارجية من أطراف ثالثة.",
+    },
+    contact: {
+      heading: "التواصل للدعم وطلبات حقوق البيانات",
+      emailLabel: "بريد الدعم وحقوق الخصوصية:",
+      unconfiguredNotice:
+        "تواصل مع مسؤول النسخة التجريبية عبر القناة المعتمدة لدعوتك لأي استفسارات تتعلق بالدعم أو حقوق البيانات (يمكن ضبط البريد عبر NEXT_PUBLIC_SUPPORT_EMAIL).",
+      inAppFeedbackNote:
+        "يمكنك أيضاً تقييم أي رد في المحادثة أو البحث المباشر باستخدام أزرار الإعجاب وعدم الإعجاب دون إرسال بيانات شخصية.",
+    },
+  },
+  betaGate: {
+    badge: "نسخة تجريبية مغلقة",
+    title: "أدخل رمز الدعوة للمتابعة",
+    subtitle:
+      "هذه النسخة التجريبية المغلقة مخصصة للمدعوين فقط. يرجى إدخال رمز الدعوة والموافقة على إشعار الاستخدام التجريبي.",
+    inviteCodeLabel: "رمز الدعوة",
+    inviteCodePlaceholder: "أدخل رمز الدعوة الخاص بك",
+    acknowledgementLabel:
+      "أقرّ بأن هذه نسخة تجريبية مستقلة غير تابعة لنون أو أمازون، وأن الأسعار متغيرة في المتجر، وأن المساعد للقراءة فقط ولن أرسل بيانات شخصية أو بطاقات دفع، وأوافق على إشعار الخصوصية وملفات الارتباط الضرورية.",
+    disclosureSummary:
+      "نستخدم ملف ارتباط ضروري (HttpOnly) للتحقق من الدعوة وجلسات مجهولة لمدة 24 ساعة بدون تتبع إعلاني.",
+    submitButton: "تفعيل الدخول التجريبي",
+    submittingButton: "جارٍ التحقق...",
+    errorCodeRequired: "يرجى إدخال رمز الدعوة أولاً.",
+    errorAckRequired: "يرجى الموافقة على إشعار النسخة التجريبية قبل المتابعة.",
+    errorInvalidCode: "رمز الدعوة غير صحيح أو منتهي الصلاحية.",
+    errorGeneric: "تعذر التحقق من رمز الدعوة حالياً. يرجى المحاولة مرة أخرى.",
+  },
 };
 
 const EN_DICTIONARY: TranslationDictionary = {
   brand: {
     title: "Smart Shopping Advisor",
-    subtitle: "Verified Top-3 Noon & Amazon comparisons across Egypt, Saudi Arabia, and UAE",
+    subtitle: "Top-3 catalog matches across Noon & Amazon in Egypt, Saudi Arabia, and UAE",
+    betaBadge: "BETA",
     skipToMain: "Skip to shopping workspace",
   },
   shell: {
@@ -494,13 +638,13 @@ const EN_DICTIONARY: TranslationDictionary = {
     chatThreadLabel: "Conversation History",
     emptyChatTitle: "Ask about any product",
     emptyChatBody:
-      "Enter a product name and budget or pick a quick starter prompt to inspect the Top-3 verified offers.",
+      "Enter a product name and budget or pick a quick starter prompt to inspect Top-3 catalog matches.",
     userRoleLabel: "You",
     assistantRoleLabel: "Advisor",
-    loadingResponse: "Searching and ranking verified marketplace offers...",
+    loadingResponse: "Searching and ranking catalog matches...",
     streamingProgressIntent: "Understanding your request and checking stores...",
     streamingProgressOffers: "Offers loaded, preparing summary...",
-    offersCountBadge: "verified offers",
+    offersCountBadge: "catalog matches",
     turnActions: {
       search: "Search",
       compare: "Compare",
@@ -517,6 +661,7 @@ const EN_DICTIONARY: TranslationDictionary = {
     },
     feedback: {
       groupLabel: "Rate this response",
+      searchGroupLabel: "Rate these direct search results",
       thumbsUpLabel: "Helpful response",
       thumbsDownLabel: "Unhelpful response",
       errorText: "Could not save your rating right now. Please try again.",
@@ -545,10 +690,10 @@ const EN_DICTIONARY: TranslationDictionary = {
       comparisonHeading: "Top Offers",
     },
     comparison: {
-      panelTitle: "Top-3 Verified Offers",
+      panelTitle: "Top-3 Catalog Matches",
       panelEmptyTitle: "No offers displayed yet",
       panelEmptyBody:
-        "Submit a chat query or direct search to compare verified Noon and Amazon offers ranked by value.",
+        "Submit a chat query or direct search to compare Noon and Amazon catalog matches ranked by value.",
       offersFoundLabel: "offers shown",
       rankPrefix: "#",
       valueScoreLabel: "Value Score",
@@ -560,6 +705,8 @@ const EN_DICTIONARY: TranslationDictionary = {
       imageFallbackAlt: "Product image unavailable",
       outOfStockBadge: "Out of stock",
       lastUpdatedPrefix: "Last updated:",
+      dynamicPriceDisclaimer:
+        "Independent tool — not affiliated with Noon or Amazon (no affiliate links). Prices, stock, and ratings change dynamically — always verify the final price at merchant checkout. Read-only AI advisor; never accepts payments or sensitive PII.",
     },
     telemetry: {
       title: "Provenance & Cost Telemetry",
@@ -577,7 +724,7 @@ const EN_DICTIONARY: TranslationDictionary = {
     },
     banners: {
       clarifyTitle: "More details needed",
-      clarifyHint: "Specify a product name or category so we can fetch verified offers.",
+      clarifyHint: "Specify a product name or category so we can fetch catalog matches.",
       offTopicTitle: "Request is outside shopping scope",
       offTopicHint: "I can only assist with searching and comparing products on Noon and Amazon.",
       refusedTitle: "Input blocked by safety & privacy guardrails",
@@ -585,7 +732,10 @@ const EN_DICTIONARY: TranslationDictionary = {
       redactedUserMessage: "[Redacted sensitive input]",
       degradedTitle: "Catalog service temporarily degraded",
       degradedHint: "Upstream offer retrieval is unavailable right now; please retry shortly.",
-      partialResultsTitle: "Partial verified results (fewer than 3 offers)",
+      degradedFallbackTitle: "Fallback mode active",
+      degradedFallbackHint:
+        "Rule-based fallback was used temporarily due to AI provider degradation; the catalog matches shown below remain live or cached offers.",
+      partialResultsTitle: "Partial catalog matches (fewer than 3 offers)",
       partialResultsHint: "Only genuine qualifying offers are displayed, with zero fabricated cards.",
       noResultsTitle: "No qualifying offers found",
       noResultsHint: "Try broadening the store filter to Both, raising Max Budget, or adjusting the query.",
@@ -613,6 +763,81 @@ const EN_DICTIONARY: TranslationDictionary = {
       unrated_fallback: MATCH_REASON_LABELS.unrated_fallback.en,
       strong_value_runner_up: MATCH_REASON_LABELS.strong_value_runner_up.en,
     },
+  },
+  legal: {
+    footerRegionLabel: "Privacy, terms, and non-affiliation notices",
+    nonAffiliationBanner:
+      "Independent closed-beta tool — not affiliated with Noon or Amazon; no affiliate links. Prices and stock change dynamically at store checkout.",
+    privacyButton: "Privacy & Data",
+    termsButton: "Terms & Disclaimers",
+    cookiesButton: "Cookies & Storage",
+    contactButton: "Support & Data Rights",
+    clearAllDataButton: "Clear All Markets Data",
+    clearAllDataAria: "Delete all local history and server sessions across EG, SA, and AE",
+    clearAllDataDone: "All local data and server sessions across EG, SA, and AE have been cleared.",
+    modalTitle: "Closed-Beta Privacy & Legal Disclosures",
+    modalCloseLabel: "Close legal disclosures dialog",
+    privacy: {
+      heading: "Privacy & Cross-Border Processing Notice",
+      summary:
+        "This service uses anonymous per-market sessions without accounts and never accepts payment cards, passwords, or national IDs.",
+      sessionRetention:
+        "Server-side session state expires automatically after 24 hours, and browser localStorage chat history enforces a matching 24-hour TTL.",
+      telemetryPrivacy:
+        "Session identifiers and client network addresses used for telemetry, rate limits, and daily quotas are obfuscated with keyed HMAC.",
+      crossBorder:
+        "Non-sensitive product queries may be processed cross-border by AI, catalog search, observability, and cloud infrastructure providers in the US, EU, and AWS regions.",
+      rightsAndDeletion:
+        "You can erase all browser history and trigger immediate server-side deletion across all markets at any time using \"Clear All Markets Data\".",
+    },
+    terms: {
+      heading: "Closed-Beta Terms, Dynamic Prices & Read-Only AI Disclaimers",
+      betaStatus:
+        "This is an invite-only closed-beta advisor provided for informational comparison subject to daily usage and budget caps.",
+      dynamicPrices:
+        "Prices, stock status, and ratings are catalog snapshots that change dynamically on Noon and Amazon — merchant checkout is always authoritative.",
+      readOnlyAdvisor:
+        "This assistant is strictly read-only: it never executes purchases, accepts payments, or provides medical, legal, or financial advice.",
+      nonAffiliation:
+        "Independent tool — not affiliated with or endorsed by Noon or Amazon, and zero affiliate tracking links are used.",
+    },
+    cookies: {
+      heading: "Cookies & Browser Local Storage Notice",
+      sessionCookie:
+        "Strictly necessary HttpOnly cookie commerce_ai_sessions (SameSite=Lax, 24h TTL) binds your anonymous session per market.",
+      betaCookie:
+        "Strictly necessary HttpOnly cookie commerce_ai_beta_access (SameSite=Lax, 7-day TTL when beta gate is active) verifies your closed-beta invite.",
+      localStorageNotice:
+        "Browser localStorage stores UI preferences (commerce_ai.prefs.v1) and temporary per-market chat/comparison history (commerce_ai.market_sessions.v1) with automatic 24-hour expiration.",
+      noTrackingNotice:
+        "No advertising, behavioral profiling, or third-party tracking cookies are used.",
+    },
+    contact: {
+      heading: "Support & Data-Rights Contact",
+      emailLabel: "Support & privacy email:",
+      unconfiguredNotice:
+        "Reach out to the closed-beta coordinator via your invitation channel for support or data-rights inquiries (configurable via NEXT_PUBLIC_SUPPORT_EMAIL).",
+      inAppFeedbackNote:
+        "You can also use the in-app thumbs up/down feedback controls on Chat and Direct Search results without submitting personal information.",
+    },
+  },
+  betaGate: {
+    badge: "Closed Beta",
+    title: "Enter Your Invite Code to Continue",
+    subtitle:
+      "This closed beta is invite-only. Enter your invite code and confirm the beta usage acknowledgement to unlock the advisor.",
+    inviteCodeLabel: "Invite Code",
+    inviteCodePlaceholder: "Enter your invite code",
+    acknowledgementLabel:
+      "I acknowledge this is an independent closed-beta advisor not affiliated with Noon or Amazon, prices change dynamically at checkout, the assistant is read-only and accepts no PII/payments, and I accept the Privacy and strictly necessary Cookie notice.",
+    disclosureSummary:
+      "Uses a strictly necessary HttpOnly invite cookie and anonymous 24h sessions with zero advertising trackers.",
+    submitButton: "Unlock Closed Beta",
+    submittingButton: "Verifying...",
+    errorCodeRequired: "Please enter your invite code first.",
+    errorAckRequired: "Please confirm the closed-beta acknowledgement before continuing.",
+    errorInvalidCode: "The invite code is invalid or expired.",
+    errorGeneric: "Could not verify your invite code right now. Please try again.",
   },
 };
 

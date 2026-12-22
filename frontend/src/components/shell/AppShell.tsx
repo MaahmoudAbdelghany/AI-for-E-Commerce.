@@ -2,9 +2,11 @@
 
 import type { ReactNode } from "react";
 
+import { BetaAccessGate } from "@/components/shell/BetaAccessGate";
 import { BudgetCapControl } from "@/components/shell/BudgetCapControl";
 import { HealthBadge } from "@/components/shell/HealthBadge";
 import { LanguageToggle } from "@/components/shell/LanguageToggle";
+import { LegalFooter } from "@/components/shell/LegalFooter";
 import { MarketSelector } from "@/components/shell/MarketSelector";
 import { StoreFilterBar } from "@/components/shell/StoreFilterBar";
 import { useShopSession } from "@/context/ShopSessionContext";
@@ -13,7 +15,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { t, marketsError, resetActiveMarketSession } = useShopSession();
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       <a
         href="#main-workspace"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:z-50 focus:rounded-md focus:bg-teal-700 focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
@@ -25,9 +27,14 @@ export function AppShell({ children }: { children: ReactNode }) {
         <div className="mx-auto flex w-full max-w-7xl flex-col gap-3 px-3 py-3 sm:px-6 lg:px-8">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
-                {t.brand.title}
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
+                  {t.brand.title}
+                </h1>
+                <span className="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-teal-900">
+                  {t.brand.betaBadge}
+                </span>
+              </div>
               <p className="mt-0.5 text-xs text-slate-600 sm:text-sm">{t.brand.subtitle}</p>
             </div>
 
@@ -71,9 +78,12 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      <main id="main-workspace" className="mx-auto w-full max-w-7xl px-3 py-4 sm:px-6 lg:px-8">
+      <main id="main-workspace" className="mx-auto w-full max-w-7xl flex-1 px-3 py-4 sm:px-6 lg:px-8">
         {children}
       </main>
+
+      <LegalFooter />
+      <BetaAccessGate />
     </div>
   );
 }

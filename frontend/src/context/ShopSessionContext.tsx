@@ -11,9 +11,16 @@ import {
   type ReactNode,
 } from "react";
 
-import { fetchHealth, fetchMarkets, resetMarketSession } from "@/lib/api";
+import {
+  fetchBetaAccessStatus,
+  fetchHealth,
+  fetchMarkets,
+  resetAllMarketSessions,
+  resetMarketSession,
+} from "@/lib/api";
 import type {
   ActiveComparisonState,
+  BetaAccessStatus,
   BudgetValidationError,
   ChatMessageItem,
   CountryCode,
@@ -29,6 +36,7 @@ import type {
 import { validateBudgetInput } from "@/lib/format";
 import { getDictionary, type TranslationDictionary } from "@/lib/i18n";
 import {
+  clearAllMarketSessions,
   createEmptyMarketSession,
   createInitialMarketSessions,
   DEFAULT_USER_PREFERENCES,
@@ -111,6 +119,7 @@ export interface ShopSessionContextValue {
   marketSessions: Record<CountryCode, MarketWorkspaceSession>;
   activeMarketSession: MarketWorkspaceSession;
   sessionResetNonce: number;
+  allMarketsResetNonce: number;
   appendMarketTurn: (payload: AppendMarketTurnPayload) => void;
   setActiveComparison: (comparison: ActiveComparisonState | null, country?: CountryCode) => void;
   setMessageFeedback: (
@@ -118,7 +127,16 @@ export interface ShopSessionContextValue {
     feedback: FeedbackRating | undefined,
     country?: CountryCode,
   ) => void;
+  setComparisonFeedback: (
+    requestId: string,
+    feedback: FeedbackRating | undefined,
+    country?: CountryCode,
+  ) => void;
   resetActiveMarketSession: () => void;
+  clearAllMarketsData: () => void;
+  betaAccess: BetaAccessStatus & { checked: boolean };
+  markBetaAuthorized: () => void;
+  requireBetaAccess: () => void;
 }
 
 const ShopSessionContext = createContext<ShopSessionContextValue | null>(null);
@@ -149,6 +167,12 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
   );
   const [sessionsHydrated, setSessionsHydrated] = useState<boolean>(false);
   const [sessionResetNonce, setSessionResetNonce] = useState<number>(0);
+  const [allMarketsResetNonce, setAllMarketsResetNonce] = useState<number>(0);
+  const [betaAccess, setBetaAccess] = useState<BetaAccessStatus & { checked: boolean }>({
+    checked: false,
+    enabled: false,
+    authorized: true,
+  });
 
   const prefsMutatedBeforeHydrationRef = useRef(false);
   const countryRef = useRef<CountryCode>(country);
@@ -275,6 +299,22 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController();
     void refreshMarkets(controller.signal);
     void refreshHealth(controller.signal);
+    void fetchBetaAccessStatus(controller.signal)
+      .then((status) => {
+        if (!controller.signal.aborted) {
+          setBetaAccess({
+            checked: true,
+            enabled: Boolean(status.enabled),
+            authorized: Boolean(status.authorized),
+          });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          // Local dev / unit test fallback: keep workspace unblocked if /api/beta-access is absent.
+          setBetaAccess({ checked: true, enabled: false, authorized: true });
+        }
+      });
     return () => {
       controller.abort();
       healthAbortControllerRef.current?.abort();
@@ -342,6 +382,7 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
         messages: nextMessages,
         activeComparison:
           payload.comparison !== undefined ? payload.comparison : existing.activeComparison,
+        savedAtMs: Date.now(),
       };
 
       return {
@@ -361,6 +402,7 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
           [resolvedCountry]: {
             ...existing,
             activeComparison: comparison,
+            savedAtMs: Date.now(),
           },
         };
       });
@@ -394,6 +436,34 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
           [resolvedCountry]: {
             ...existing,
             messages: nextMessages,
+            savedAtMs: Date.now(),
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const setComparisonFeedback = useCallback(
+    (requestId: string, feedback: FeedbackRating | undefined, targetCountry?: CountryCode) => {
+      const resolvedCountry = targetCountry ?? countryRef.current;
+      setMarketSessions((prev) => {
+        const existing = prev[resolvedCountry];
+        if (!existing.activeComparison || existing.activeComparison.requestId !== requestId) {
+          return prev;
+        }
+        const nextComparison: ActiveComparisonState = { ...existing.activeComparison };
+        if (feedback === undefined) {
+          delete nextComparison.feedback;
+        } else {
+          nextComparison.feedback = feedback;
+        }
+        return {
+          ...prev,
+          [resolvedCountry]: {
+            ...existing,
+            activeComparison: nextComparison,
+            savedAtMs: Date.now(),
           },
         };
       });
@@ -409,6 +479,24 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
     }));
     setSessionResetNonce((n) => n + 1);
     void resetMarketSession(active).catch(() => {});
+  }, []);
+
+  const clearAllMarketsData = useCallback(() => {
+    const cleared = clearAllMarketSessions();
+    setMarketSessions(cleared);
+    setSessionResetNonce((n) => n + 1);
+    setAllMarketsResetNonce((n) => n + 1);
+    void resetAllMarketSessions().catch(() => {});
+  }, []);
+
+  const markBetaAuthorized = useCallback(() => {
+    setBetaAccess({ checked: true, enabled: true, authorized: true });
+    void refreshMarkets();
+    void refreshHealth();
+  }, [refreshHealth, refreshMarkets]);
+
+  const requireBetaAccess = useCallback(() => {
+    setBetaAccess({ checked: true, enabled: true, authorized: false });
   }, []);
 
   const budgetValidation = useMemo(() => validateBudgetInput(maxBudget), [maxBudget]);
@@ -453,10 +541,16 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       marketSessions,
       activeMarketSession,
       sessionResetNonce,
+      allMarketsResetNonce,
       appendMarketTurn,
       setActiveComparison,
       setMessageFeedback,
+      setComparisonFeedback,
       resetActiveMarketSession,
+      clearAllMarketsData,
+      betaAccess,
+      markBetaAuthorized,
+      requireBetaAccess,
     }),
     [
       language,
@@ -480,10 +574,16 @@ export function ShopSessionProvider({ children }: { children: ReactNode }) {
       marketSessions,
       activeMarketSession,
       sessionResetNonce,
+      allMarketsResetNonce,
       appendMarketTurn,
       setActiveComparison,
       setMessageFeedback,
+      setComparisonFeedback,
       resetActiveMarketSession,
+      clearAllMarketsData,
+      betaAccess,
+      markBetaAuthorized,
+      requireBetaAccess,
     ],
   );
 

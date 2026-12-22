@@ -69,6 +69,10 @@ export function ProductComparisonGrid({
           />
         ))}
       </div>
+
+      <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600">
+        {t.workspace.comparison.dynamicPriceDisclaimer}
+      </p>
     </div>
   );
 }

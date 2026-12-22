@@ -7,7 +7,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "مساعد التسوق الذكي | AI for E-Commerce",
   description:
-    "Arabic-first RTL shopping advisor comparing verified Top-3 Noon and Amazon offers across Egypt, Saudi Arabia, and UAE.",
+    "Arabic-first RTL shopping advisor comparing Top-3 Noon and Amazon catalog matches across Egypt, Saudi Arabia, and UAE.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

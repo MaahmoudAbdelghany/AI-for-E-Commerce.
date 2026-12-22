@@ -254,12 +254,14 @@ export interface ActiveComparisonState {
   degradedReason: string | null;
   status: TurnStatus | "search_ok";
   updatedAtIso: string;
+  feedback?: FeedbackRating;
 }
 
 export interface MarketWorkspaceSession {
   hasActiveSession: boolean;
   messages: ChatMessageItem[];
   activeComparison: ActiveComparisonState | null;
+  savedAtMs?: number;
 }
 
 export interface UserPreferences {

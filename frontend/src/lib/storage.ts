@@ -19,6 +19,7 @@ import { isValidIsoTimestamp } from "@/lib/format";
 
 export const PREFS_STORAGE_KEY = "commerce_ai.prefs.v1";
 export const MARKET_SESSIONS_STORAGE_KEY = "commerce_ai.market_sessions.v1";
+export const MARKET_SESSION_TTL_MS = 86_400_000;
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   country: "EG",
@@ -304,19 +305,70 @@ function sanitizeActiveComparison(raw: unknown): ActiveComparisonState | null {
     degradedReason: typeof raw.degradedReason === "string" ? raw.degradedReason : null,
     status: raw.status as ActiveComparisonState["status"],
     updatedAtIso: raw.updatedAtIso,
+    ...(raw.feedback === "up" || raw.feedback === "down" ? { feedback: raw.feedback } : {}),
   };
 }
 
-function sanitizeMarketSession(raw: unknown): MarketWorkspaceSession {
+function isNonEmptySession(session: MarketWorkspaceSession): boolean {
+  return (
+    session.hasActiveSession ||
+    session.messages.length > 0 ||
+    session.activeComparison !== null
+  );
+}
+
+function resolveSessionTimestampMs(
+  raw: Record<string, unknown>,
+  session: MarketWorkspaceSession,
+): number | null {
+  if (isFiniteNumber(raw.savedAtMs) && raw.savedAtMs > 0) {
+    return raw.savedAtMs;
+  }
+  let latestMs: number | null = null;
+  if (session.activeComparison && isValidIsoTimestamp(session.activeComparison.updatedAtIso)) {
+    const ts = Date.parse(session.activeComparison.updatedAtIso);
+    if (Number.isFinite(ts)) {
+      latestMs = ts;
+    }
+  }
+  for (const msg of session.messages) {
+    if (isValidIsoTimestamp(msg.createdAtIso)) {
+      const ts = Date.parse(msg.createdAtIso);
+      if (Number.isFinite(ts) && (latestMs === null || ts > latestMs)) {
+        latestMs = ts;
+      }
+    }
+  }
+  return latestMs;
+}
+
+function sanitizeMarketSession(
+  raw: unknown,
+  nowMs: number,
+): { session: MarketWorkspaceSession; expired: boolean } {
   if (!isRecord(raw)) {
-    return createEmptyMarketSession();
+    return { session: createEmptyMarketSession(), expired: false };
   }
   const hasActiveSession = typeof raw.hasActiveSession === "boolean" ? raw.hasActiveSession : false;
-  return {
+  const session: MarketWorkspaceSession = {
     hasActiveSession,
     messages: sanitizeMessages(raw.messages),
     activeComparison: sanitizeActiveComparison(raw.activeComparison),
   };
+
+  if (!isNonEmptySession(session)) {
+    return { session: createEmptyMarketSession(), expired: false };
+  }
+
+  const savedAtMs = resolveSessionTimestampMs(raw, session);
+  if (savedAtMs !== null && nowMs - savedAtMs >= MARKET_SESSION_TTL_MS) {
+    return { session: createEmptyMarketSession(), expired: true };
+  }
+
+  if (savedAtMs !== null) {
+    session.savedAtMs = savedAtMs;
+  }
+  return { session, expired: false };
 }
 
 export function loadPreferences(): UserPreferences {
@@ -363,7 +415,9 @@ export function savePreferences(prefs: UserPreferences): void {
   }
 }
 
-export function loadMarketSessions(): Record<CountryCode, MarketWorkspaceSession> {
+export function loadMarketSessions(
+  nowMs: number = Date.now(),
+): Record<CountryCode, MarketWorkspaceSession> {
   const fallback = createInitialMarketSessions();
   const storage = getSafeStorage();
   if (!storage) {
@@ -380,23 +434,45 @@ export function loadMarketSessions(): Record<CountryCode, MarketWorkspaceSession
       return fallback;
     }
 
-    return {
-      EG: sanitizeMarketSession(parsed.EG),
-      SA: sanitizeMarketSession(parsed.SA),
-      AE: sanitizeMarketSession(parsed.AE),
+    const eg = sanitizeMarketSession(parsed.EG, nowMs);
+    const sa = sanitizeMarketSession(parsed.SA, nowMs);
+    const ae = sanitizeMarketSession(parsed.AE, nowMs);
+    const loaded: Record<CountryCode, MarketWorkspaceSession> = {
+      EG: eg.session,
+      SA: sa.session,
+      AE: ae.session,
     };
+
+    if (eg.expired || sa.expired || ae.expired) {
+      saveMarketSessions(loaded, nowMs);
+    }
+    return loaded;
   } catch {
     return fallback;
   }
 }
 
-export function saveMarketSessions(sessions: Record<CountryCode, MarketWorkspaceSession>): void {
+export function saveMarketSessions(
+  sessions: Record<CountryCode, MarketWorkspaceSession>,
+  nowMs: number = Date.now(),
+): void {
   const storage = getSafeStorage();
   if (!storage) {
     return;
   }
+  const stamped: Record<CountryCode, MarketWorkspaceSession> = {
+    EG: isNonEmptySession(sessions.EG)
+      ? { ...sessions.EG, savedAtMs: sessions.EG.savedAtMs ?? nowMs }
+      : createEmptyMarketSession(),
+    SA: isNonEmptySession(sessions.SA)
+      ? { ...sessions.SA, savedAtMs: sessions.SA.savedAtMs ?? nowMs }
+      : createEmptyMarketSession(),
+    AE: isNonEmptySession(sessions.AE)
+      ? { ...sessions.AE, savedAtMs: sessions.AE.savedAtMs ?? nowMs }
+      : createEmptyMarketSession(),
+  };
   try {
-    storage.setItem(MARKET_SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
+    storage.setItem(MARKET_SESSIONS_STORAGE_KEY, JSON.stringify(stamped));
   } catch {
     // Ignore storage quota or privacy-mode errors cleanly.
   }
@@ -410,4 +486,17 @@ export function clearMarketSession(country: CountryCode): Record<CountryCode, Ma
   };
   saveMarketSessions(updated);
   return updated;
+}
+
+export function clearAllMarketSessions(): Record<CountryCode, MarketWorkspaceSession> {
+  const empty = createInitialMarketSessions();
+  const storage = getSafeStorage();
+  if (storage) {
+    try {
+      storage.removeItem(MARKET_SESSIONS_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors cleanly.
+    }
+  }
+  return empty;
 }

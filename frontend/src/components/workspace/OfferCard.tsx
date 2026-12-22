@@ -186,6 +186,7 @@ export function OfferCard({ rankedOffer, language, t }: OfferCardProps) {
             href={safeOfferUrl}
             target="_blank"
             rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
             className="inline-flex w-full items-center justify-center rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-teal-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
           >
             {t.workspace.comparison.openStoreCta}

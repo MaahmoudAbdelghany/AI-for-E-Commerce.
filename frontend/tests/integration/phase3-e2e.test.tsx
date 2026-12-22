@@ -1148,4 +1148,51 @@ describe("Phase 3 end-to-end integration (PI.1 — offline Route Handler round-t
       screen.getByRole("heading", { level: 3, name: "سماعة أنكر Soundcore Liberty 4 NC" }),
     ).toHaveAttribute("dir", "auto");
   });
+
+  it("enforces closed-beta invite modal end-to-end through real /api/beta-access and /api/v1/chat Route Handlers (F-98)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+
+    vi.stubEnv("BETA_ACCESS_ENABLED", "true");
+    vi.stubEnv("BETA_INVITE_CODES", "BETA-E2E-2026");
+    vi.stubEnv("BETA_ACCESS_SIGNING_SECRET", "e2e-beta-signing-secret-32-bytes-minimum");
+
+    const { upstreamSpy } = installFullStackRouteBridge(async (url, init) => {
+      if (url === `${UPSTREAM_BASE}/api/v1/markets`) {
+        return jsonResponse(MOCK_MARKETS);
+      }
+      if (url === `${UPSTREAM_BASE}/api/v1/chat`) {
+        expect(new Headers(init?.headers).get("x-beta-invite-code")).toBe("BETA-E2E-2026");
+        return jsonResponse(makeChatResponse({ reply: "تم التفعيل والبحث بنجاح." }), 200, {
+          "X-Session-Token": "v1.betae2e.sig",
+        });
+      }
+      throw new Error(`Unexpected upstream path: ${url}`);
+    });
+
+    try {
+      renderFullApp();
+
+      // Modal appears automatically when BETA_ACCESS_ENABLED=true and no cookie exists
+      const dialog = await screen.findByRole("dialog", { name: arDict.betaGate.title });
+      expect(dialog).toBeInTheDocument();
+
+      await user.type(screen.getByLabelText(arDict.betaGate.inviteCodeLabel), "BETA-E2E-2026");
+      await user.click(screen.getByRole("checkbox"));
+      await user.click(screen.getByRole("button", { name: arDict.betaGate.submitButton }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+
+      // Now chat works end-to-end with verified HttpOnly beta cookie forwarded as X-Beta-Invite-Code
+      await user.type(screen.getByLabelText(arDict.workspace.composer.chatLabel), "سماعة أنكر{Enter}");
+      await waitFor(() => {
+        expect(screen.getByText("تم التفعيل والبحث بنجاح.")).toBeInTheDocument();
+      });
+      expect(upstreamSpy.mock.calls.some(([u]) => u.endsWith("/api/v1/chat"))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

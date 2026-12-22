@@ -8,19 +8,21 @@ export interface FeedbackButtonsProps {
   isPending?: boolean;
   disabled?: boolean;
   errorMessage?: string | null;
+  groupLabel?: string;
   onSelect: (rating: FeedbackRating) => void;
   t: TranslationDictionary;
 }
 
 /**
  * Accessible thumbs-up / thumbs-down feedback controls for assistant turns
- * with an inline localized alert on failure and zero free-text fields.
+ * and direct search results, with an inline localized alert on failure and zero free-text fields.
  */
 export function FeedbackButtons({
   rating,
   isPending = false,
   disabled = false,
   errorMessage = null,
+  groupLabel,
   onSelect,
   t,
 }: FeedbackButtonsProps) {
@@ -30,7 +32,7 @@ export function FeedbackButtons({
     <div className="mt-1 flex flex-col gap-1">
       <div
         role="group"
-        aria-label={t.workspace.feedback.groupLabel}
+        aria-label={groupLabel ?? t.workspace.feedback.groupLabel}
         className="inline-flex items-center gap-1.5"
       >
         <button

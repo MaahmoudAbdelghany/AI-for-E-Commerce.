@@ -7,6 +7,7 @@ export type StatusBannerKind =
   | "off_topic"
   | "refused"
   | "degraded"
+  | "degraded_notice"
   | "spend_cap"
   | "partial"
   | "no_results"
@@ -30,6 +31,7 @@ const BANNER_STYLES: Record<StatusBannerKind, string> = {
   off_topic: "border-slate-300 bg-slate-100 text-slate-900",
   refused: "border-rose-300 bg-rose-50 text-rose-950",
   degraded: "border-amber-300 bg-amber-50 text-amber-950",
+  degraded_notice: "border-amber-200 bg-amber-50 text-amber-950",
   spend_cap: "border-amber-200 bg-amber-50 text-amber-950",
   partial: "border-amber-200 bg-amber-50 text-amber-950",
   no_results: "border-slate-300 bg-slate-50 text-slate-900",
@@ -85,6 +87,10 @@ export function StatusBanner({
     case "degraded":
       title = t.workspace.banners.degradedTitle;
       body = t.workspace.banners.degradedHint;
+      break;
+    case "degraded_notice":
+      title = t.workspace.banners.degradedFallbackTitle;
+      body = detailMessage || t.workspace.banners.degradedFallbackHint;
       break;
     case "partial":
       title = t.workspace.banners.partialResultsTitle;

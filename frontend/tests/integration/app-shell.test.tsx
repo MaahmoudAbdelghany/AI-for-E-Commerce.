@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/shell/AppShell";
 import { ShopSessionProvider, useShopSession } from "@/context/ShopSessionContext";
 import type { HealthResponse, MarketsResponse } from "@/lib/contracts";
+import { getDictionary } from "@/lib/i18n";
 import { MARKET_SESSIONS_STORAGE_KEY, PREFS_STORAGE_KEY } from "@/lib/storage";
 
 const MOCK_MARKETS: MarketsResponse = {
@@ -94,9 +95,57 @@ function SessionProbe() {
   );
 }
 
-function mockHealthyEndpoints() {
-  return vi.fn<typeof fetch>().mockImplementation(async (input) => {
+function mockHealthyEndpoints(
+  options: { betaEnabled?: boolean; betaAuthorized?: boolean } = {},
+) {
+  let authorized = options.betaAuthorized ?? true;
+  const enabled = options.betaEnabled ?? false;
+
+  return vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/api/beta-access")) {
+      if ((init?.method ?? "GET").toUpperCase() === "POST") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          invite_code?: string;
+          beta_acknowledged?: boolean;
+        };
+        if (!parsed.beta_acknowledged) {
+          return new Response(
+            JSON.stringify({
+              code: "beta_acknowledgement_required",
+              error_code: "beta_acknowledgement_required",
+              message: "Ack required",
+              retriable: false,
+              request_id: "req-beta-ack",
+              details: null,
+            }),
+            { status: 422, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (parsed.invite_code !== "BETA-OK-2026") {
+          return new Response(
+            JSON.stringify({
+              code: "beta_invite_invalid",
+              error_code: "beta_invite_invalid",
+              message: "Invalid invite code",
+              retriable: false,
+              request_id: "req-beta-403",
+              details: null,
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        authorized = true;
+        return new Response(JSON.stringify({ enabled: true, authorized: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ enabled, authorized }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (url.endsWith("/api/v1/markets")) {
       return new Response(JSON.stringify(MOCK_MARKETS), {
         status: 200,
@@ -121,6 +170,7 @@ function mockHealthyEndpoints() {
 
 describe("AppShell & ShopSessionContext (integration)", () => {
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
 
@@ -339,5 +389,154 @@ describe("AppShell & ShopSessionContext (integration)", () => {
     await waitFor(() => {
       expect(screen.getByRole("status")).toHaveTextContent("متصل");
     });
+  });
+
+  it("renders bilingual §5A legal footer & modal (Privacy, Terms, Cookies, Non-Affiliation, Support) and clears all markets data (F-85..F-89)", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SUPPORT_EMAIL", "privacy@shop-beta.test");
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+    const enDict = getDictionary("en");
+    const fetchMock = mockHealthyEndpoints();
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ShopSessionProvider>
+        <AppShell>
+          <SessionProbe />
+        </AppShell>
+      </ShopSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: /حالة الخدمة/ })).toHaveTextContent("متصل");
+    });
+
+    // Footer non-affiliation notice & configured support email visible in Arabic RTL
+    const footer = screen.getByRole("contentinfo", { name: arDict.legal.footerRegionLabel });
+    expect(footer).toHaveTextContent(arDict.legal.nonAffiliationBanner);
+    expect(footer).toHaveTextContent("privacy@shop-beta.test");
+
+    // Seed both EG and SA sessions
+    await user.click(screen.getByRole("button", { name: "Seed Active Turn" }));
+    await user.click(screen.getByRole("radio", { name: /السعودية/ }));
+    await user.click(screen.getByRole("button", { name: "Seed Active Turn" }));
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("true");
+
+    // Open LegalModal in Arabic RTL and inspect Privacy, Terms, Cookies, and Contact tabs
+    await user.click(screen.getByRole("button", { name: arDict.legal.privacyButton }));
+    const dialog = screen.getByRole("dialog", { name: arDict.legal.modalTitle });
+    expect(dialog).toHaveTextContent(arDict.legal.privacy.crossBorder);
+
+    await user.click(screen.getByRole("tab", { name: arDict.legal.termsButton }));
+    expect(dialog).toHaveTextContent(arDict.legal.terms.dynamicPrices);
+    expect(dialog).toHaveTextContent(arDict.legal.terms.readOnlyAdvisor);
+    expect(dialog).toHaveTextContent(arDict.legal.terms.nonAffiliation);
+
+    await user.click(screen.getByRole("tab", { name: arDict.legal.cookiesButton }));
+    expect(dialog).toHaveTextContent("commerce_ai_sessions");
+    expect(dialog).toHaveTextContent("commerce_ai_beta_access");
+    expect(dialog).toHaveTextContent("localStorage");
+
+    await user.click(screen.getByRole("tab", { name: arDict.legal.contactButton }));
+    expect(dialog).toHaveTextContent("privacy@shop-beta.test");
+
+    // Close modal with Escape key
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Switch to English LTR and verify disclosures switch cleanly
+    await user.click(screen.getByRole("button", { name: arDict.shell.languageToggleLabel }));
+    expect(screen.getByRole("contentinfo")).toHaveTextContent(enDict.legal.nonAffiliationBanner);
+
+    // Click "Clear All Markets Data" -> clears EG & SA locally AND posts { all_markets: true }
+    await user.click(screen.getByRole("button", { name: enDict.legal.clearAllDataAria }));
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("false");
+    expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("0");
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) =>
+            String(url).endsWith("/api/v1/session-reset") &&
+            String(init?.body ?? "").includes('"all_markets":true'),
+        ),
+      ).toBe(true);
+    });
+
+    await user.click(screen.getByRole("radio", { name: /Egypt/ }));
+    expect(screen.getByTestId("probe-session-active")).toHaveTextContent("false");
+    expect(screen.getByTestId("probe-messages-count")).toHaveTextContent("0");
+  });
+
+  it("renders BetaAccessGate ONLY when enabled & unauthorized and unlocks via invite code + acknowledgement (F-98)", async () => {
+    const user = userEvent.setup();
+    const arDict = getDictionary("ar");
+    const enDict = getDictionary("en");
+    const fetchMock = mockHealthyEndpoints({ betaEnabled: true, betaAuthorized: false });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ShopSessionProvider>
+        <AppShell>
+          <SessionProbe />
+        </AppShell>
+      </ShopSessionProvider>,
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: arDict.betaGate.title });
+    expect(dialog).toBeInTheDocument();
+
+    // Submitting empty form shows invite code required error
+    await user.click(screen.getByRole("button", { name: arDict.betaGate.submitButton }));
+    expect(screen.getByRole("alert")).toHaveTextContent(arDict.betaGate.errorCodeRequired);
+
+    // Typing code without acknowledgement shows acknowledgement required error
+    const codeInput = screen.getByLabelText(arDict.betaGate.inviteCodeLabel);
+    await user.type(codeInput, "WRONG-CODE");
+    await user.click(screen.getByRole("button", { name: arDict.betaGate.submitButton }));
+    expect(screen.getByRole("alert")).toHaveTextContent(arDict.betaGate.errorAckRequired);
+
+    // Checking acknowledgement with wrong code returns 403 invalid code error
+    const ackCheckbox = screen.getByRole("checkbox");
+    await user.click(ackCheckbox);
+    await user.click(screen.getByRole("button", { name: arDict.betaGate.submitButton }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(arDict.betaGate.errorInvalidCode);
+    });
+
+    // Language toggle inside modal works cleanly before unlock
+    const langButtons = screen.getAllByRole("button", { name: arDict.shell.languageToggleLabel });
+    await user.click(langButtons[langButtons.length - 1]!);
+    expect(screen.getByRole("dialog", { name: enDict.betaGate.title })).toBeInTheDocument();
+
+    // Valid invite code + acknowledgement unlocks workspace cleanly
+    await user.clear(screen.getByLabelText(enDict.betaGate.inviteCodeLabel));
+    await user.type(screen.getByLabelText(enDict.betaGate.inviteCodeLabel), "BETA-OK-2026");
+    await user.click(screen.getByRole("button", { name: enDict.betaGate.submitButton }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  it("HealthBadge never leaks internal dev modes in production tooltip (F-82)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubGlobal("fetch", mockHealthyEndpoints());
+
+    render(
+      <ShopSessionProvider>
+        <AppShell>
+          <SessionProbe />
+        </AppShell>
+      </ShopSessionProvider>,
+    );
+
+    const statusBadge = await screen.findByRole("status", { name: /حالة الخدمة/ });
+    await waitFor(() => {
+      expect(statusBadge).toHaveTextContent("متصل");
+    });
+    const title = statusBadge.getAttribute("title") ?? "";
+    expect(title).not.toContain("seed");
+    expect(title).not.toContain("fake");
+    expect(title).toContain("0.1.0");
   });
 });

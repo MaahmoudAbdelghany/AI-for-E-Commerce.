@@ -195,6 +195,7 @@ describe("OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (un
     expect(ctaLink).toHaveAttribute("href", "https://www.noon.com/egypt-en/safe-product/p/");
     expect(ctaLink).toHaveAttribute("target", "_blank");
     expect(ctaLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(ctaLink).toHaveAttribute("referrerpolicy", "no-referrer");
 
     // Simulate broken CDN image -> falls back cleanly to inline SVG
     if (img) {
@@ -351,6 +352,11 @@ describe("OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (un
       <ProductComparisonGrid rankedOffers={offers} language="en" t={enDict} />,
     );
 
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Top-3 Catalog Matches");
+    expect(
+      screen.getByText(enDict.workspace.comparison.dynamicPriceDisclaimer),
+    ).toBeInTheDocument();
+
     const headings = screen.getAllByRole("heading", { level: 3 });
     expect(headings.map((h) => h.textContent)).toEqual([
       "Server First Offer",
@@ -468,6 +474,16 @@ describe("OfferCard, ProductComparisonGrid, TelemetryStrip, and StatusBanner (un
 
     rerender(<StatusBanner kind="degraded" t={enDict} onRetry={onRetry} />);
     expect(screen.getByRole("alert")).toHaveTextContent(enDict.workspace.banners.degradedTitle);
+
+    rerender(<StatusBanner kind="degraded_notice" t={arDict} />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      arDict.workspace.banners.degradedFallbackTitle,
+    );
+
+    rerender(<StatusBanner kind="degraded_notice" t={enDict} />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      enDict.workspace.banners.degradedFallbackTitle,
+    );
 
     rerender(<StatusBanner kind="partial" t={arDict} />);
     expect(screen.getByRole("status")).toHaveTextContent(

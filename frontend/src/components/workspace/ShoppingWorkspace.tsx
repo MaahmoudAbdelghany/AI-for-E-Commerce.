@@ -24,6 +24,7 @@ import {
 import { validateBudgetInput } from "@/lib/format";
 
 import { ChatThread } from "./ChatThread";
+import { FeedbackButtons } from "./FeedbackButtons";
 import { MessageComposer } from "./MessageComposer";
 import { ModeToggle } from "./ModeToggle";
 import { ProductComparisonGrid } from "./ProductComparisonGrid";
@@ -54,6 +55,7 @@ type RetryDescriptor =
 
 interface WorkspaceErrorState {
   kind:
+    | "degraded"
     | "rate_limit"
     | "daily_quota"
     | "session_expired"
@@ -116,9 +118,12 @@ export function ShoppingWorkspace() {
     budgetError,
     activeMarketSession,
     sessionResetNonce,
+    allMarketsResetNonce,
     appendMarketTurn,
     setActiveComparison,
     setMessageFeedback,
+    setComparisonFeedback,
+    requireBetaAccess,
     t,
   } = useShopSession();
 
@@ -137,6 +142,8 @@ export function ShoppingWorkspace() {
   const [feedbackErrorByMessageId, setFeedbackErrorByMessageId] = useState<Record<string, string>>(
     {},
   );
+  const [pendingSearchFeedback, setPendingSearchFeedback] = useState<boolean>(false);
+  const [searchFeedbackError, setSearchFeedbackError] = useState<string | null>(null);
   const [turnBannerByCountry, setTurnBannerByCountry] = useState<
     Partial<
       Record<
@@ -157,6 +164,8 @@ export function ShoppingWorkspace() {
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const pendingFeedbackIdsRef = useRef<Set<string>>(new Set());
   const feedbackControllersRef = useRef<Record<string, AbortController>>({});
+  const searchFeedbackPendingRef = useRef<boolean>(false);
+  const searchFeedbackControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     countryRef.current = country;
@@ -185,6 +194,11 @@ export function ShoppingWorkspace() {
     pendingFeedbackIdsRef.current.clear();
     setPendingFeedbackByMessageId({});
     setFeedbackErrorByMessageId({});
+    searchFeedbackControllerRef.current?.abort();
+    searchFeedbackControllerRef.current = null;
+    searchFeedbackPendingRef.current = false;
+    setPendingSearchFeedback(false);
+    setSearchFeedbackError(null);
 
     return () => {
       if (inFlightControllerRef.current) {
@@ -195,6 +209,8 @@ export function ShoppingWorkspace() {
         controller.abort();
       }
       feedbackControllersRef.current = {};
+      searchFeedbackControllerRef.current?.abort();
+      searchFeedbackControllerRef.current = null;
     };
   }, [country, sessionResetNonce]);
 
@@ -208,6 +224,14 @@ export function ShoppingWorkspace() {
       [countryRef.current]: undefined,
     }));
   }, [sessionResetNonce]);
+
+  // Clear turn banners across ALL markets on "Clear All Markets Data" (`F-87`).
+  useEffect(() => {
+    if (allMarketsResetNonce === 0) {
+      return;
+    }
+    setTurnBannerByCountry({});
+  }, [allMarketsResetNonce]);
 
   const resolvedComposerError = (() => {
     if (composerError === null) {
@@ -326,9 +350,16 @@ export function ShoppingWorkspace() {
           };
         }
 
+        const hasDegradedReason =
+          typeof response.telemetry.degraded_reason === "string" &&
+          response.telemetry.degraded_reason.trim().length > 0;
         setTurnBannerByCountry((prev) => ({
           ...prev,
-          [targetCountry]: isSpendCapTurn ? { kind: "spend_cap" } : undefined,
+          [targetCountry]: isSpendCapTurn
+            ? { kind: "spend_cap" }
+            : hasDegradedReason
+              ? { kind: "degraded_notice" }
+              : undefined,
         }));
       } else if (response.status === "degraded") {
         comparisonToSave = null;
@@ -410,6 +441,15 @@ export function ShoppingWorkspace() {
           kind: "spend_cap",
           message: err.message,
           retriable: false,
+          retryDescriptor,
+        };
+      }
+      // F-61: Direct Search 503 catalog_unavailable maps to degraded banner rather than network_error.
+      if (err.status === 503 && err.errorCode === "catalog_unavailable") {
+        return {
+          kind: "degraded",
+          message: err.message,
+          retriable: true,
           retryDescriptor,
         };
       }
@@ -547,6 +587,13 @@ export function ShoppingWorkspace() {
             hasActiveSession: false,
           });
         }
+        if (
+          err instanceof ApiClientError &&
+          err.status === 403 &&
+          err.errorCode === "beta_invite_required"
+        ) {
+          requireBetaAccess();
+        }
         setActiveError(
           mapApiError(err, {
             kind: "chat",
@@ -569,6 +616,7 @@ export function ShoppingWorkspace() {
       language,
       mapApiError,
       mapChatResponseToTurn,
+      requireBetaAccess,
       store,
       t.workspace.streamingProgressIntent,
       t.workspace.streamingProgressOffers,
@@ -655,10 +703,18 @@ export function ShoppingWorkspace() {
           ...prev,
           [targetCountry]: searchSpendCap ? { kind: "spend_cap" } : undefined,
         }));
+        setSearchFeedbackError(null);
         setActiveComparison(nextComparison, targetCountry);
       } catch (err) {
         if (requestEpoch !== requestEpochRef.current || targetCountry !== countryRef.current) {
           return;
+        }
+        if (
+          err instanceof ApiClientError &&
+          err.status === 403 &&
+          err.errorCode === "beta_invite_required"
+        ) {
+          requireBetaAccess();
         }
         setActiveError(
           mapApiError(err, {
@@ -677,7 +733,7 @@ export function ShoppingWorkspace() {
         }
       }
     },
-    [language, mapApiError, setActiveComparison, store, validateBudgetBeforeSubmit],
+    [language, mapApiError, requireBetaAccess, setActiveComparison, store, validateBudgetBeforeSubmit],
   );
 
   const handleRetryDescriptor = useCallback(
@@ -763,6 +819,55 @@ export function ShoppingWorkspace() {
       }
     },
     [country, language, setMessageFeedback, t.workspace.feedback.errorText],
+  );
+
+  const handleSubmitComparisonFeedback = useCallback(
+    async (comparison: ActiveComparisonState, rating: FeedbackRating) => {
+      if (!comparison.requestId || searchFeedbackPendingRef.current) {
+        return;
+      }
+
+      const targetCountry = country;
+      const targetLanguage = language;
+      const requestEpoch = requestEpochRef.current;
+      const previousRating = comparison.feedback;
+      const controller = new AbortController();
+
+      searchFeedbackPendingRef.current = true;
+      searchFeedbackControllerRef.current = controller;
+      setPendingSearchFeedback(true);
+      setSearchFeedbackError(null);
+      setComparisonFeedback(comparison.requestId, rating, targetCountry);
+
+      try {
+        const response = await sendFeedback(
+          {
+            request_id: comparison.requestId,
+            rating,
+            country: targetCountry,
+            language: targetLanguage,
+          },
+          controller.signal,
+        );
+        if (requestEpochRef.current === requestEpoch) {
+          setComparisonFeedback(comparison.requestId, response.rating, targetCountry);
+        }
+      } catch {
+        setComparisonFeedback(comparison.requestId, previousRating, targetCountry);
+        if (requestEpochRef.current === requestEpoch && !controller.signal.aborted) {
+          setSearchFeedbackError(t.workspace.feedback.errorText);
+        }
+      } finally {
+        searchFeedbackPendingRef.current = false;
+        if (searchFeedbackControllerRef.current === controller) {
+          searchFeedbackControllerRef.current = null;
+        }
+        if (requestEpochRef.current === requestEpoch) {
+          setPendingSearchFeedback(false);
+        }
+      }
+    },
+    [country, language, setComparisonFeedback, t.workspace.feedback.errorText],
   );
 
   const activeComparison = activeMarketSession.activeComparison;
@@ -923,6 +1028,24 @@ export function ShoppingWorkspace() {
             language={language}
             t={t}
           />
+        )}
+
+        {activeComparison?.mode === "search" && Boolean(activeComparison.requestId) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-xs">
+            <span className="text-xs font-semibold text-slate-700">
+              {t.workspace.feedback.searchGroupLabel}
+            </span>
+            <FeedbackButtons
+              rating={activeComparison.feedback}
+              isPending={pendingSearchFeedback}
+              errorMessage={searchFeedbackError}
+              groupLabel={t.workspace.feedback.searchGroupLabel}
+              onSelect={(rating) => {
+                void handleSubmitComparisonFeedback(activeComparison, rating);
+              }}
+              t={t}
+            />
+          </div>
         )}
 
         {showPartialBanner && <StatusBanner kind="partial" t={t} />}
