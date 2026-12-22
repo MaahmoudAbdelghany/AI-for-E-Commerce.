@@ -932,6 +932,8 @@ async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only() -> None:
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s4-secret"),
         llm_mode="live",
+        llm_primary_model="gemini/gemini-2.5-flash",
+        llm_fallback_model="groq/llama-3.3-70b-versatile",
         gemini_api_key=SecretStr("gem-s4-secret"),
         groq_api_key=SecretStr("groq-s4-secret"),
         daily_spend_cap_usd=Decimal("0.00075"),
@@ -1377,6 +1379,8 @@ async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s6a"),
         llm_mode="live",
+        llm_primary_model="gemini/gemini-2.5-flash",
+        llm_fallback_model="groq/llama-3.3-70b-versatile",
         gemini_api_key=SecretStr("gem-s6a"),
         groq_api_key=SecretStr("groq-s6a"),
         circuit_breaker_consecutive_failures=5,
@@ -1539,10 +1543,14 @@ async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
 async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadline() -> None:
     """PI.1 Scenario 6b — Slow hanging providers respect 0 LLM / <=1 Serper retry & deadline."""
     default_budget_settings = _make_settings()
+    assert default_budget_settings.llm_primary_model == "groq/openai/gpt-oss-20b"
+    assert default_budget_settings.llm_fallback_model == "gemini/gemini-2.5-flash-lite"
     assert default_budget_settings.request_deadline_seconds == 3.0
-    assert default_budget_settings.llm_timeout_seconds == 1.2
-    assert default_budget_settings.llm_fallback_timeout_seconds == 0.8
-    assert default_budget_settings.serper_timeout_seconds == 1.0
+    assert default_budget_settings.llm_timeout_seconds == 0.85
+    assert default_budget_settings.llm_fallback_timeout_seconds == 0.75
+    assert default_budget_settings.serper_timeout_seconds == 2.2
+    assert default_budget_settings.serper_num_results == 10
+    assert default_budget_settings.distributed_lock_ttl_ms == 3500
     assert default_budget_settings.serper_max_retries == 1
 
     mode: dict[str, str] = {"scenario": "retry_succeeds"}
@@ -1588,6 +1596,8 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         catalog_mode="serper",
         serper_api_key=SecretStr("serper-s6b"),
         llm_mode="live",
+        llm_primary_model="gemini/gemini-2.5-flash",
+        llm_fallback_model="groq/llama-3.3-70b-versatile",
         gemini_api_key=SecretStr("gem-s6b"),
         groq_api_key=SecretStr("groq-s6b"),
         request_deadline_seconds=0.65,

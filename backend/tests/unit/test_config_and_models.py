@@ -10,6 +10,7 @@ import traceback
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import SecretStr, ValidationError
@@ -202,6 +203,7 @@ def test_app_settings_defaults_and_env_loading(
     """T1.2 — AppSettings defaults, Phase 2 fields, CORS parsing, and .env.example loading."""
     for env_var in (
         "APP_ENV",
+        "APP_RELEASE",
         "LOG_LEVEL",
         "SERPER_API_KEY",
         "REDIS_URL",
@@ -231,9 +233,13 @@ def test_app_settings_defaults_and_env_loading(
         "CORS_ALLOWED_ORIGINS",
         "RATE_LIMIT_RPM",
         "TRUSTED_PROXY_CIDRS",
+        "SESSION_SIGNING_PREVIOUS_SECRET",
         "TELEMETRY_HMAC_KEY",
+        "BETA_ACCESS_ENABLED",
+        "BETA_INVITE_CODES",
         "SERPER_COST_PER_CALL_USD",
         "SERPER_NUM_RESULTS",
+        "LANGFUSE_SAMPLE_RATE",
         "DISTRIBUTED_LOCK_ENABLED",
         "DISTRIBUTED_LOCK_TTL_MS",
         "DISTRIBUTED_LOCK_POLL_INTERVAL_MS",
@@ -245,26 +251,32 @@ def test_app_settings_defaults_and_env_loading(
 
     defaults = AppSettings(_env_file=None)
     assert defaults.app_env == "development"
+    assert defaults.app_release == "0.1.0-rc3"
     assert defaults.log_level == "INFO"
     assert defaults.catalog_mode == "auto"
     assert defaults.cache_ttl_seconds == 1800
-    assert defaults.serper_timeout_seconds == 1.0
+    assert defaults.serper_timeout_seconds == 2.2
     assert defaults.serper_max_retries == 1
     assert defaults.serper_cost_per_call_usd == Decimal("0.0010")
-    assert defaults.serper_num_results == 20
+    assert defaults.serper_num_results == 10
+    assert defaults.session_signing_previous_secret is None
     assert defaults.telemetry_hmac_key is None
+    assert defaults.beta_access_enabled is False
+    assert defaults.beta_invite_codes is None
+    assert defaults.langfuse_sample_rate == 1.0
     assert defaults.serper_api_key is None
     assert defaults.redis_url is None
     assert defaults.scoring == ScoringConfig()
+    assert len(defaults.scoring_fingerprint) == 64
     assert defaults.gemini_api_key is None
     assert defaults.groq_api_key is None
     assert defaults.openai_api_key is None
     assert defaults.llm_mode == "auto"
     assert defaults.explain_mode == "template"
-    assert defaults.llm_primary_model == "gemini/gemini-2.5-flash"
-    assert defaults.llm_fallback_model == "groq/llama-3.3-70b-versatile"
-    assert defaults.llm_timeout_seconds == 1.2
-    assert defaults.llm_fallback_timeout_seconds == 0.8
+    assert defaults.llm_primary_model == "groq/openai/gpt-oss-20b"
+    assert defaults.llm_fallback_model == "gemini/gemini-2.5-flash-lite"
+    assert defaults.llm_timeout_seconds == 0.85
+    assert defaults.llm_fallback_timeout_seconds == 0.75
     assert defaults.request_deadline_seconds == 3.0
     assert defaults.circuit_breaker_consecutive_failures == 5
     assert defaults.circuit_breaker_error_rate_threshold == 0.5
@@ -284,15 +296,16 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.response_cache_enabled is True
     assert defaults.effective_cache_ttl_seconds == 1800
     assert defaults.distributed_lock_enabled is True
-    assert defaults.distributed_lock_ttl_ms == 3000
+    assert defaults.distributed_lock_ttl_ms == 3500
     assert defaults.distributed_lock_poll_interval_ms == 50
     assert defaults.distributed_lock_operation_timeout_seconds == 0.25
     assert defaults.distributed_lock_redis_cooldown_seconds == 30.0
     assert defaults.distributed_lock_key_prefix == "commerce_ai:lock:catalog"
     summary = defaults.safe_summary()
+    assert summary["app_release"] == "0.1.0-rc3"
     assert summary["trusted_proxy_cidrs"] == ["127.0.0.1/32", "::1/128"]
     assert summary["distributed_lock_enabled"] is True
-    assert summary["distributed_lock_ttl_ms"] == 3000
+    assert summary["distributed_lock_ttl_ms"] == 3500
     assert summary["distributed_lock_poll_interval_ms"] == 50
     assert summary["distributed_lock_operation_timeout_seconds"] == 0.25
     assert summary["distributed_lock_redis_cooldown_seconds"] == 30.0
@@ -303,14 +316,21 @@ def test_app_settings_defaults_and_env_loading(
     assert summary["catalog_version"] == "1"
     assert summary["response_cache_enabled"] is True
     assert summary["explain_mode"] == "template"
+    assert summary["llm_primary_model"] == "groq/openai/gpt-oss-20b"
+    assert summary["llm_fallback_model"] == "gemini/gemini-2.5-flash-lite"
     assert summary["request_deadline_seconds"] == 3.0
-    assert summary["llm_timeout_seconds"] == 1.2
-    assert summary["llm_fallback_timeout_seconds"] == 0.8
-    assert summary["serper_timeout_seconds"] == 1.0
+    assert summary["llm_timeout_seconds"] == 0.85
+    assert summary["llm_fallback_timeout_seconds"] == 0.75
+    assert summary["serper_timeout_seconds"] == 2.2
     assert summary["serper_max_retries"] == 1
     assert summary["serper_cost_per_call_usd"] == "0.0010"
-    assert summary["serper_num_results"] == 20
+    assert summary["serper_num_results"] == 10
+    assert summary["session_signing_previous_secret"] is None
     assert summary["telemetry_hmac_key"] is None
+    assert summary["beta_access_enabled"] is False
+    assert summary["beta_invite_codes"] is None
+    assert summary["langfuse_sample_rate"] == 1.0
+    assert summary["scoring_fingerprint"] == defaults.scoring_fingerprint
     assert summary["circuit_breaker_consecutive_failures"] == 5
     assert summary["circuit_breaker_error_rate_threshold"] == 0.5
     assert summary["circuit_breaker_window_seconds"] == 30.0
@@ -1685,7 +1705,7 @@ def test_f06_staging_and_production_validators_telemetry_hmac_and_serper_setting
     monkeypatch.delenv("SERPER_NUM_RESULTS", raising=False)
     blank_hmac = AppSettings(_env_file=None)
     assert blank_hmac.telemetry_hmac_key is None
-    assert blank_hmac.serper_num_results == 20
+    assert blank_hmac.serper_num_results == 10
 
     # 2. serper_num_results bounds [10, 40]
     assert AppSettings(_env_file=None, serper_num_results=10).serper_num_results == 10
@@ -1714,15 +1734,21 @@ def test_f06_staging_and_production_validators_telemetry_hmac_and_serper_setting
     )
     assert staging_ok.app_env == "staging"
 
-    # 4. production requires postgresql+asyncpg://, non-empty redis_url, and safe CORS origins
-    prod_ok = AppSettings(
-        _env_file=None,
-        app_env="production",
-        session_signing_secret=valid_secret,
-        database_url=valid_pg,
-        redis_url=valid_redis,
-        cors_allowed_origins=valid_cors,
-    )
+    # 4. production requires explicit prod modes (F-68), API keys, asyncpg PG, Redis & safe CORS
+    prod_base: dict[str, Any] = {
+        "_env_file": None,
+        "app_env": "production",
+        "catalog_mode": "serper",
+        "llm_mode": "live",
+        "observability_mode": "noop",
+        "serper_api_key": SecretStr("prod-serper-key-99"),
+        "groq_api_key": SecretStr("prod-groq-key-99"),
+        "session_signing_secret": valid_secret,
+        "database_url": valid_pg,
+        "redis_url": valid_redis,
+        "cors_allowed_origins": valid_cors,
+    }
+    prod_ok = AppSettings(**prod_base)
     assert prod_ok.app_env == "production"
 
     # Rejects default SQLite and non-asyncpg database_url in production without leaking creds
@@ -1731,37 +1757,18 @@ def test_f06_staging_and_production_validators_telemetry_hmac_and_serper_setting
         "postgresql://commerce:pgsecret99@db.internal:5432/commerce_ai",
     ):
         with pytest.raises(ValidationError, match="postgresql\\+asyncpg") as db_exc:
-            AppSettings(
-                _env_file=None,
-                app_env="production",
-                session_signing_secret=valid_secret,
-                database_url=bad_db,
-                redis_url=valid_redis,
-                cors_allowed_origins=valid_cors,
-            )
+            AppSettings(**{**prod_base, "database_url": bad_db})
         assert "pgsecret99" not in str(db_exc.value)
 
     # Rejects unset/blank redis_url in production
     for bad_redis in (None, "   "):
         with pytest.raises(ValidationError, match="redis_url"):
-            AppSettings(
-                _env_file=None,
-                app_env="production",
-                session_signing_secret=valid_secret,
-                database_url=valid_pg,
-                redis_url=bad_redis,
-                cors_allowed_origins=valid_cors,
-            )
+            AppSettings(**{**prod_base, "redis_url": bad_redis})
 
     # Rejects default localhost CORS, wildcards, 127.0.0.1, [::1], and mixed bad origins
+    prod_no_cors = {k: v for k, v in prod_base.items() if k != "cors_allowed_origins"}
     with pytest.raises(ValidationError, match="cors_allowed_origins"):
-        AppSettings(
-            _env_file=None,
-            app_env="production",
-            session_signing_secret=valid_secret,
-            database_url=valid_pg,
-            redis_url=valid_redis,
-        )
+        AppSettings(**prod_no_cors)
 
     for bad_origins in (
         ["*"],
@@ -1776,14 +1783,165 @@ def test_f06_staging_and_production_validators_telemetry_hmac_and_serper_setting
         ["https://shop.example.com", "http://localhost:3000"],
     ):
         with pytest.raises(ValidationError, match="cors_allowed_origins"):
-            AppSettings(
-                _env_file=None,
-                app_env="production",
-                session_signing_secret=valid_secret,
-                database_url=valid_pg,
-                redis_url=valid_redis,
-                cors_allowed_origins=bad_origins,
-            )
+            AppSettings(**{**prod_base, "cors_allowed_origins": bad_origins})
+
+
+def test_w1b_f68_f45_f64_f24_f98_f63_settings_validators_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-68/F-45/F-64/F-24/F-98/F-63/F-97 — Prod modes, SCORING__*, lock TTL, secret redaction."""
+    from commerce_ai.config.settings import collect_env_secrets
+
+    valid_prod: dict[str, Any] = {
+        "_env_file": None,
+        "app_env": "production",
+        "catalog_mode": "serper",
+        "llm_mode": "live",
+        "observability_mode": "langfuse",
+        "serper_api_key": SecretStr("prod-serper-key-01"),
+        "groq_api_key": SecretStr("prod-groq-key-01"),
+        "langfuse_public_key": SecretStr("pk-lf-prod-01"),
+        "langfuse_secret_key": SecretStr("sk-lf-prod-01"),
+        "session_signing_secret": SecretStr("prod-valid-signing-secret-32-bytes!!"),
+        "database_url": "postgresql+asyncpg://commerce:pgsecret@db.internal:5432/commerce_ai",
+        "redis_url": "redis://:redissecret@redis.internal:6379/0",
+        "cors_allowed_origins": ["https://shop.example.com"],
+    }
+    prod_langfuse = AppSettings(**valid_prod)
+    assert prod_langfuse.catalog_mode == "serper"
+    assert prod_langfuse.llm_mode == "live"
+    assert prod_langfuse.observability_mode == "langfuse"
+
+    # F-68: production rejects auto/seed catalog, auto/fake llm, auto observability, & blank keys.
+    for bad_catalog in ("auto", "seed"):
+        with pytest.raises(ValidationError, match="catalog_mode"):
+            AppSettings(**{**valid_prod, "catalog_mode": bad_catalog})
+    for bad_llm in ("auto", "fake"):
+        with pytest.raises(ValidationError, match="llm_mode"):
+            AppSettings(**{**valid_prod, "llm_mode": bad_llm})
+    with pytest.raises(ValidationError, match="observability_mode"):
+        AppSettings(**{**valid_prod, "observability_mode": "auto"})
+    with pytest.raises(ValidationError, match="serper_api_key"):
+        AppSettings(**{**valid_prod, "serper_api_key": None})
+    with pytest.raises(ValidationError, match="groq_api_key"):
+        AppSettings(**{**valid_prod, "groq_api_key": None})
+    with pytest.raises(ValidationError, match="gemini_api_key"):
+        AppSettings(
+            **{
+                **valid_prod,
+                "llm_primary_model": "gemini/gemini-2.5-flash-lite",
+                "gemini_api_key": None,
+            }
+        )
+    with pytest.raises(ValidationError, match="langfuse_public_key"):
+        AppSettings(**{**valid_prod, "langfuse_secret_key": None})
+
+    # Explicit observability_mode="noop" is allowed in production without Langfuse keys.
+    prod_noop = AppSettings(
+        **{
+            **valid_prod,
+            "observability_mode": "noop",
+            "langfuse_public_key": None,
+            "langfuse_secret_key": None,
+        }
+    )
+    assert prod_noop.observability_mode == "noop"
+
+    # F-45: SCORING__* nested env vars and deterministic scoring_fingerprint.
+    base_fp = AppSettings(_env_file=None).scoring_fingerprint
+    assert base_fp == AppSettings(_env_file=None).scoring_fingerprint
+    monkeypatch.setenv("SCORING__PRICE_WEIGHT", "0.70")
+    monkeypatch.setenv("SCORING__RATING_WEIGHT", "0.30")
+    monkeypatch.setenv("SCORING__BAYESIAN_PRIOR_COUNT", "40")
+    tuned = AppSettings(_env_file=None)
+    assert tuned.scoring.price_weight == 0.70
+    assert tuned.scoring.rating_weight == 0.30
+    assert tuned.scoring.bayesian_prior_count == 40
+    assert tuned.scoring_fingerprint != base_fp
+    monkeypatch.delenv("SCORING__PRICE_WEIGHT")
+    monkeypatch.delenv("SCORING__RATING_WEIGHT")
+    monkeypatch.delenv("SCORING__BAYESIAN_PRIOR_COUNT")
+
+    # F-64: distributed_lock_ttl_ms must be >= int(serper_timeout_seconds * 1000).
+    exact_boundary = AppSettings(
+        _env_file=None,
+        serper_timeout_seconds=2.2,
+        distributed_lock_ttl_ms=2200,
+    )
+    assert exact_boundary.distributed_lock_ttl_ms == 2200
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(
+            _env_file=None,
+            serper_timeout_seconds=2.2,
+            distributed_lock_ttl_ms=2199,
+        )
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(
+            _env_file=None,
+            serper_timeout_seconds=4.0,
+            distributed_lock_ttl_ms=3500,
+        )
+
+    # F-24 & F-98: previous signing secret & beta invite codes redacted in summary/secrets/scrub.
+    prev_secret = "SYNTH_PREV_SESSION_SIGNING_SECRET_32B!!"
+    invite_a = "BETA-INVITE-ALPHA-99"
+    invite_b = "BETA-INVITE-BRAVO-88"
+    monkeypatch.setenv("SESSION_SIGNING_PREVIOUS_SECRET", prev_secret)
+    monkeypatch.setenv("BETA_INVITE_CODES", f"{invite_a}, {invite_b}")
+    monkeypatch.setenv("BETA_ACCESS_ENABLED", "true  # closed beta")
+    monkeypatch.setenv("LANGFUSE_SAMPLE_RATE", "0.25  # 25% sampling")
+    monkeypatch.setenv("APP_RELEASE", "0.1.0-rc3+build1  # release")
+
+    env_secrets = collect_env_secrets()
+    assert prev_secret in env_secrets
+    assert invite_a in env_secrets
+    assert invite_b in env_secrets
+
+    wave_settings = AppSettings(_env_file=None)
+    assert wave_settings.beta_access_enabled is True
+    assert wave_settings.langfuse_sample_rate == 0.25
+    assert wave_settings.app_release == "0.1.0-rc3+build1"
+    secret_vals = wave_settings.secret_values()
+    assert prev_secret in secret_vals
+    assert invite_a in secret_vals
+    assert invite_b in secret_vals
+    summary = wave_settings.safe_summary()
+    assert summary["session_signing_previous_secret"] == "***"
+    assert summary["beta_invite_codes"] == "***"
+    assert summary["beta_access_enabled"] is True
+    assert summary["langfuse_sample_rate"] == 0.25
+    for leak in (prev_secret, invite_a, invite_b):
+        assert leak not in repr(wave_settings)
+        assert leak not in str(wave_settings)
+        assert leak not in wave_settings.model_dump_json()
+        assert leak not in json.dumps(summary)
+        scrubbed = scrub_sensitive_text(
+            f"session_signing_previous_secret={prev_secret} code={invite_a} raw={invite_b}",
+            settings=wave_settings,
+        )
+        assert leak not in scrubbed
+
+    # Beta access enabled with blank/empty codes fails fast; langfuse_sample_rate bounds enforced.
+    monkeypatch.delenv("BETA_INVITE_CODES", raising=False)
+    monkeypatch.delenv("BETA_ACCESS_ENABLED", raising=False)
+    monkeypatch.delenv("SESSION_SIGNING_PREVIOUS_SECRET", raising=False)
+    monkeypatch.delenv("LANGFUSE_SAMPLE_RATE", raising=False)
+    monkeypatch.delenv("APP_RELEASE", raising=False)
+    with pytest.raises(ValidationError, match="beta_invite_codes"):
+        AppSettings(_env_file=None, beta_access_enabled=True, beta_invite_codes=None)
+    with pytest.raises(ValidationError, match="beta_invite_codes"):
+        AppSettings(_env_file=None, beta_access_enabled=True, beta_invite_codes=SecretStr(" , , "))
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_sample_rate=-0.01)
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, langfuse_sample_rate=1.01)
+    with pytest.raises(ValidationError, match="session_signing_previous_secret"):
+        AppSettings(
+            **{
+                **valid_prod,
+                "session_signing_previous_secret": SecretStr("too-short-prev"),
+            }
+        )
 
 
 async def test_f01_create_app_single_instantiation_in_lifespan_and_non_lifespan_fallback(

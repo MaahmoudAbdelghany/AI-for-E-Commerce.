@@ -1,6 +1,7 @@
 """Typed runtime configuration loaded safely via pydantic-settings."""
 
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -34,7 +35,8 @@ _EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>\\]+")
 _KV_SECRET_KEY_PATTERN = (
     r"(?:password|passwd|pwd|sslpassword|secret|token|api[_-]?key|apikey|"
     r"x[_-]api[_-]key|auth[_-]?token|access[_-]?token|refresh[_-]?token|"
-    r"session[_-]?token|session_signing_secret|telemetry_hmac_key|x[_-]session[_-]token|"
+    r"session[_-]?token|session_signing_secret|session_signing_previous_secret|"
+    r"telemetry_hmac_key|beta_invite_codes|x[_-]session[_-]token|x[_-]beta[_-]access[_-]token|"
     r"serper_api_key|gemini_api_key|groq_api_key|openai_api_key|"
     r"langfuse_public_key|langfuse_secret_key|x[_-]amz[_-]signature)"
 )
@@ -89,7 +91,9 @@ _ENV_SECRET_KEYS = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "SESSION_SIGNING_SECRET",
+    "SESSION_SIGNING_PREVIOUS_SECRET",
     "TELEMETRY_HMAC_KEY",
+    "BETA_INVITE_CODES",
 )
 _ENV_URL_KEYS = ("REDIS_URL", "DATABASE_URL", "LANGFUSE_HOST")
 
@@ -294,6 +298,8 @@ def collect_env_secrets() -> tuple[str, ...]:
             cleaned = _strip_inline_comment(raw)
             if cleaned:
                 secrets.append(cleaned)
+                if env_key == "BETA_INVITE_CODES":
+                    secrets.extend(part.strip() for part in cleaned.split(",") if part.strip())
     for url_key in _ENV_URL_KEYS:
         raw_url = os.environ.get(url_key)
         if raw_url:
@@ -316,13 +322,17 @@ def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
+        "session_signing_previous_secret",
         "telemetry_hmac_key",
+        "beta_invite_codes",
     ):
         secret_obj = getattr(settings, attr, None)
         if secret_obj is not None:
             raw = secret_obj.get_secret_value()
             if raw:
                 secrets.append(raw)
+                if attr == "beta_invite_codes":
+                    secrets.extend(part.strip() for part in raw.split(",") if part.strip())
     for url_attr in ("redis_url", "database_url", "langfuse_host"):
         raw_url = getattr(settings, url_attr, None)
         if isinstance(raw_url, str) and raw_url:
@@ -382,11 +392,13 @@ class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
+        env_nested_delimiter="__",
         extra="ignore",
         hide_input_in_errors=True,
     )
 
     app_env: Literal["development", "staging", "production"] = "development"
+    app_release: str = "0.1.0-rc3"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     serper_api_key: SecretStr | None = None
@@ -397,7 +409,7 @@ class AppSettings(BaseSettings):
     sale_mode_cache_ttl_seconds: int = Field(default=600, gt=0)
     catalog_version: str = "1"
     response_cache_enabled: bool = True
-    serper_timeout_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    serper_timeout_seconds: float = Field(default=2.2, gt=0.0, allow_inf_nan=False)
     serper_max_retries: int = Field(default=1, ge=0, le=1)
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
 
@@ -406,10 +418,10 @@ class AppSettings(BaseSettings):
     openai_api_key: SecretStr | None = None
     llm_mode: Literal["auto", "fake", "live"] = "auto"
     explain_mode: Literal["auto", "llm", "template"] = "template"
-    llm_primary_model: str = "gemini/gemini-2.5-flash"
-    llm_fallback_model: str | None = "groq/llama-3.3-70b-versatile"
-    llm_timeout_seconds: float = Field(default=1.2, gt=0.0, allow_inf_nan=False)
-    llm_fallback_timeout_seconds: float = Field(default=0.8, gt=0.0, allow_inf_nan=False)
+    llm_primary_model: str = "groq/openai/gpt-oss-20b"
+    llm_fallback_model: str | None = "gemini/gemini-2.5-flash-lite"
+    llm_timeout_seconds: float = Field(default=0.85, gt=0.0, allow_inf_nan=False)
+    llm_fallback_timeout_seconds: float = Field(default=0.75, gt=0.0, allow_inf_nan=False)
     request_deadline_seconds: float = Field(default=3.0, gt=0.0, allow_inf_nan=False)
     circuit_breaker_consecutive_failures: int = Field(default=5, ge=1)
     circuit_breaker_error_rate_threshold: float = Field(
@@ -433,7 +445,10 @@ class AppSettings(BaseSettings):
         default_factory=lambda: ["127.0.0.1/32", "::1/128"]
     )
     session_signing_secret: SecretStr | None = None
+    session_signing_previous_secret: SecretStr | None = None
     telemetry_hmac_key: SecretStr | None = None
+    beta_access_enabled: bool = False
+    beta_invite_codes: SecretStr | None = None
     daily_session_quota: int = Field(default=150, ge=0)
     daily_ip_quota: int = Field(default=500, ge=0)
     quota_key_prefix: str = "commerce_ai:quota"
@@ -450,18 +465,19 @@ class AppSettings(BaseSettings):
         ge=Decimal("0"),
         allow_inf_nan=False,
     )
-    serper_num_results: int = Field(default=20, ge=10, le=40)
+    serper_num_results: int = Field(default=10, ge=10, le=40)
 
     observability_mode: Literal["auto", "noop", "langfuse"] = "auto"
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
     langfuse_timeout_seconds: float = Field(default=1.5, gt=0.0, allow_inf_nan=False)
+    langfuse_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     log_json: bool = True
     feedback_binding_ttl_seconds: int = Field(default=86400, gt=0)
     feedback_key_prefix: str = "commerce_ai:feedback"
     distributed_lock_enabled: bool = True
-    distributed_lock_ttl_ms: int = Field(default=3000, ge=500, le=10000)
+    distributed_lock_ttl_ms: int = Field(default=3500, ge=500, le=10000)
     distributed_lock_poll_interval_ms: int = Field(default=50, ge=10, le=500)
     distributed_lock_operation_timeout_seconds: float = Field(
         default=0.25, gt=0.0, le=1.0, allow_inf_nan=False
@@ -479,7 +495,9 @@ class AppSettings(BaseSettings):
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
+        "session_signing_previous_secret",
         "telemetry_hmac_key",
+        "beta_invite_codes",
         mode="before",
     )
     @classmethod
@@ -500,6 +518,7 @@ class AppSettings(BaseSettings):
         return value
 
     @field_validator(
+        "app_release",
         "database_url",
         "llm_primary_model",
         "rate_limit_key_prefix",
@@ -610,8 +629,10 @@ class AppSettings(BaseSettings):
         "spend_cap_enabled",
         "serper_cost_per_call_usd",
         "serper_num_results",
+        "beta_access_enabled",
         "observability_mode",
         "langfuse_timeout_seconds",
+        "langfuse_sample_rate",
         "log_json",
         "feedback_binding_ttl_seconds",
         "distributed_lock_enabled",
@@ -629,6 +650,24 @@ class AppSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> Self:
+        min_lock_ttl_ms = int(self.serper_timeout_seconds * 1000)
+        if self.distributed_lock_ttl_ms < min_lock_ttl_ms:
+            raise ValueError(
+                "distributed_lock_ttl_ms must be >= int(serper_timeout_seconds * 1000) "
+                f"({self.distributed_lock_ttl_ms} < {min_lock_ttl_ms})"
+            )
+        if self.beta_access_enabled:
+            raw_codes = (
+                self.beta_invite_codes.get_secret_value()
+                if self.beta_invite_codes is not None
+                else ""
+            )
+            parsed_codes = [part.strip() for part in raw_codes.split(",") if part.strip()]
+            if not parsed_codes:
+                raise ValueError(
+                    "beta_invite_codes must contain at least one non-empty invite code "
+                    "when beta_access_enabled is True"
+                )
         if self.app_env in {"staging", "production"}:
             if self.session_signing_secret is None:
                 raise ValueError(
@@ -638,7 +677,58 @@ class AppSettings(BaseSettings):
                 raise ValueError(
                     f"session_signing_secret must be at least 32 bytes in {self.app_env}"
                 )
+            if (
+                self.session_signing_previous_secret is not None
+                and len(self.session_signing_previous_secret.get_secret_value().encode("utf-8"))
+                < 32
+            ):
+                raise ValueError(
+                    f"session_signing_previous_secret must be at least 32 bytes in {self.app_env}"
+                )
         if self.app_env == "production":
+            if self.catalog_mode in {"auto", "seed"}:
+                raise ValueError(
+                    "catalog_mode must be 'serper' (cannot be 'auto' or 'seed') "
+                    "when app_env is 'production'"
+                )
+            if self.llm_mode in {"auto", "fake"}:
+                raise ValueError(
+                    "llm_mode must be 'live' (cannot be 'auto' or 'fake') "
+                    "when app_env is 'production'"
+                )
+            if self.observability_mode == "auto":
+                raise ValueError(
+                    "observability_mode must be explicitly 'langfuse' or 'noop' "
+                    "(cannot be 'auto') when app_env is 'production'"
+                )
+            if self.serper_api_key is None:
+                raise ValueError("serper_api_key must be configured when app_env is 'production'")
+            primary_provider = self.llm_primary_model.split("/", 1)[0].strip().lower()
+            provider_keys = {
+                "gemini": ("gemini_api_key", self.gemini_api_key),
+                "groq": ("groq_api_key", self.groq_api_key),
+                "openai": ("openai_api_key", self.openai_api_key),
+            }
+            if primary_provider in provider_keys:
+                key_name, key_val = provider_keys[primary_provider]
+                if key_val is None:
+                    raise ValueError(
+                        f"{key_name} must be configured for llm_primary_model "
+                        "when app_env is 'production'"
+                    )
+            elif (
+                self.gemini_api_key is None
+                and self.groq_api_key is None
+                and self.openai_api_key is None
+            ):
+                raise ValueError("An LLM API key must be configured when app_env is 'production'")
+            if self.observability_mode == "langfuse" and (
+                self.langfuse_public_key is None or self.langfuse_secret_key is None
+            ):
+                raise ValueError(
+                    "langfuse_public_key and langfuse_secret_key must be configured "
+                    "when observability_mode is 'langfuse' in production"
+                )
             db_lower = self.database_url.strip().lower()
             if not db_lower.startswith("postgresql+asyncpg://") or len(db_lower) <= len(
                 "postgresql+asyncpg://"
@@ -677,10 +767,26 @@ class AppSettings(BaseSettings):
             return min(self.sale_mode_cache_ttl_seconds, self.cache_ttl_seconds)
         return self.cache_ttl_seconds
 
+    @property
+    def scoring_fingerprint(self) -> str:
+        """Return deterministic SHA-256 hex digest of active scoring configuration."""
+        canonical = json.dumps(
+            self.scoring.model_dump(mode="json"),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return non-empty secret strings and URL credentials configured on this instance."""
+        return collect_settings_secrets(self)
+
     def safe_summary(self) -> dict[str, Any]:
         """Return a credential-redacted configuration dictionary safe for diagnostics/logs."""
         return {
             "app_env": self.app_env,
+            "app_release": self.app_release,
             "log_level": self.log_level,
             "serper_api_key": "***" if self.serper_api_key is not None else None,
             "gemini_api_key": "***" if self.gemini_api_key is not None else None,
@@ -718,7 +824,12 @@ class AppSettings(BaseSettings):
             "rate_limit_redis_cooldown_seconds": self.rate_limit_redis_cooldown_seconds,
             "trusted_proxy_cidrs": list(self.trusted_proxy_cidrs),
             "session_signing_secret": "***" if self.session_signing_secret is not None else None,
+            "session_signing_previous_secret": (
+                "***" if self.session_signing_previous_secret is not None else None
+            ),
             "telemetry_hmac_key": "***" if self.telemetry_hmac_key is not None else None,
+            "beta_access_enabled": self.beta_access_enabled,
+            "beta_invite_codes": "***" if self.beta_invite_codes is not None else None,
             "daily_session_quota": self.daily_session_quota,
             "daily_ip_quota": self.daily_ip_quota,
             "quota_key_prefix": self.quota_key_prefix,
@@ -733,6 +844,7 @@ class AppSettings(BaseSettings):
             "langfuse_secret_key": "***" if self.langfuse_secret_key is not None else None,
             "langfuse_host": redact_url_password(self.langfuse_host),
             "langfuse_timeout_seconds": self.langfuse_timeout_seconds,
+            "langfuse_sample_rate": self.langfuse_sample_rate,
             "log_json": self.log_json,
             "feedback_binding_ttl_seconds": self.feedback_binding_ttl_seconds,
             "feedback_key_prefix": self.feedback_key_prefix,
@@ -747,4 +859,5 @@ class AppSettings(BaseSettings):
             ),
             "distributed_lock_key_prefix": self.distributed_lock_key_prefix,
             "scoring": self.scoring.model_dump(),
+            "scoring_fingerprint": self.scoring_fingerprint,
         }
