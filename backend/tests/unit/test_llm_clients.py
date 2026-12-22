@@ -343,18 +343,18 @@ def test_create_llm_client_modes() -> None:
         )
     )
     assert isinstance(auto_both, ModelRouterLLMClient)
-    assert isinstance(auto_both.primary, GeminiLLMClient)
-    assert isinstance(auto_both.fallback, OpenAICompatibleLLMClient)
+    assert isinstance(auto_both.primary, OpenAICompatibleLLMClient)
+    assert isinstance(auto_both.fallback, GeminiLLMClient)
 
     auto_fallback_only = create_llm_client(
         AppSettings(
             _env_file=None,
             llm_mode="auto",
-            groq_api_key=SecretStr("groq-only-key"),
+            gemini_api_key=SecretStr("gem-only-key"),
         )
     )
     assert isinstance(auto_fallback_only, ModelRouterLLMClient)
-    assert isinstance(auto_fallback_only.primary, OpenAICompatibleLLMClient)
+    assert isinstance(auto_fallback_only.primary, GeminiLLMClient)
     assert auto_fallback_only.fallback is None
 
     live_client = create_llm_client(
@@ -650,10 +650,10 @@ async def test_llm_zero_retries_circuit_breaker_and_deadline_failover() -> None:
         circuit_breakers=registry,
     )
     assert isinstance(routed, ModelRouterLLMClient)
-    assert isinstance(routed.primary, GeminiLLMClient)
-    assert isinstance(routed.fallback, OpenAICompatibleLLMClient)
-    assert routed.primary._circuit_breaker is registry.get("gemini")
-    assert routed.fallback._circuit_breaker is registry.get("groq")
+    assert isinstance(routed.primary, OpenAICompatibleLLMClient)
+    assert isinstance(routed.fallback, GeminiLLMClient)
+    assert routed.primary._circuit_breaker is registry.get("groq")
+    assert routed.fallback._circuit_breaker is registry.get("gemini")
 
 
 async def test_cached_input_tokens_parsed_clamped_and_preserved_on_fallback() -> None:

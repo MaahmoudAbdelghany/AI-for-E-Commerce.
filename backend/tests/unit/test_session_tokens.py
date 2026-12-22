@@ -161,6 +161,11 @@ def test_app_settings_session_secret_redaction_and_production_rules(
     prod_settings = AppSettings(
         _env_file=None,
         app_env="production",
+        catalog_mode="serper",
+        llm_mode="live",
+        observability_mode="noop",
+        serper_api_key=SecretStr("prod-serper-api-key-0123456789"),
+        groq_api_key=SecretStr("gsk_prod_groq_api_key_0123456789"),
         session_signing_secret=SecretStr(raw_prod_secret),
         database_url="postgresql+asyncpg://commerce:pass@db.internal:5432/commerce_ai",
         redis_url="redis://:pass@redis.internal:6379/0",

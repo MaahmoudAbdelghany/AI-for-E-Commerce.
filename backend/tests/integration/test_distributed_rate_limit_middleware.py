@@ -422,7 +422,7 @@ async def test_health_response_schema_invariance() -> None:
             assert set(raw_json.keys()) == expected_keys
             health = HealthResponse.model_validate(raw_json)
             assert health.status == "ok"
-            assert health.version == "0.1.0"
+            assert health.version == "0.1.0-rc3"
     finally:
         await shared_redis.aclose()
         _restore_logging_handlers()

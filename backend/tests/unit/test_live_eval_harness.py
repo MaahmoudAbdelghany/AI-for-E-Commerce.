@@ -415,12 +415,12 @@ async def test_t1_18_two_pass_live_runner_and_scrubbed_reports(tmp_path: Path) -
         catalog_provider_override=_StubLiveCatalogProvider(inject_accessory=True),
         scenarios=(scenario,),
         llm_client_factories={
-            "gemini": lambda _s: _StubScriptedLiveLLM("gemini", "gemini-2.5-flash"),
-            "groq": lambda _s: _StubScriptedLiveLLM("groq", "llama-3.3-70b-versatile"),
+            "groq": lambda _s: _StubScriptedLiveLLM("groq", "openai/gpt-oss-20b"),
+            "gemini": lambda _s: _StubScriptedLiveLLM("gemini", "gemini-2.5-flash-lite"),
         },
     )
 
-    assert [p.provider for p in report.passes] == ["gemini", "groq"]
+    assert [p.provider for p in report.passes] == ["groq", "gemini"]
     assert report.skipped_passes == ()
     assert report.selected_cases == 1
     assert report.prompt_version == PROMPT_VERSION
@@ -540,21 +540,20 @@ async def test_t3_10_live_eval_catches_hallucinations_aborts_on_cost_cap_and_ski
     assert summary_cap.aborted_by_cost_cap is True
     assert summary_cap.total_cases < 4
 
-    # 3. Missing Groq key records skipped_passes=('groq',) and FAILS live gate unless opted out
-    settings_partial = AppSettings(
-        _env_file=None, gemini_api_key=SecretStr("AIzaSyOnlyGeminiKey123456")
-    )
+    # 3. Missing Gemini fallback key records skipped_passes=('gemini',) and FAILS live gate
+    #    unless opted out explicitly.
+    settings_partial = AppSettings(_env_file=None, groq_api_key=SecretStr("gsk_OnlyGroqKey123456"))
     report_partial = await run_live_eval_suite(
         settings_partial,
         max_cases=2,
         catalog_provider_override=_StubLiveCatalogProvider(),
         scenarios=(scenario,),
         llm_client_factories={
-            "gemini": lambda _s: _StubScriptedLiveLLM("gemini", "gemini-2.5-flash"),
+            "groq": lambda _s: _StubScriptedLiveLLM("groq", "openai/gpt-oss-20b"),
         },
     )
-    assert [p.provider for p in report_partial.passes] == ["gemini"]
-    assert report_partial.skipped_passes == ("groq",)
+    assert [p.provider for p in report_partial.passes] == ["groq"]
+    assert report_partial.skipped_passes == ("gemini",)
     with pytest.raises(AssertionError, match="skipped_passes"):
         assert_live_eval_report_passes(report_partial)
     assert_live_eval_report_passes(report_partial, allow_missing_fallback=True)
@@ -970,7 +969,7 @@ async def test_negative_control_e_garbage_empty_overbudget_wrong_store_and_all_f
 
 @pytest.mark.asyncio
 async def test_prod_parity_explain_mode_l2_cache_deadline_and_fallback_timeout() -> None:
-    """F-39 prod parity: explain_mode, L2 response_cache, 3.0s DeadlineBudget, 0.8s fallback."""
+    """F-39 prod parity: explain_mode, L2 response_cache, 3.0s DeadlineBudget, 0.75s fallback."""
     s1 = _make_basic_search_scenario("eval-parity-1")
     s2 = _make_basic_search_scenario("eval-parity-2")
 
@@ -1018,7 +1017,7 @@ async def test_prod_parity_explain_mode_l2_cache_deadline_and_fallback_timeout()
     assert summary_auto.max_llm_calls_per_turn == 2
     assert catalog_l2_off.call_count == 2
 
-    # 3. Fallback pass (Groq) receives llm_fallback_timeout_seconds (0.8s), primary gets 1.2s.
+    # 3. Primary pass (Groq) receives llm_timeout_seconds (0.85s), fallback (Gemini) gets 0.75s.
     captured_settings: dict[str, AppSettings] = {}
     settings = AppSettings(
         _env_file=None,
@@ -1039,13 +1038,13 @@ async def test_prod_parity_explain_mode_l2_cache_deadline_and_fallback_timeout()
         catalog_provider_override=_StubLiveCatalogProvider(),
         scenarios=(s1,),
         llm_client_factories={
-            "gemini": _capture("gemini", "gemini-2.5-flash"),
-            "groq": _capture("groq", "llama-3.3-70b-versatile"),
+            "groq": _capture("groq", "openai/gpt-oss-20b"),
+            "gemini": _capture("gemini", "gemini-2.5-flash-lite"),
         },
     )
     assert_live_eval_report_passes(report)
-    assert captured_settings["gemini"].llm_timeout_seconds == pytest.approx(1.2)
-    assert captured_settings["groq"].llm_timeout_seconds == pytest.approx(0.8)
+    assert captured_settings["groq"].llm_timeout_seconds == pytest.approx(0.85)
+    assert captured_settings["gemini"].llm_timeout_seconds == pytest.approx(0.75)
     assert captured_settings["gemini"].explain_mode == "template"
     assert captured_settings["groq"].explain_mode == "template"
     assert captured_settings["gemini"].request_deadline_seconds == pytest.approx(3.0)
@@ -1109,14 +1108,14 @@ async def test_live_eval_unit_cost_gate_and_strict_missing_fallback_rejection(
         lambda: AppSettings(
             _env_file=None,
             serper_api_key=SecretStr("serper-dummy-key"),
-            gemini_api_key=SecretStr("AIzaSyDummyGeminiKey12345"),
-            groq_api_key=None,
+            groq_api_key=SecretStr("gsk_DummyGroqKey12345"),
+            gemini_api_key=None,
         ),
     )
-    with pytest.raises(pytest.fail.Exception, match="GROQ_API_KEY"):
+    with pytest.raises(pytest.fail.Exception, match="GEMINI_API_KEY"):
         await live_evals_module.test_live_golden_eval_subset()
 
-    # 3. Explicit LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 allows Gemini-only pass cleanly.
+    # 3. Explicit LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 allows primary Groq-only pass cleanly.
     monkeypatch.setenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK", "1")
 
     async def _fake_suite(
@@ -1132,7 +1131,7 @@ async def test_live_eval_unit_cost_gate_and_strict_missing_fallback_rejection(
             catalog_provider_override=_StubLiveCatalogProvider(),
             scenarios=(scenario,),
             llm_client_factories={
-                "gemini": lambda _s: _StubScriptedLiveLLM("gemini", "gemini-2.5-flash"),
+                "groq": lambda _s: _StubScriptedLiveLLM("groq", "openai/gpt-oss-20b"),
             },
         )
 
@@ -1323,12 +1322,15 @@ async def test_f101_two_credit_serper_plus_llm_fails_unit_cost_gate() -> None:
             ),
         },
     )
-    assert report_2cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.002475")
-    assert report_2cr.passes[0].total_cost_usd == Decimal("0.002475")
+    assert [p.provider for p in report_2cr.passes] == ["groq", "gemini"]
+    assert report_2cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.0023977")
+    assert report_2cr.passes[0].total_cost_usd == Decimal("0.0023977")
+    assert report_2cr.passes[1].summary.avg_uncached_unit_cost_usd == Decimal("0.002475")
+    assert report_2cr.passes[1].total_cost_usd == Decimal("0.002475")
     with pytest.raises(AssertionError, match=r"avg_uncached_unit_cost_usd=\$0\.002475"):
         assert_live_eval_report_passes(report_2cr)
 
-    # 2. Control: 1-credit Serper ($0.0010) + same LLM ($0.000475) = $0.001475 passes <= $0.002.
+    # 2. Control: 1-credit Serper ($0.0010) + same LLM passes <= $0.002 on both passes.
     report_1cr = await run_live_eval_suite(
         settings,
         max_cases=1,
@@ -1344,7 +1346,8 @@ async def test_f101_two_credit_serper_plus_llm_fails_unit_cost_gate() -> None:
             ),
         },
     )
-    assert report_1cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.001475")
+    assert report_1cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.0013977")
+    assert report_1cr.passes[1].summary.avg_uncached_unit_cost_usd == Decimal("0.001475")
     assert_live_eval_report_passes(report_1cr)
 
     # 3. Failed Serper call carrying billable_credits=2 is counted in cumulative & uncached cost.
