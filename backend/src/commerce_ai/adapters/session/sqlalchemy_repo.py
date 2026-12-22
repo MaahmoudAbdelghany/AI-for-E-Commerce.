@@ -135,6 +135,7 @@ class SQLAlchemySessionRepository:
         self._clock: Callable[[], float] = wall_clock if wall_clock is not None else time.time
         self._cleanup_interval_seconds = max(0.0, cleanup_interval_seconds)
         self._last_cleanup_epoch: float | None = None
+        self._cleanup_in_flight: bool = False
         self._settings = settings
 
         try:
@@ -159,7 +160,7 @@ class SQLAlchemySessionRepository:
         if is_sqlite:
             connect_args = {"timeout": 3.0}
         elif parsed_url.drivername == "postgresql+asyncpg":
-            connect_args = {"timeout": 2.0, "command_timeout": 5.0}
+            connect_args = {"timeout": 2.0, "command_timeout": 1.5}
 
         try:
             if is_memory_sqlite:
@@ -169,11 +170,22 @@ class SQLAlchemySessionRepository:
                     poolclass=StaticPool,
                     connect_args=connect_args,
                 )
+            elif is_sqlite:
+                self._engine = create_async_engine(
+                    database_url,
+                    echo=echo,
+                    pool_pre_ping=True,
+                    connect_args=connect_args,
+                )
             else:
                 self._engine = create_async_engine(
                     database_url,
                     echo=echo,
                     pool_pre_ping=True,
+                    pool_size=5,
+                    max_overflow=5,
+                    pool_timeout=1.5,
+                    pool_recycle=1800,
                     connect_args=connect_args,
                 )
         except (SQLAlchemyError, ValueError, OSError, ImportError) as exc:
@@ -302,10 +314,7 @@ class SQLAlchemySessionRepository:
             "expires_at_epoch": expires_at,
             "updated_at_epoch": now,
         }
-        should_cleanup = (
-            self._last_cleanup_epoch is None
-            or (now - self._last_cleanup_epoch) >= self._cleanup_interval_seconds
-        )
+        should_cleanup = self._claim_cleanup_slot(now)
 
         try:
             async with self._maybe_memory_lock(), self._session_factory() as session:
@@ -348,6 +357,21 @@ class SQLAlchemySessionRepository:
             ) from exc
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError) as exc:
             raise self._wrap_error("save_session", exc, session_id=state.session_id) from exc
+        finally:
+            if should_cleanup:
+                self._cleanup_in_flight = False
+
+    def _claim_cleanup_slot(self, now: float) -> bool:
+        """Atomically claim the single-flight cleanup DELETE slot when due."""
+        if self._cleanup_in_flight:
+            return False
+        if (
+            self._last_cleanup_epoch is not None
+            and (now - self._last_cleanup_epoch) < self._cleanup_interval_seconds
+        ):
+            return False
+        self._cleanup_in_flight = True
+        return True
 
     async def delete_session(self, session_id: str) -> None:
         """Idempotently delete a persisted session row if it exists."""

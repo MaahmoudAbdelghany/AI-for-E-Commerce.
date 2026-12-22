@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from typing import Literal
 
 BreakerState = Literal["closed", "open", "half_open"]
 
 _DEFAULT_PROVIDERS: tuple[str, ...] = ("gemini", "groq", "serper")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BreakerLease:
+    """Immutable generation- and probe-scoped lease granted by CircuitBreaker."""
+
+    allowed: bool
+    generation: int
+    is_probe: bool = False
+    probe_token: int | None = None
+
+    def __bool__(self) -> bool:
+        return self.allowed
 
 
 class DeadlineBudget:
@@ -138,8 +154,11 @@ class CircuitBreaker:
 
         self._lock = threading.Lock()
         self._state: BreakerState = "closed"
+        self._generation: int = 0
         self._opened_at: float = 0.0
         self._probe_in_flight: bool = False
+        self._active_probe_token: int | None = None
+        self._next_probe_token: int = 0
         self._consecutive_failures: int = 0
         self._samples: deque[tuple[float, bool]] = deque()
 
@@ -148,77 +167,225 @@ class CircuitBreaker:
         """Return normalized provider name guarded by this breaker."""
         return self._name
 
+    @property
+    def generation(self) -> int:
+        """Return current monotonic transition generation/epoch counter."""
+        with self._lock:
+            return self._generation
+
+    def _emit_transition_log(
+        self,
+        from_state: BreakerState,
+        to_state: BreakerState,
+        *,
+        generation: int,
+        reason: str,
+    ) -> None:
+        log_fn = logger.warning if to_state == "open" else logger.info
+        log_fn(
+            "circuit_breaker_transition",
+            extra={
+                "provider": self._name,
+                "from_state": from_state,
+                "to_state": to_state,
+                "generation": generation,
+                "reason": reason,
+            },
+        )
+
     def _prune_window(self, now: float) -> None:
         cutoff = now - self._window_seconds
         while self._samples and self._samples[0][0] <= cutoff:
             self._samples.popleft()
 
-    def allow_request(self) -> bool:
-        """Return True if a call may proceed (and claim single half-open probe when due)."""
+    def acquire_lease(self) -> BreakerLease:
+        """Return a generation- and probe-scoped BreakerLease for one upstream call."""
+        transition: tuple[BreakerState, BreakerState, int, str] | None = None
         with self._lock:
             if self._state == "closed":
-                return True
+                return BreakerLease(
+                    allowed=True,
+                    generation=self._generation,
+                    is_probe=False,
+                    probe_token=None,
+                )
             if self._state == "open":
                 now = self._clock()
                 if now - self._opened_at >= self._open_seconds:
+                    prev_state = self._state
                     self._state = "half_open"
+                    self._generation += 1
+                    self._next_probe_token += 1
                     self._probe_in_flight = True
-                    return True
+                    self._active_probe_token = self._next_probe_token
+                    transition = (
+                        prev_state,
+                        "half_open",
+                        self._generation,
+                        "cooldown_elapsed",
+                    )
+                    lease = BreakerLease(
+                        allowed=True,
+                        generation=self._generation,
+                        is_probe=True,
+                        probe_token=self._active_probe_token,
+                    )
+                else:
+                    return BreakerLease(
+                        allowed=False,
+                        generation=self._generation,
+                        is_probe=False,
+                        probe_token=None,
+                    )
+            else:
+                # half_open: allow strictly one concurrent probe
+                if self._probe_in_flight:
+                    return BreakerLease(
+                        allowed=False,
+                        generation=self._generation,
+                        is_probe=False,
+                        probe_token=None,
+                    )
+                self._next_probe_token += 1
+                self._probe_in_flight = True
+                self._active_probe_token = self._next_probe_token
+                return BreakerLease(
+                    allowed=True,
+                    generation=self._generation,
+                    is_probe=True,
+                    probe_token=self._active_probe_token,
+                )
+
+        if transition is not None:
+            self._emit_transition_log(
+                transition[0],
+                transition[1],
+                generation=transition[2],
+                reason=transition[3],
+            )
+        return lease
+
+    def allow_request(self) -> bool:
+        """Return True if a call may proceed (and claim single half-open probe when due)."""
+        return self.acquire_lease().allowed
+
+    def release_probe(self, lease: BreakerLease | None = None) -> bool:
+        """Release an uncompleted half-open probe slot owned by this caller."""
+        with self._lock:
+            if self._state != "half_open" or not self._probe_in_flight:
                 return False
-            # half_open: allow strictly one concurrent probe
-            if self._probe_in_flight:
+            if lease is not None and (
+                not lease.allowed
+                or not lease.is_probe
+                or lease.generation != self._generation
+                or lease.probe_token is None
+                or lease.probe_token != self._active_probe_token
+            ):
                 return False
-            self._probe_in_flight = True
+            self._probe_in_flight = False
+            self._active_probe_token = None
             return True
 
-    def release_probe(self) -> None:
-        """Release an uncompleted half-open probe slot (e.g. on cancellation)."""
+    def record_success(self, lease: BreakerLease | None = None) -> None:
+        """Record a successful upstream call, ignoring stale leases and open states."""
+        transition: tuple[BreakerState, BreakerState, int, str] | None = None
         with self._lock:
-            if self._state == "half_open":
-                self._probe_in_flight = False
+            if lease is not None:
+                if not lease.allowed or lease.generation != self._generation:
+                    return
+                if self._state == "half_open" and (
+                    not lease.is_probe
+                    or lease.probe_token is None
+                    or lease.probe_token != self._active_probe_token
+                ):
+                    return
 
-    def record_success(self) -> None:
-        """Record a successful upstream call, closing half-open probes cleanly."""
-        with self._lock:
+            if self._state == "open":
+                # Stale pre-open successes must NEVER flip open -> closed.
+                return
+
             now = self._clock()
             self._consecutive_failures = 0
-            self._probe_in_flight = False
-            if self._state in {"half_open", "open"}:
+            if self._state == "half_open":
+                prev_state = self._state
                 self._state = "closed"
+                self._generation += 1
+                self._probe_in_flight = False
+                self._active_probe_token = None
                 self._samples.clear()
+                self._samples.append((now, True))
+                transition = (prev_state, "closed", self._generation, "probe_succeeded")
             else:
                 self._prune_window(now)
-            self._samples.append((now, True))
+                self._samples.append((now, True))
 
-    def record_failure(self) -> None:
-        """Record a failed upstream call, tripping open when threshold or probe fails."""
+        if transition is not None:
+            self._emit_transition_log(
+                transition[0],
+                transition[1],
+                generation=transition[2],
+                reason=transition[3],
+            )
+
+    def record_failure(self, lease: BreakerLease | None = None) -> None:
+        """Record a failed upstream call without extending open cooldown on stale failures."""
+        transition: tuple[BreakerState, BreakerState, int, str] | None = None
         with self._lock:
+            if lease is not None:
+                if not lease.allowed or lease.generation != self._generation:
+                    return
+                if self._state == "half_open" and (
+                    not lease.is_probe
+                    or lease.probe_token is None
+                    or lease.probe_token != self._active_probe_token
+                ):
+                    return
+
+            if self._state == "open":
+                # Late/stale failures while already open must NOT reset or extend opened_at.
+                return
+
             now = self._clock()
+            prev_state: BreakerState = self._state
             if self._state == "half_open":
                 self._state = "open"
+                self._generation += 1
                 self._opened_at = now
                 self._probe_in_flight = False
+                self._active_probe_token = None
                 self._consecutive_failures = 0
                 self._samples.clear()
-                return
-            if self._state == "open":
-                self._opened_at = now
-                self._probe_in_flight = False
-                return
+                transition = (prev_state, "open", self._generation, "probe_failed")
+            else:
+                self._consecutive_failures += 1
+                self._prune_window(now)
+                self._samples.append((now, False))
+                sample_count = len(self._samples)
+                failure_count = sum(1 for _, ok in self._samples if not ok)
+                error_rate = failure_count / sample_count if sample_count > 0 else 0.0
 
-            self._consecutive_failures += 1
-            self._prune_window(now)
-            self._samples.append((now, False))
-            sample_count = len(self._samples)
-            failure_count = sum(1 for _, ok in self._samples if not ok)
-            error_rate = failure_count / sample_count if sample_count > 0 else 0.0
+                consecutive_tripped = self._consecutive_failures >= self._consecutive_threshold
+                rate_tripped = (
+                    sample_count >= self._min_samples and error_rate >= self._error_rate_threshold
+                )
+                if consecutive_tripped or rate_tripped:
+                    self._state = "open"
+                    self._generation += 1
+                    self._opened_at = now
+                    self._probe_in_flight = False
+                    self._active_probe_token = None
+                    reason = (
+                        "consecutive_failures" if consecutive_tripped else "error_rate_threshold"
+                    )
+                    transition = (prev_state, "open", self._generation, reason)
 
-            if self._consecutive_failures >= self._consecutive_threshold or (
-                sample_count >= self._min_samples and error_rate >= self._error_rate_threshold
-            ):
-                self._state = "open"
-                self._opened_at = now
-                self._probe_in_flight = False
+        if transition is not None:
+            self._emit_transition_log(
+                transition[0],
+                transition[1],
+                generation=transition[2],
+                reason=transition[3],
+            )
 
     def snapshot(self) -> BreakerState:
         """Return current circuit breaker state without mutating transitions."""

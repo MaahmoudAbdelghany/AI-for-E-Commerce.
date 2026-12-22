@@ -7,12 +7,27 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
-from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
+from commerce_ai.adapters.llm._resilience import (
+    NonCircuitBreakingLLMError,
+    execute_bounded_llm_call,
+    validate_json_response_content,
+)
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMCallUsage, LLMRequest, LLMResponse
 from commerce_ai.domain.resilience import CircuitBreaker
 
 GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_GEMINI_SAFETY_FINISH_REASONS = frozenset(
+    {
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "LANGUAGE",
+    }
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +192,12 @@ class GeminiLLMClient:
                 retriable = response.status_code == 429 or 500 <= response.status_code < 600
                 reason = self._redact(f"Gemini API returned HTTP {response.status_code}")
                 logger.warning("%s (retriable=%s)", reason, retriable)
+                if 400 <= response.status_code < 500 and response.status_code not in {408, 429}:
+                    raise NonCircuitBreakingLLMError(
+                        provider="gemini",
+                        retriable=False,
+                        reason=reason,
+                    )
                 raise LLMProviderError(provider="gemini", retriable=retriable, reason=reason)
 
             try:
@@ -235,12 +256,30 @@ class GeminiLLMClient:
                 else None
             )
 
+            prompt_feedback = body.get("promptFeedback")
+            has_block_reason = isinstance(prompt_feedback, dict) and bool(
+                prompt_feedback.get("blockReason")
+            )
             candidates = body.get("candidates")
+            if isinstance(candidates, list) and not candidates:
+                raise NonCircuitBreakingLLMError(
+                    provider="gemini",
+                    retriable=False,
+                    reason="Gemini API response returned empty 'candidates' list",
+                    usage=error_usage,
+                )
             if (
                 not isinstance(candidates, list)
                 or not candidates
                 or not isinstance(candidates[0], dict)
             ):
+                if has_block_reason:
+                    raise NonCircuitBreakingLLMError(
+                        provider="gemini",
+                        retriable=False,
+                        reason="Gemini API blocked prompt via promptFeedback",
+                        usage=error_usage,
+                    )
                 raise LLMProviderError(
                     provider="gemini",
                     retriable=False,
@@ -248,9 +287,22 @@ class GeminiLLMClient:
                     usage=error_usage,
                 )
 
+            finish_reason = candidates[0].get("finishReason")
+            is_safety_finish = (
+                isinstance(finish_reason, str)
+                and finish_reason.strip().upper() in _GEMINI_SAFETY_FINISH_REASONS
+            )
+
             content_obj = candidates[0].get("content")
             parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
             if not isinstance(parts, list):
+                if is_safety_finish:
+                    raise NonCircuitBreakingLLMError(
+                        provider="gemini",
+                        retriable=False,
+                        reason=f"Gemini API candidate blocked (finishReason={finish_reason})",
+                        usage=error_usage,
+                    )
                 raise LLMProviderError(
                     provider="gemini",
                     retriable=False,
@@ -267,10 +319,27 @@ class GeminiLLMClient:
             ]
             combined_text = "".join(text_segments)
             if not combined_text.strip():
+                if is_safety_finish:
+                    raise NonCircuitBreakingLLMError(
+                        provider="gemini",
+                        retriable=False,
+                        reason=f"Gemini API returned empty text (finishReason={finish_reason})",
+                        usage=error_usage,
+                    )
                 raise LLMProviderError(
                     provider="gemini",
                     retriable=False,
                     reason="Gemini API returned empty text content",
+                    usage=error_usage,
+                )
+
+            if request.json_mode or request.json_schema is not None:
+                validate_json_response_content(
+                    combined_text,
+                    provider="gemini",
+                    json_mode=request.json_mode,
+                    json_schema=request.json_schema,
+                    task_name=request.task_name,
                     usage=error_usage,
                 )
 
@@ -292,4 +361,6 @@ class GeminiLLMClient:
             circuit_breaker=self._circuit_breaker,
             call_fn=_send,
             operation=request.task_name,
+            json_mode=request.json_mode,
+            json_schema=request.json_schema,
         )

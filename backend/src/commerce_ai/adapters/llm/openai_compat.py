@@ -7,7 +7,11 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
-from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
+from commerce_ai.adapters.llm._resilience import (
+    NonCircuitBreakingLLMError,
+    execute_bounded_llm_call,
+    validate_json_response_content,
+)
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMCallUsage, LLMRequest, LLMResponse
 from commerce_ai.domain.resilience import CircuitBreaker
@@ -238,6 +242,12 @@ class OpenAICompatibleLLMClient:
                 retriable = response.status_code == 429 or 500 <= response.status_code < 600
                 reason = self._redact(f"{self._provider} API returned HTTP {response.status_code}")
                 logger.warning("%s (retriable=%s)", reason, retriable)
+                if 400 <= response.status_code < 500 and response.status_code not in {408, 429}:
+                    raise NonCircuitBreakingLLMError(
+                        provider=self._provider,
+                        retriable=False,
+                        reason=reason,
+                    )
                 raise LLMProviderError(
                     provider=self._provider,
                     retriable=retriable,
@@ -317,13 +327,36 @@ class OpenAICompatibleLLMClient:
                     usage=error_usage,
                 )
 
+            finish_reason = choices[0].get("finish_reason")
+            is_content_filter = (
+                isinstance(finish_reason, str) and finish_reason.strip().lower() == "content_filter"
+            )
             message_obj = choices[0].get("message")
             raw_content = message_obj.get("content") if isinstance(message_obj, dict) else None
             if not isinstance(raw_content, str) or not raw_content.strip():
+                if is_content_filter:
+                    raise NonCircuitBreakingLLMError(
+                        provider=self._provider,
+                        retriable=False,
+                        reason=(
+                            f"{self._provider} API blocked content (finish_reason=content_filter)"
+                        ),
+                        usage=error_usage,
+                    )
                 raise LLMProviderError(
                     provider=self._provider,
                     retriable=False,
                     reason=f"{self._provider} API response missing text message content",
+                    usage=error_usage,
+                )
+
+            if request.json_mode or request.json_schema is not None:
+                validate_json_response_content(
+                    raw_content,
+                    provider=self._provider,
+                    json_mode=request.json_mode,
+                    json_schema=request.json_schema,
+                    task_name=request.task_name,
                     usage=error_usage,
                 )
 
@@ -345,4 +378,6 @@ class OpenAICompatibleLLMClient:
             circuit_breaker=self._circuit_breaker,
             call_fn=_send,
             operation=request.task_name,
+            json_mode=request.json_mode,
+            json_schema=request.json_schema,
         )

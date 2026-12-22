@@ -1,10 +1,12 @@
 """Session repository factory providing automatic InMemorySessionStore degradation."""
 
+import asyncio
 import inspect
 import logging
+import math
 import time
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import Awaitable, Callable
+from typing import Literal, TypeVar
 
 from pydantic import SecretStr
 
@@ -18,10 +20,12 @@ from commerce_ai.adapters.session.sqlalchemy_repo import (
 from commerce_ai.config.settings import AppSettings, redact_url_password
 from commerce_ai.domain.errors import SessionStoreError
 from commerce_ai.domain.models import SessionState
+from commerce_ai.domain.resilience import get_current_deadline_budget
 
 logger = logging.getLogger(__name__)
 
 SessionBackendName = Literal["sqlite", "postgresql", "memory"]
+_T = TypeVar("_T")
 
 
 def _detect_backend_name(database_url: str) -> SessionBackendName | None:
@@ -46,8 +50,14 @@ class ResilientSessionRepository:
         secret_password: SecretStr | None = None,
         raw_url: str | None = None,
         recovery_cooldown_seconds: float = 30.0,
+        operation_timeout_seconds: float = 0.25,
+        init_timeout_seconds: float = 2.0,
         clock: Callable[[], float] | None = None,
     ) -> None:
+        if not math.isfinite(operation_timeout_seconds) or operation_timeout_seconds <= 0.0:
+            raise ValueError("operation_timeout_seconds must be finite and positive")
+        if not math.isfinite(init_timeout_seconds) or init_timeout_seconds <= 0.0:
+            raise ValueError("init_timeout_seconds must be finite and positive")
         self._primary = primary
         self._fallback = fallback
         self._primary_backend: SessionBackendName = primary_backend
@@ -55,9 +65,13 @@ class ResilientSessionRepository:
         self._secret_password = secret_password
         self._raw_url = raw_url
         self._recovery_cooldown_seconds = max(0.0, recovery_cooldown_seconds)
+        self._operation_timeout_seconds = float(operation_timeout_seconds)
+        self._init_timeout_seconds = float(init_timeout_seconds)
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
         self._degraded_at: float | None = None
         self._is_degraded = primary is None
+        self._probe_in_flight: bool = False
+        self._needs_primary_init: bool = False
         self._backend_name: SessionBackendName = "memory" if primary is None else primary_backend
 
     @property
@@ -71,24 +85,56 @@ class ResilientSessionRepository:
         return self._is_degraded
 
     def _sanitize_exception(self, exc: Exception) -> str:
+        raw = str(exc) or type(exc).__name__
         return sanitize_db_text(
-            str(exc),
+            raw,
             self._secret_password,
             raw_url=self._raw_url,
         )
 
-    def _degrade(self, operation: str, exc: Exception) -> None:
+    def _degrade(self, operation: str, exc: Exception, *, is_probe: bool = False) -> None:
         safe_reason = self._sanitize_exception(exc)
-        if not self._is_degraded:
+        was_degraded = self._is_degraded
+        if not was_degraded or is_probe:
             logger.warning(
-                "Session repository degraded to InMemorySessionStore during %s (%s): %s",
-                operation,
-                self._redacted_url,
-                safe_reason,
+                "session_store_degraded",
+                extra={
+                    "adapter": self._primary_backend,
+                    "operation": operation,
+                    "target": self._redacted_url,
+                    "reason": safe_reason,
+                    "fallback_backend": "memory",
+                    "was_degraded": was_degraded,
+                    "is_probe": is_probe,
+                },
             )
         self._is_degraded = True
         self._backend_name = "memory"
         self._degraded_at = self._clock()
+
+    def _resolve_timeout(self, cap_seconds: float) -> float | None:
+        budget = get_current_deadline_budget()
+        if budget is None:
+            return cap_seconds
+        remaining = budget.remaining()
+        if remaining <= 0.0:
+            return None
+        return min(cap_seconds, remaining)
+
+    def _try_acquire_primary_slot(self) -> tuple[bool, bool]:
+        """Return (can_call_primary, is_half_open_probe), enforcing a single recovery probe."""
+        if self._primary is None:
+            return False, False
+        if not self._is_degraded:
+            return True, False
+        if self._degraded_at is None:
+            return False, False
+        if (self._clock() - self._degraded_at) < self._recovery_cooldown_seconds:
+            return False, False
+        if self._probe_in_flight:
+            return False, False
+        self._probe_in_flight = True
+        return True, True
 
     def _should_try_primary(self) -> bool:
         if self._primary is None:
@@ -97,14 +143,18 @@ class ResilientSessionRepository:
             return True
         if self._degraded_at is None:
             return False
+        if self._probe_in_flight:
+            return False
         return (self._clock() - self._degraded_at) >= self._recovery_cooldown_seconds
 
     def _mark_recovered(self) -> None:
         if self._is_degraded:
             logger.info(
-                "Session repository recovered to %s (%s)",
-                self._primary_backend,
-                self._redacted_url,
+                "session_store_recovered",
+                extra={
+                    "adapter": self._primary_backend,
+                    "target": self._redacted_url,
+                },
             )
         self._is_degraded = False
         self._backend_name = self._primary_backend
@@ -122,18 +172,66 @@ class ResilientSessionRepository:
                 self._sanitize_exception(exc),
             )
 
+    async def _execute_primary(
+        self,
+        operation: str,
+        call_fn: Callable[[SQLAlchemySessionRepository], Awaitable[_T]],
+        *,
+        on_data_error_log: str | None = None,
+    ) -> tuple[bool, _T | None]:
+        """Execute a bounded primary operation; return (handled_by_primary, value)."""
+        timeout_seconds = self._resolve_timeout(self._operation_timeout_seconds)
+        if timeout_seconds is None:
+            return False, None
+
+        can_try, is_probe = self._try_acquire_primary_slot()
+        if not can_try or self._primary is None:
+            return False, None
+
+        primary = self._primary
+
+        async def _run_with_lazy_init() -> _T:
+            if self._needs_primary_init:
+                await primary.initialize()
+                self._needs_primary_init = False
+            return await call_fn(primary)
+
+        try:
+            value = await asyncio.wait_for(_run_with_lazy_init(), timeout=timeout_seconds)
+            self._mark_recovered()
+            return True, value
+        except SessionDataError as exc:
+            if on_data_error_log is not None:
+                logger.warning(
+                    on_data_error_log,
+                    self._redacted_url,
+                    self._sanitize_exception(exc),
+                )
+            return False, None
+        except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
+            self._degrade(operation, exc, is_probe=is_probe)
+            return False, None
+        finally:
+            if is_probe:
+                self._probe_in_flight = False
+
     async def initialize(self) -> None:
-        """Initialize primary SQL storage, permanently degrading cleanly on startup failure."""
-        if self._is_degraded or self._primary is None:
-            await self._fallback.initialize()
+        """Initialize primary SQL storage, keeping primary available for cooldown recovery."""
+        await self._fallback.initialize()
+        if self._primary is None:
+            return
+        timeout_seconds = self._resolve_timeout(self._init_timeout_seconds)
+        if timeout_seconds is None:
+            self._needs_primary_init = True
+            self._degrade("initialize", TimeoutError("request deadline budget exhausted"))
             return
         try:
-            await self._primary.initialize()
+            await asyncio.wait_for(self._primary.initialize(), timeout=timeout_seconds)
+            self._needs_primary_init = False
+            self._mark_recovered()
         except (SessionStoreError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+            self._needs_primary_init = True
             self._degrade("initialize", exc)
-            await self._close_primary_safely()
-            self._primary = None
-            await self._fallback.initialize()
 
     async def close(self) -> None:
         """Close both primary and fallback session stores safely."""
@@ -141,71 +239,50 @@ class ResilientSessionRepository:
         await self._fallback.close()
 
     async def get_session(self, session_id: str) -> SessionState | None:
-        """Fetch session from primary store or fall back to memory on DB failure."""
+        """Fetch session from primary store or fall back to memory on DB failure/timeout."""
         was_degraded = self._is_degraded
-        if self._should_try_primary() and self._primary is not None:
-            try:
-                result = await self._primary.get_session(session_id)
-                self._mark_recovered()
-                if result is not None or not was_degraded:
-                    return result
-            except SessionDataError as exc:
-                logger.warning(
-                    "Ignoring corrupt primary session record (%s): %s",
-                    self._redacted_url,
-                    self._sanitize_exception(exc),
-                )
-                return await self._fallback.get_session(session_id)
-            except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
-                self._degrade("get_session", exc)
+        handled, result = await self._execute_primary(
+            "get_session",
+            lambda primary: primary.get_session(session_id),
+            on_data_error_log="Ignoring corrupt primary session record (%s): %s",
+        )
+        if handled and (result is not None or not was_degraded):
+            return result
         return await self._fallback.get_session(session_id)
 
     async def save_session(self, state: SessionState, ttl_seconds: int = 86400) -> None:
-        """Persist session to primary store or fall back to memory on DB failure."""
-        if self._should_try_primary() and self._primary is not None:
-            try:
-                await self._primary.save_session(state, ttl_seconds=ttl_seconds)
-                self._mark_recovered()
-                return
-            except SessionDataError as exc:
-                logger.warning(
-                    "Primary session save rejected invalid row (%s): %s",
-                    self._redacted_url,
-                    self._sanitize_exception(exc),
-                )
-            except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
-                self._degrade("save_session", exc)
+        """Persist session to primary store or fall back to memory on DB failure/timeout."""
+        handled, _ = await self._execute_primary(
+            "save_session",
+            lambda primary: primary.save_session(state, ttl_seconds=ttl_seconds),
+            on_data_error_log="Primary session save rejected invalid row (%s): %s",
+        )
+        if handled:
+            return
         await self._fallback.save_session(state, ttl_seconds=ttl_seconds)
 
     async def delete_session(self, session_id: str) -> None:
-        """Delete session from primary store or fall back to memory on DB failure."""
+        """Delete session from primary store or fall back to memory on DB failure/timeout."""
         was_degraded = self._is_degraded
-        if self._should_try_primary() and self._primary is not None:
-            try:
-                await self._primary.delete_session(session_id)
-                self._mark_recovered()
-                if was_degraded:
-                    await self._fallback.delete_session(session_id)
-                return
-            except SessionDataError as exc:
-                logger.warning(
-                    "Primary session delete rejected invalid row (%s): %s",
-                    self._redacted_url,
-                    self._sanitize_exception(exc),
-                )
-            except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
-                self._degrade("delete_session", exc)
+        handled, _ = await self._execute_primary(
+            "delete_session",
+            lambda primary: primary.delete_session(session_id),
+            on_data_error_log="Primary session delete rejected invalid row (%s): %s",
+        )
+        if handled:
+            if was_degraded:
+                await self._fallback.delete_session(session_id)
+            return
         await self._fallback.delete_session(session_id)
 
     async def purge_expired_sessions(self) -> int:
         """Forward expired-session purge to primary SQL store when healthy; return deleted count."""
-        if self._should_try_primary() and self._primary is not None:
-            try:
-                deleted = await self._primary.purge_expired_sessions()
-                self._mark_recovered()
-                return deleted
-            except (SessionStoreError, OSError, TimeoutError, RuntimeError) as exc:
-                self._degrade("purge_expired_sessions", exc)
+        handled, deleted = await self._execute_primary(
+            "purge_expired_sessions",
+            lambda primary: primary.purge_expired_sessions(),
+        )
+        if handled and deleted is not None:
+            return deleted
         fallback_purge = getattr(self._fallback, "purge_expired_sessions", None)
         if callable(fallback_purge):
             result = fallback_purge()

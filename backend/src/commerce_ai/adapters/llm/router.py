@@ -4,6 +4,10 @@ import asyncio
 import inspect
 import logging
 
+from commerce_ai.adapters.llm._resilience import (
+    usage_from_response,
+    validate_json_response_content,
+)
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMRequest, LLMResponse
 from commerce_ai.domain.ports import LLMClient
@@ -54,7 +58,17 @@ class ModelRouterLLMClient:
     async def complete(self, request: LLMRequest) -> LLMResponse:
         """Complete using primary, falling back at most once within remaining DeadlineBudget."""
         try:
-            return await self._primary.complete(request)
+            primary_response = await self._primary.complete(request)
+            if request.json_mode or request.json_schema is not None:
+                validate_json_response_content(
+                    primary_response.content,
+                    provider=primary_response.provider,
+                    json_mode=request.json_mode,
+                    json_schema=request.json_schema,
+                    task_name=request.task_name,
+                    usage=usage_from_response(primary_response, task_name=request.task_name),
+                )
+            return primary_response
         except LLMProviderError as exc:
             primary_usages = exc.all_usages()
             if self._fallback is None:
@@ -85,6 +99,18 @@ class ModelRouterLLMClient:
                         self._fallback.complete(request),
                         timeout=fb_timeout + 0.05,
                     )
+                    if request.json_mode or request.json_schema is not None:
+                        validate_json_response_content(
+                            fallback_response.content,
+                            provider=fallback_response.provider,
+                            json_mode=request.json_mode,
+                            json_schema=request.json_schema,
+                            task_name=request.task_name,
+                            usage=usage_from_response(
+                                fallback_response,
+                                task_name=request.task_name,
+                            ),
+                        )
                 except TimeoutError as fb_exc:
                     raise LLMProviderError(
                         provider="fallback",

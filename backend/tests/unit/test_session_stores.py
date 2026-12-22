@@ -509,34 +509,50 @@ async def test_concurrent_same_session_upserts_and_ttl_cleanup(tmp_path: Path) -
 async def test_resilient_session_cooldown_recovery_and_data_error_isolation(
     tmp_path: Path,
 ) -> None:
-    """T4.3 — Startup close, 30s cooldown recovery probe, and SessionDataError non-degradation."""
-    # 1. Startup initialize() failure calls primary.close() and nulls _primary.
-    close_calls = 0
+    """T4.3 / F-51 — Startup init failure preserves primary for cooldown lazy-init recovery."""
+    # 1. Startup initialize() failure degrades cleanly WITHOUT nulling _primary, allowing
+    # lazy re-initialization & recovery after cooldown once DB becomes reachable.
+    init_clock = _FakeClock(initial=1000.0)
+    init_attempts = 0
     broken_primary = SQLAlchemySessionRepository(
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'startup_close.db').as_posix()}",
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'startup_recover.db').as_posix()}",
     )
+    orig_init = broken_primary.initialize
 
-    async def _fail_init() -> None:
-        raise SessionStoreError("startup connection failed")
+    async def _fail_once_init() -> None:
+        nonlocal init_attempts
+        init_attempts += 1
+        if init_attempts == 1:
+            raise SessionStoreError("startup connection failed")
+        await orig_init()
 
-    orig_close = broken_primary.close
-
-    async def _counting_close() -> None:
-        nonlocal close_calls
-        close_calls += 1
-        await orig_close()
-
-    broken_primary.initialize = _fail_init  # type: ignore[method-assign]
-    broken_primary.close = _counting_close  # type: ignore[method-assign]
+    broken_primary.initialize = _fail_once_init  # type: ignore[method-assign]
     startup_repo = ResilientSessionRepository(
         primary=broken_primary,
         fallback=InMemorySessionStore(),
         primary_backend="sqlite",
+        recovery_cooldown_seconds=30.0,
+        clock=init_clock,
     )
     await startup_repo.initialize()
-    assert close_calls == 1
-    assert startup_repo._primary is None
+    assert init_attempts == 1
+    assert startup_repo._primary is broken_primary
     assert startup_repo.is_degraded is True
+    assert startup_repo.backend_name == "memory"
+
+    # During cooldown, primary is not retried.
+    init_clock.advance(10.0)
+    await startup_repo.save_session(_make_session_state("boot-mem"))
+    assert init_attempts == 1
+    assert startup_repo.is_degraded is True
+
+    # After cooldown, lazy initialize() runs and recovers primary seamlessly!
+    init_clock.advance(25.0)
+    await startup_repo.save_session(_make_session_state("boot-recovered"))
+    assert init_attempts == 2
+    assert startup_repo.is_degraded is False
+    assert startup_repo.backend_name == "sqlite"
+    assert await startup_repo.get_session("boot-recovered") is not None
     await startup_repo.close()
 
     # 2. Runtime degradation stays in memory during 30s cooldown, then recovers automatically.
@@ -678,3 +694,161 @@ async def test_resilient_session_repository_forwards_settings_and_purge_expired_
         assert repo.backend_name == "memory"
     finally:
         await repo.close()
+
+
+async def test_f51_pg_pool_sizing_deadline_bound_single_probe_structured_log_and_delete_guard(
+    tmp_path: Path,
+) -> None:
+    """F-51 — PG pool sizing, budget bound, single probe, structured log, single cleanup DELETE."""
+    import io
+    import json
+
+    from sqlalchemy import event
+
+    from commerce_ai.adapters.observability.logging import configure_logging
+    from commerce_ai.domain.resilience import (
+        DeadlineBudget,
+        bind_deadline_budget,
+        reset_deadline_budget,
+    )
+
+    # 1. Non-SQLite PG engine configures explicit safe pool sizing & timeouts.
+    pg_repo = SQLAlchemySessionRepository(
+        database_url="postgresql+asyncpg://user:pass@localhost:5432/commerce_ai"
+    )
+    try:
+        pool = pg_repo._engine.sync_engine.pool
+        assert pool.size() == 5  # type: ignore[attr-defined]
+        assert pool._max_overflow == 5  # type: ignore[attr-defined]
+        assert pool._timeout == 1.5  # type: ignore[attr-defined]
+        assert pool._recycle == 1800  # type: ignore[attr-defined]
+    finally:
+        await pg_repo.close()
+
+    # 2. DeadlineBudget bounds hanging primary & emits structured session_store_degraded warning.
+    clock = _FakeClock(initial=3000.0)
+    base_primary = SQLAlchemySessionRepository(database_url="sqlite+aiosqlite:///:memory:")
+    await base_primary.initialize()
+    fallback = InMemorySessionStore()
+    await fallback.save_session(_make_session_state("s-mem"))
+
+    resilient = ResilientSessionRepository(
+        primary=base_primary,
+        fallback=fallback,
+        primary_backend="postgresql",
+        redacted_url="postgresql+asyncpg://admin:***@db.internal:5432/commerce_ai",
+        recovery_cooldown_seconds=30.0,
+        operation_timeout_seconds=0.25,
+        clock=clock,
+    )
+
+    never_done = asyncio.Event()
+
+    async def _hanging_get(_session_id: str) -> SessionState | None:
+        await never_done.wait()
+        return None
+
+    base_primary.get_session = _hanging_get  # type: ignore[method-assign]
+
+    # Exhausted budget skips primary immediately without degrading primary.
+    exhausted_budget = DeadlineBudget(0.1, clock=clock)
+    clock.advance(0.2)
+    tok_ex = bind_deadline_budget(exhausted_budget)
+    try:
+        loaded_ex = await resilient.get_session("s-mem")
+    finally:
+        reset_deadline_budget(tok_ex)
+    assert loaded_ex is not None
+    assert resilient.is_degraded is False
+
+    # Tight budget (0.01s) bounds hanging primary, degrades to memory, and logs JSON warning.
+    log_stream = io.StringIO()
+    configure_logging(
+        AppSettings(_env_file=None, log_json=True, log_level="WARNING"), stream=log_stream
+    )
+    try:
+        tight_budget = DeadlineBudget(0.01)
+        tok_tight = bind_deadline_budget(tight_budget)
+        try:
+            loaded_fb = await resilient.get_session("s-mem")
+        finally:
+            reset_deadline_budget(tok_tight)
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    assert loaded_fb is not None
+    assert resilient.is_degraded is True
+    assert resilient.backend_name == "memory"
+    parsed_logs = [json.loads(line) for line in log_stream.getvalue().splitlines() if line.strip()]
+    degraded_events = [e for e in parsed_logs if e.get("event") == "session_store_degraded"]
+    assert len(degraded_events) == 1
+    assert degraded_events[0]["adapter"] == "postgresql"
+    assert degraded_events[0]["operation"] == "get_session"
+    assert degraded_events[0]["fallback_backend"] == "memory"
+
+    # 3. Single half-open _probe_in_flight gate prevents 10/10 concurrent recovery herds.
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    probe_calls = 0
+
+    async def _controlled_probe_get(session_id: str) -> SessionState | None:
+        nonlocal probe_calls
+        probe_calls += 1
+        probe_started.set()
+        await release_probe.wait()
+        return _make_session_state(session_id)
+
+    base_primary.get_session = _controlled_probe_get  # type: ignore[method-assign]
+    clock.advance(30.1)
+
+    first_probe = asyncio.create_task(resilient.get_session("s-mem"))
+    await probe_started.wait()
+    peer_tasks = [asyncio.create_task(resilient.get_session("s-mem")) for _ in range(9)]
+    peer_results = await asyncio.gather(*peer_tasks)
+    assert probe_calls == 1  # Strictly 1 half-open probe; 9 peers served from memory!
+    assert all(r is not None for r in peer_results)
+
+    release_probe.set()
+    probe_res = await first_probe
+    assert probe_res is not None
+    assert resilient.is_degraded is False
+    assert resilient.backend_name == "postgresql"
+    await resilient.close()
+
+    # 4. Concurrent saves at cleanup boundary fire strictly 1 DELETE (not N redundant DELETEs).
+    delete_clock = _FakeClock(initial=6000.0)
+    delete_repo = SQLAlchemySessionRepository(
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'single_delete.db').as_posix()}",
+        wall_clock=delete_clock,
+        cleanup_interval_seconds=60.0,
+    )
+    await delete_repo.initialize()
+    try:
+        delete_statements = 0
+
+        @event.listens_for(delete_repo._engine.sync_engine, "before_cursor_execute")
+        def _count_deletes(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _params: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            nonlocal delete_statements
+            if statement.lstrip().upper().startswith("DELETE FROM COMMERCE_SESSIONS"):
+                delete_statements += 1
+
+        await asyncio.gather(
+            *(
+                delete_repo.save_session(_make_session_state(f"conc-{i}"), ttl_seconds=120)
+                for i in range(8)
+            )
+        )
+        assert delete_statements == 1
+    finally:
+        await delete_repo.close()

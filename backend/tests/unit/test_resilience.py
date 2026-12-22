@@ -9,12 +9,16 @@ import logging
 
 import pytest
 
-from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
+from commerce_ai.adapters.llm._resilience import (
+    NonCircuitBreakingLLMError,
+    execute_bounded_llm_call,
+)
 from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMResponse
 from commerce_ai.domain.resilience import (
+    BreakerLease,
     CircuitBreaker,
     CircuitBreakerRegistry,
     DeadlineBudget,
@@ -286,3 +290,173 @@ async def test_execute_bounded_llm_call_logs_structured_timeout_warning() -> Non
     assert parsed["adapter"] == "gemini"
     assert parsed["operation"] == "intent_extraction"
     assert parsed["timeout_seconds"] == pytest.approx(0.05, abs=0.01)
+
+
+def test_f52_circuit_breaker_generation_leases_stale_outcomes_and_probe_ownership() -> None:
+    """F-52 — Stale success/failure/release_probe cannot corrupt open or half_open state."""
+    clock = _ManualClock(start=100.0)
+    cb = CircuitBreaker(
+        "gemini",
+        consecutive_failures=2,
+        open_seconds=30.0,
+        min_samples=5,
+        clock=clock,
+    )
+
+    # Acquire two concurrent pre-open leases in generation 0.
+    stale_lease_ok = cb.acquire_lease()
+    stale_lease_fail = cb.acquire_lease()
+    assert isinstance(stale_lease_ok, BreakerLease)
+    assert stale_lease_ok.allowed is True
+    assert stale_lease_ok.generation == 0
+    assert stale_lease_ok.is_probe is False
+
+    # Two other calls fail and open the breaker at t=100.0 (generation becomes 1).
+    l1 = cb.acquire_lease()
+    l2 = cb.acquire_lease()
+    cb.record_failure(l1)
+    cb.record_failure(l2)
+    assert cb.snapshot() == "open"
+    assert cb.generation == 1
+
+    # 1. Stale pre-open record_success (with lease AND legacy without lease) CANNOT close open!
+    cb.record_success(stale_lease_ok)
+    assert cb.snapshot() == "open"
+    cb.record_success()
+    assert cb.snapshot() == "open"
+
+    # 2. Late record_failure while already open does NOT reset/extend opened_at.
+    clock.advance(20.0)  # t=120.0
+    cb.record_failure(stale_lease_fail)
+    cb.record_failure()
+    assert cb.snapshot() == "open"
+
+    # Advancing only +10s more (total 30s from original t=100.0, NOT from t=120.0!) opens half_open.
+    clock.advance(10.0)  # t=130.0
+    probe_lease_1 = cb.acquire_lease()
+    assert probe_lease_1.allowed is True
+    assert probe_lease_1.is_probe is True
+    assert probe_lease_1.probe_token is not None
+    assert cb.snapshot() == "half_open"
+    assert cb.generation == 2
+
+    # 3. Stale release_probe from non-probe pre-open caller CANNOT free active half-open probe!
+    assert cb.release_probe(stale_lease_ok) is False
+    assert cb.acquire_lease().allowed is False  # Probe 1 still exclusively owns half-open slot!
+
+    # Stale pre-open record_success/record_failure also ignored during half_open!
+    cb.record_success(stale_lease_ok)
+    assert cb.snapshot() == "half_open"
+    cb.record_failure(stale_lease_fail)
+    assert cb.snapshot() == "half_open"
+
+    # 4. Owning caller CAN release probe; subsequent caller gets a new probe token.
+    assert cb.release_probe(probe_lease_1) is True
+    probe_lease_2 = cb.acquire_lease()
+    assert probe_lease_2.allowed is True
+    assert probe_lease_2.is_probe is True
+    assert probe_lease_2.probe_token != probe_lease_1.probe_token
+
+    # Duplicate release/outcome using old probe_lease_1 cannot disrupt probe_lease_2!
+    assert cb.release_probe(probe_lease_1) is False
+    cb.record_failure(probe_lease_1)
+    assert cb.snapshot() == "half_open"
+    assert cb.acquire_lease().allowed is False
+
+    # Probe 2 succeeds -> closes breaker cleanly (generation increments to 3).
+    cb.record_success(probe_lease_2)
+    assert cb.snapshot() == "closed"
+    assert cb.generation == 3
+
+
+def test_f52_circuit_breaker_emits_structured_transition_logs() -> None:
+    """F-52 / F-78 — All 4 state transitions emit structured circuit_breaker_transition logs."""
+    clock = _ManualClock(start=10.0)
+    stream = io.StringIO()
+    configure_logging(AppSettings(_env_file=None, log_json=True, log_level="INFO"), stream=stream)
+    try:
+        cb = CircuitBreaker(
+            "groq",
+            consecutive_failures=1,
+            open_seconds=30.0,
+            clock=clock,
+        )
+        # closed -> open
+        lease_1 = cb.acquire_lease()
+        cb.record_failure(lease_1)
+
+        # open -> half_open -> open
+        clock.advance(30.0)
+        probe_fail = cb.acquire_lease()
+        cb.record_failure(probe_fail)
+
+        # open -> half_open -> closed
+        clock.advance(30.0)
+        probe_ok = cb.acquire_lease()
+        cb.record_success(probe_ok)
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    events = [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
+    transitions = [e for e in events if e.get("event") == "circuit_breaker_transition"]
+    assert [(e["from_state"], e["to_state"], e["level"]) for e in transitions] == [
+        ("closed", "open", "warning"),
+        ("open", "half_open", "info"),
+        ("half_open", "open", "warning"),
+        ("open", "half_open", "info"),
+        ("half_open", "closed", "info"),
+    ]
+    assert all(e["provider"] == "groq" for e in transitions)
+    assert [e["generation"] for e in transitions] == [1, 2, 3, 4, 5]
+
+
+async def test_f52_non_circuit_breaking_error_does_not_trip_and_releases_probe() -> None:
+    """F-52 — NonCircuitBreakingLLMError keeps breaker closed and releases half-open probes."""
+    clock = _ManualClock(start=50.0)
+    cb = CircuitBreaker("gemini", consecutive_failures=1, open_seconds=30.0, clock=clock)
+
+    async def _raise_400(_timeout: float) -> LLMResponse:
+        raise NonCircuitBreakingLLMError(provider="gemini", retriable=False, reason="HTTP 400")
+
+    for _ in range(3):
+        with pytest.raises(LLMProviderError, match="HTTP 400"):
+            await execute_bounded_llm_call(
+                provider="gemini",
+                default_timeout_seconds=1.0,
+                circuit_breaker=cb,
+                call_fn=_raise_400,
+            )
+    assert cb.snapshot() == "closed"
+
+    # Trip via real 503 failure, advance to half_open, hit NonCircuitBreakingLLMError:
+    # probe must be released (not deadlocked and not falsely re-opened).
+    cb.record_failure(cb.acquire_lease())
+    assert cb.snapshot() == "open"
+    clock.advance(30.0)
+
+    with pytest.raises(LLMProviderError, match="HTTP 400"):
+        await execute_bounded_llm_call(
+            provider="gemini",
+            default_timeout_seconds=1.0,
+            circuit_breaker=cb,
+            call_fn=_raise_400,
+        )
+    assert cb.snapshot() == "half_open"
+
+    # Next healthy call claims the released half-open probe and closes the breaker.
+    async def _ok_call(_timeout: float) -> LLMResponse:
+        return LLMResponse(content='{"ok": true}', provider="gemini", model="gemini-2.5-flash")
+
+    res = await execute_bounded_llm_call(
+        provider="gemini",
+        default_timeout_seconds=1.0,
+        circuit_breaker=cb,
+        call_fn=_ok_call,
+        json_mode=True,
+    )
+    assert res.content == '{"ok": true}'
+    assert cb.snapshot() == "closed"

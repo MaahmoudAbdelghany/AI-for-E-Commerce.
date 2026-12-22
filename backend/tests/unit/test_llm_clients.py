@@ -979,3 +979,241 @@ async def test_openai_compat_model_aware_reasoning_effort_no_double_count_and_er
         assert err.usage.input_tokens == 410
         assert err.usage.output_tokens == 350
         assert err.usage.reasoning_tokens == 350
+
+
+async def test_f52_http_400_and_safety_blocks_do_not_trip_shared_breaker() -> None:
+    """F-52 — Non-infra HTTP 400 and safety/empty-candidates responses never trip shared CB."""
+    clock = _FakeClock()
+    gem_cb = CircuitBreaker("gemini", consecutive_failures=2, open_seconds=30.0, clock=clock)
+    groq_cb = CircuitBreaker("groq", consecutive_failures=2, open_seconds=30.0, clock=clock)
+
+    gem_non_infra_responses = [
+        httpx.Response(400, json={"error": {"message": "invalid prompt"}}),
+        httpx.Response(
+            200,
+            json={
+                "candidates": [],
+                "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 0},
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "promptFeedback": {"blockReason": "SAFETY"},
+                "usageMetadata": {"promptTokenCount": 85, "candidatesTokenCount": 0},
+            },
+        ),
+        httpx.Response(
+            200,
+            json={
+                "candidates": [{"finishReason": "SAFETY", "content": {"role": "model"}}],
+                "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 0},
+            },
+        ),
+    ]
+
+    for resp in gem_non_infra_responses:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r, out=resp: out)
+        ) as gem_hc:
+            gem = GeminiLLMClient(
+                api_key=SecretStr("gem-k"),
+                http_client=gem_hc,
+                circuit_breaker=gem_cb,
+            )
+            with pytest.raises(LLMProviderError) as exc_info:
+                await gem.complete(_sample_request(json_mode=True))
+            assert exc_info.value.retriable is False
+            if resp.status_code == 200:
+                assert exc_info.value.usage is not None
+                assert exc_info.value.usage.input_tokens >= 80
+    assert gem_cb.snapshot() == "closed"
+
+    groq_non_infra_responses = [
+        httpx.Response(400, json={"error": {"message": "bad request"}}),
+        httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-20b",
+                "choices": [{"finish_reason": "content_filter", "message": {"content": ""}}],
+                "usage": {"prompt_tokens": 75, "completion_tokens": 0},
+            },
+        ),
+    ]
+    for resp in groq_non_infra_responses:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r, out=resp: out)
+        ) as groq_hc:
+            groq = OpenAICompatibleLLMClient(
+                api_key=SecretStr("groq-k"),
+                model="groq/openai/gpt-oss-20b",
+                http_client=groq_hc,
+                circuit_breaker=groq_cb,
+            )
+            with pytest.raises(LLMProviderError) as exc_info:
+                await groq.complete(_sample_request(json_mode=True))
+            assert exc_info.value.retriable is False
+            if resp.status_code == 200:
+                assert exc_info.value.usage is not None
+                assert exc_info.value.usage.input_tokens == 75
+    assert groq_cb.snapshot() == "closed"
+
+    # Real infra errors (503/429) STILL trip the shared breaker cleanly.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503, json={"error": "down"}))
+    ) as gem_503_hc:
+        gem_503 = GeminiLLMClient(
+            api_key=SecretStr("gem-k"),
+            http_client=gem_503_hc,
+            circuit_breaker=gem_cb,
+        )
+        for _ in range(2):
+            with pytest.raises(LLMProviderError):
+                await gem_503.complete(_sample_request(json_mode=True))
+    assert gem_cb.snapshot() == "open"
+
+
+async def test_f52_malformed_and_schema_invalid_json_failover_trips_breaker_and_bills_usage() -> (
+    None
+):
+    """F-52 — Invalid/non-object/schema-invalid JSON fails before record_success & fails over."""
+    from commerce_ai.agent.intent import extract_turn_intent
+    from commerce_ai.domain.models import CountryCode, TurnAction
+
+    clock = _FakeClock()
+    gem_cb = CircuitBreaker("gemini", consecutive_failures=2, open_seconds=30.0, clock=clock)
+    groq_cb = CircuitBreaker("groq", consecutive_failures=2, open_seconds=30.0, clock=clock)
+
+    bad_payloads = iter(
+        [
+            "Sure! Here is your JSON: {broken",
+            "[1, 2, 3]",
+            json.dumps({"action": "hack_database", "query": "Anker"}),
+        ]
+    )
+    groq_calls = 0
+
+    def gem_bad_handler(_req: httpx.Request) -> httpx.Response:
+        bad_text = next(bad_payloads)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": bad_text}]}}],
+                "usageMetadata": {"promptTokenCount": 140, "candidatesTokenCount": 35},
+            },
+        )
+
+    def groq_ok_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        groq_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-20b",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "scope": "shopping",
+                                    "action": "search",
+                                    "query": "Anker earbuds",
+                                    "country": "EG",
+                                    "language": "en",
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 28},
+            },
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(gem_bad_handler)) as gem_hc,
+        httpx.AsyncClient(transport=httpx.MockTransport(groq_ok_handler)) as groq_hc,
+    ):
+        gem = GeminiLLMClient(
+            api_key=SecretStr("gem-k"),
+            model="gemini/gemini-2.5-flash",
+            http_client=gem_hc,
+            circuit_breaker=gem_cb,
+        )
+        groq = OpenAICompatibleLLMClient(
+            api_key=SecretStr("groq-k"),
+            model="groq/openai/gpt-oss-20b",
+            http_client=groq_hc,
+            circuit_breaker=groq_cb,
+        )
+        router = ModelRouterLLMClient(primary=gem, fallback=groq)
+
+        # 1. Malformed JSON fails over to Groq and preserves primary billed usage.
+        res1 = await router.complete(_sample_request(json_mode=True))
+        assert res1.used_fallback_model is True
+        assert res1.provider == "groq"
+        assert len(res1.failed_attempts_usage) == 1
+        assert res1.failed_attempts_usage[0].provider == "gemini"
+        assert res1.failed_attempts_usage[0].input_tokens == 140
+        assert res1.failed_attempts_usage[0].output_tokens == 35
+        assert gem_cb.snapshot() == "closed"  # 1 failure < threshold 2
+
+        # 2. Non-object JSON array fails over and trips gem_cb open (2nd consecutive failure)!
+        res2 = await router.complete(_sample_request(json_mode=True))
+        assert res2.used_fallback_model is True
+        assert len(res2.failed_attempts_usage) == 1
+        assert gem_cb.snapshot() == "open"
+
+        # Reset gem_cb to verify schema-invalid JSON via extract_turn_intent triggers failover!
+        gem_cb_schema = CircuitBreaker(
+            "gemini", consecutive_failures=1, open_seconds=30.0, clock=clock
+        )
+        gem_schema = GeminiLLMClient(
+            api_key=SecretStr("gem-k"),
+            model="gemini/gemini-2.5-flash",
+            http_client=gem_hc,
+            circuit_breaker=gem_cb_schema,
+        )
+        router_schema = ModelRouterLLMClient(primary=gem_schema, fallback=groq)
+        intent_res = await extract_turn_intent(
+            "Anker earbuds in Egypt",
+            default_country=CountryCode.EG,
+            llm_client=router_schema,
+        )
+        assert intent_res.action == TurnAction.SEARCH
+        assert intent_res.tier_used == "tier1"
+        assert intent_res.used_rule_fallback is False
+        assert intent_res.llm_usage is not None
+        assert intent_res.llm_usage.provider == "groq"
+        assert intent_res.llm_usage.used_fallback_model is True
+        assert len(intent_res.failed_attempts_usage) == 1
+        assert intent_res.failed_attempts_usage[0].provider == "gemini"
+        assert intent_res.failed_attempts_usage[0].input_tokens == 140
+        assert gem_cb_schema.snapshot() == "open"
+        assert groq_calls == 3
+
+    # Also verify OpenAICompatibleLLMClient rejects malformed JSON before record_success.
+    groq_bad_cb = CircuitBreaker("groq", consecutive_failures=1, open_seconds=30.0, clock=clock)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "model": "openai/gpt-oss-20b",
+                    "choices": [{"message": {"content": "not valid json"}}],
+                    "usage": {"prompt_tokens": 95, "completion_tokens": 20},
+                },
+            )
+        )
+    ) as bad_groq_hc:
+        bad_groq = OpenAICompatibleLLMClient(
+            api_key=SecretStr("groq-k"),
+            model="groq/openai/gpt-oss-20b",
+            http_client=bad_groq_hc,
+            circuit_breaker=groq_bad_cb,
+        )
+        with pytest.raises(LLMProviderError) as bad_groq_exc:
+            await bad_groq.complete(_sample_request(json_mode=True))
+        assert bad_groq_exc.value.usage is not None
+        assert bad_groq_exc.value.usage.input_tokens == 95
+        assert bad_groq_exc.value.usage.output_tokens == 20
+        assert groq_bad_cb.snapshot() == "open"
