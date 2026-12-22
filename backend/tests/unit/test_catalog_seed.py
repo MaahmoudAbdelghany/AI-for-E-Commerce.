@@ -285,3 +285,42 @@ async def test_seed_provider_stamps_utc_fetched_at() -> None:
         offer.fetched_at is not None and offer.fetched_at.tzinfo == UTC
         for offer in res_default.offers
     )
+
+
+def test_f32_seed_catalog_content_hash_and_version_mutability(tmp_path: Path) -> None:
+    """F-32 — SeedCatalogProvider hashes seeds/{eg,sa,ae}.json deterministically."""
+    from commerce_ai.adapters.catalog.seed_provider import (
+        CATALOG_VERSION,
+        compute_seed_catalog_hash,
+        compute_seed_catalog_version,
+    )
+
+    provider = SeedCatalogProvider()
+    assert provider.source_mode == CatalogSourceMode.SEED
+    assert len(provider.content_hash) == 12
+    assert provider.catalog_version == CATALOG_VERSION
+    assert provider.catalog_version == compute_seed_catalog_version()
+    assert provider.catalog_version == f"1-{compute_seed_catalog_hash()}"
+
+    # Copy bundled seeds into tmp_path -> identical content hash even with CRLF line endings.
+    seeds_copy = tmp_path / "seeds_copy"
+    seeds_copy.mkdir()
+    defaults_dir = BACKEND_DIR / "src" / "commerce_ai" / "adapters" / "catalog" / "seeds"
+    for code in ("eg", "sa", "ae"):
+        raw = (defaults_dir / f"{code}.json").read_text(encoding="utf-8")
+        (seeds_copy / f"{code}.json").write_bytes(raw.replace("\n", "\r\n").encode("utf-8"))
+
+    copied_provider = SeedCatalogProvider(seeds_dir=seeds_copy)
+    assert copied_provider.catalog_version == provider.catalog_version
+
+    # Mutating any single market seed JSON changes catalog_version deterministically.
+    for code in ("eg", "sa", "ae"):
+        payload = json.loads((seeds_copy / f"{code}.json").read_text(encoding="utf-8"))
+        before_version = SeedCatalogProvider(seeds_dir=seeds_copy).catalog_version
+        payload["items"][0]["offer"]["price"] = "9999.00"
+        (seeds_copy / f"{code}.json").write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        after_version = SeedCatalogProvider(seeds_dir=seeds_copy).catalog_version
+        assert after_version != before_version

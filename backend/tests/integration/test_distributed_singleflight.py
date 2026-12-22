@@ -1062,6 +1062,9 @@ async def test_23_abandoned_two_attempt_serper_retry_meters_two_credits() -> Non
         await attempt2_hang.wait()
         return httpx.Response(200, json={"shopping": []})
 
+    async def _noop_sleep(_seconds: float) -> None:
+        return None
+
     dispatched_events: list[int] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(_retry_then_hang)) as client:
         serper = SerperShoppingProvider(
@@ -1069,6 +1072,7 @@ async def test_23_abandoned_two_attempt_serper_retry_meters_two_credits() -> Non
             timeout_seconds=2.0,
             max_retries=1,
             client=client,
+            sleep=_noop_sleep,
             on_attempt_dispatched=lambda: dispatched_events.append(1),
         )
         cached = CachedCatalogProvider(

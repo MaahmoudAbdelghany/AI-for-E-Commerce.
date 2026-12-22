@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.config.settings import scrub_sensitive_text
 from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError, DistributedLockError
-from commerce_ai.domain.models import CatalogSearchResult, SearchIntent
+from commerce_ai.domain.models import CatalogSearchResult, CatalogSourceMode, SearchIntent
 from commerce_ai.domain.ports import CacheStore, CatalogProvider, DistributedLock
 from commerce_ai.domain.resilience import (
     DeadlineBudget,
@@ -58,9 +58,21 @@ class _InFlightEntry:
     billing_claimed: bool = False
 
 
-def build_l1_catalog_cache_key(intent: SearchIntent, *, catalog_version: str = "1") -> str:
-    """Build catalog-version-namespaced L1 cache key for a normalized SearchIntent."""
-    return f"l1:{catalog_version}:{intent.catalog_cache_key()}"
+def build_l1_catalog_cache_key(
+    intent: SearchIntent,
+    *,
+    catalog_version: str = "1",
+    source_mode: CatalogSourceMode | str = CatalogSourceMode.LIVE,
+) -> str:
+    """Build source-mode and catalog-version-namespaced L1 cache key for a SearchIntent."""
+    mode_label = (
+        source_mode.value
+        if isinstance(source_mode, CatalogSourceMode)
+        else str(source_mode).strip().lower()
+    )
+    if mode_label not in ("seed", "live"):
+        raise ValueError(f"Unsupported catalog source_mode for L1 cache key: {source_mode!r}")
+    return f"l1:{mode_label}:{catalog_version}:{intent.catalog_cache_key()}"
 
 
 def _consume_unretrieved_exception(task: asyncio.Task[CatalogSearchResult]) -> None:
@@ -79,6 +91,7 @@ class CachedCatalogProvider:
         ttl_seconds: int = 1800,
         *,
         catalog_version: str = "1",
+        source_mode: CatalogSourceMode | None = None,
         utc_clock: Callable[[], datetime] | None = None,
         distributed_lock: DistributedLock | None = None,
         lock_ttl_ms: int = 3000,
@@ -111,6 +124,26 @@ class CachedCatalogProvider:
         self._cache = cache
         self._ttl_seconds = ttl_seconds
         self._catalog_version = catalog_version
+        if source_mode is not None:
+            resolved_mode = source_mode
+        elif (
+            isinstance(provider, SeedCatalogProvider)
+            or getattr(provider, "source_mode", None) == CatalogSourceMode.SEED
+        ):
+            resolved_mode = CatalogSourceMode.SEED
+        else:
+            resolved_mode = CatalogSourceMode.LIVE
+        self._source_mode: CatalogSourceMode = resolved_mode
+        seed_hash = getattr(provider, "content_hash", None)
+        if (
+            self._source_mode == CatalogSourceMode.SEED
+            and isinstance(seed_hash, str)
+            and seed_hash
+            and seed_hash not in catalog_version
+        ):
+            self._effective_catalog_version = f"{catalog_version}-{seed_hash}"
+        else:
+            self._effective_catalog_version = catalog_version
         self._utc_clock = utc_clock or (lambda: datetime.now(UTC))
         self._distributed_lock = distributed_lock
         self._lock_ttl_ms = lock_ttl_ms
@@ -137,9 +170,23 @@ class CachedCatalogProvider:
         self._in_flight: dict[str, _InFlightEntry] = {}
         self._cache_write_seq: int = 0
 
+    @property
+    def source_mode(self) -> CatalogSourceMode:
+        """Return active L1 cache source_mode namespace ('seed' vs 'live')."""
+        return self._source_mode
+
+    @property
+    def effective_catalog_version(self) -> str:
+        """Return effective L1 catalog_version (including seed hash when in seed mode)."""
+        return self._effective_catalog_version
+
     def cache_key(self, intent: SearchIntent) -> str:
-        """Return active L1 cache key for intent under this provider's catalog_version."""
-        return build_l1_catalog_cache_key(intent, catalog_version=self._catalog_version)
+        """Return active L1 cache key isolated by source_mode and effective catalog_version."""
+        return build_l1_catalog_cache_key(
+            intent,
+            catalog_version=self._effective_catalog_version,
+            source_mode=self._source_mode,
+        )
 
     def _now_utc(self) -> datetime:
         now = self._utc_clock()

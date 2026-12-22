@@ -1,9 +1,11 @@
 """Offline deterministic seed catalog adapter with bilingual Arabic/English matching."""
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -22,6 +24,48 @@ from commerce_ai.domain.models import (
 )
 
 _DEFAULT_SEEDS_DIR = Path(__file__).resolve().parent / "seeds"
+
+
+@lru_cache(maxsize=32)
+def _hash_seed_files_cached(
+    resolved_dir: str,
+    file_signatures: tuple[tuple[str, int, int], ...],
+) -> str:
+    _ = file_signatures
+    base_dir = Path(resolved_dir)
+    hasher = hashlib.sha256()
+    for country in CountryCode:
+        seed_path = base_dir / f"{country.value.lower()}.json"
+        # Normalize CRLF -> LF so hash is identical across Windows and Linux CI.
+        raw_bytes = seed_path.read_bytes().replace(b"\r\n", b"\n")
+        hasher.update(country.value.encode("ascii"))
+        hasher.update(b":")
+        hasher.update(raw_bytes)
+        hasher.update(b"\n")
+    return hasher.hexdigest()[:12]
+
+
+def compute_seed_catalog_hash(seeds_dir: Path | None = None) -> str:
+    """Compute a deterministic 12-hex SHA-256 content hash over seeds/{eg,sa,ae}.json."""
+    resolved_dir = (seeds_dir if seeds_dir is not None else _DEFAULT_SEEDS_DIR).resolve()
+    signatures: list[tuple[str, int, int]] = []
+    for country in CountryCode:
+        seed_path = resolved_dir / f"{country.value.lower()}.json"
+        stat = seed_path.stat()
+        signatures.append((country.value, stat.st_mtime_ns, stat.st_size))
+    return _hash_seed_files_cached(str(resolved_dir), tuple(signatures))
+
+
+def compute_seed_catalog_version(
+    seeds_dir: Path | None = None,
+    *,
+    base_version: str = "1",
+) -> str:
+    """Return deterministic seed catalog version combining base_version and seed content hash."""
+    return f"{base_version}-{compute_seed_catalog_hash(seeds_dir)}"
+
+
+CATALOG_VERSION: str = compute_seed_catalog_version()
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _STOP_WORDS = frozenset(
@@ -151,17 +195,32 @@ class _IndexedSeedItem:
 class SeedCatalogProvider:
     """Offline CatalogProvider backed by curated bilingual EG/SA/AE JSON fixtures."""
 
+    source_mode: CatalogSourceMode = CatalogSourceMode.SEED
+
     def __init__(
         self,
         seeds_dir: Path | None = None,
         *,
         clock: Callable[[], datetime] | None = None,
+        base_catalog_version: str = "1",
     ) -> None:
         self._seeds_dir = seeds_dir if seeds_dir is not None else _DEFAULT_SEEDS_DIR
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._base_catalog_version = base_catalog_version
         self._datasets: dict[CountryCode, SeedCatalogFile] = {}
         self._indexed: dict[CountryCode, tuple[_IndexedSeedItem, ...]] = {}
         self._load_all_markets()
+        self._content_hash: str = compute_seed_catalog_hash(self._seeds_dir)
+
+    @property
+    def content_hash(self) -> str:
+        """Return deterministic content hash over seeds/{eg,sa,ae}.json."""
+        return self._content_hash
+
+    @property
+    def catalog_version(self) -> str:
+        """Return deterministic catalog_version incorporating seed file content hash."""
+        return f"{self._base_catalog_version}-{self._content_hash}"
 
     def _load_all_markets(self) -> None:
         for country in CountryCode:

@@ -133,7 +133,7 @@ async def test_t1_8_warming_dry_run_performs_zero_io_and_prints_plan() -> None:
     assert "Effective TTL: 600s" in output
     assert "6 unique intent(s)" in output
     assert "$0.003" in output
-    assert "l1:2026-sale:sa:" in output
+    assert "l1:live:2026-sale:sa:" in output
 
 
 async def test_t1_9_warming_cli_invalid_inputs_exit_2_before_io(tmp_path: Path) -> None:
@@ -160,6 +160,9 @@ async def test_t1_9_warming_cli_invalid_inputs_exit_2_before_io(tmp_path: Path) 
         ["--market", "US"],
         ["--top", "0"],
         ["--top", "101"],
+        ["--refresh-within", "-1"],
+        ["--concurrency", "0"],
+        ["--concurrency", "33"],
         ["--input", str(tmp_path / "missing.json")],
         ["--input", str(bad_json_file)],
         ["--input", str(bad_obj_file)],
@@ -193,7 +196,9 @@ async def test_t2_6_and_t2_7_warming_execute_ttl_skip_warm_and_spend_cap(tmp_pat
             nonlocal upstream_calls
             upstream_calls += 1
             seeded = await seed.search_offers(intent)
-            return seeded.model_copy(update={"source_mode": CatalogSourceMode.LIVE})
+            return seeded.model_copy(
+                update={"source_mode": CatalogSourceMode.LIVE, "billable_credits": 1}
+            )
 
     recorded_ttls: list[int] = []
     cache = InMemoryTTLCache()
@@ -231,7 +236,7 @@ async def test_t2_6_and_t2_7_warming_execute_ttl_skip_warm_and_spend_cap(tmp_pat
     out = io.StringIO()
     err = io.StringIO()
     code = await run_warm_cache(
-        ["--market", "eg", "--top", "3", "--execute"],
+        ["--market", "eg", "--top", "3", "--execute", "--allow-memory"],
         settings=settings,
         cache_store=cache,
         catalog_provider=cached_provider,
@@ -266,7 +271,16 @@ async def test_t2_6_and_t2_7_warming_execute_ttl_skip_warm_and_spend_cap(tmp_pat
     out2 = io.StringIO()
     err2 = io.StringIO()
     code2 = await run_warm_cache(
-        ["--market", "eg", "--top", "1", "--input", str(custom_input), "--execute"],
+        [
+            "--market",
+            "eg",
+            "--top",
+            "1",
+            "--input",
+            str(custom_input),
+            "--execute",
+            "--allow-memory",
+        ],
         settings=settings,
         cache_store=cache,
         catalog_provider=cached_provider,
@@ -294,7 +308,7 @@ async def test_t3_5_warming_execute_handles_errors_seed_memory_warnings_and_reda
     seed_out = io.StringIO()
     seed_err = io.StringIO()
     seed_code = await run_warm_cache(
-        ["--market", "eg", "--top", "2", "--execute"],
+        ["--market", "eg", "--top", "2", "--execute", "--allow-memory"],
         settings=seed_only_settings,
         stdout=seed_out,
         stderr=seed_err,
@@ -331,7 +345,7 @@ async def test_t3_5_warming_execute_handles_errors_seed_memory_warnings_and_reda
     out = io.StringIO()
     err = io.StringIO()
     code = await run_warm_cache(
-        ["--market", "eg", "--top", "3", "--execute"],
+        ["--market", "eg", "--top", "3", "--execute", "--allow-memory"],
         settings=settings,
         cache_store=InMemoryTTLCache(),
         catalog_provider=_PartialFailingProvider(),
@@ -375,3 +389,221 @@ def test_t7_1_warming_cli_subprocess_dry_run_exits_zero(
     assert "DRY RUN" in captured.out
     assert "eg:" in captured.out
     assert "Effective TTL: 600s" in captured.out
+
+
+async def test_f57_f59_warm_cache_redis_guard_billable_credits_logs_refresh_and_concurrency() -> (
+    None
+):
+    """F-57 / F-59 — Redis fail-fast, multi/failed credits, spend_recorded log, refresh, pool."""
+    import asyncio
+
+    import fakeredis.aioredis
+
+    from commerce_ai.adapters.cache.redis_store import RedisCacheStore
+    from commerce_ai.adapters.observability.logging import configure_logging
+
+    # 1. Redis fail-fast guard: --execute without --allow-memory aborts (exit 2) with 0 calls!
+    forbidden = _ForbiddenTouchProxy()
+    out_guard = io.StringIO()
+    err_guard = io.StringIO()
+    code_guard = await run_warm_cache(
+        ["--market", "eg", "--top", "2", "--execute"],
+        settings=AppSettings(_env_file=None, catalog_mode="seed", redis_url=None),
+        cache_store=InMemoryTTLCache(),
+        catalog_provider=cast(CatalogProvider, forbidden),
+        spend_ledger=InMemorySpendLedger(),
+        stdout=out_guard,
+        stderr=err_guard,
+    )
+    assert code_guard == 2
+    assert "--allow-memory" in err_guard.getvalue()
+
+    # 2. Multi-credit billing + failed CatalogProviderError credits + spend_recorded JSON logs
+    #    over real RedisCacheStore(fakeredis) WITHOUT needing --allow-memory!
+    seed = SeedCatalogProvider()
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    redis_cache = RedisCacheStore(client=fake_redis)
+    log_stream = io.StringIO()
+    log_settings = AppSettings(
+        _env_file=None,
+        sale_mode=True,
+        sale_mode_cache_ttl_seconds=600,
+        serper_cost_per_call_usd=Decimal("0.0010"),
+        spend_cap_enabled=False,
+        log_json=True,
+    )
+    configure_logging(log_settings, stream=log_stream)
+
+    call_num = 0
+
+    class _CreditsAndFailureProvider:
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                seeded = await seed.search_offers(intent)
+                return CatalogSearchResult(
+                    offers=seeded.offers,
+                    source_mode=CatalogSourceMode.LIVE,
+                    cache_hit=False,
+                    billable_credits=2,
+                )
+            if call_num == 2:
+                raise CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason="503 after retry",
+                    billable_credits=2,
+                )
+            seeded = await seed.search_offers(intent)
+            return CatalogSearchResult(
+                offers=seeded.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=1,
+            )
+
+    try:
+        cached = CachedCatalogProvider(
+            _CreditsAndFailureProvider(),
+            redis_cache,
+            ttl_seconds=600,
+            catalog_version=log_settings.catalog_version,
+        )
+        ledger = InMemorySpendLedger()
+        out = io.StringIO()
+        err = io.StringIO()
+        code = await run_warm_cache(
+            ["--market", "eg", "--top", "3", "--execute", "--concurrency", "1"],
+            settings=log_settings,
+            cache_store=redis_cache,
+            catalog_provider=cached,
+            spend_ledger=ledger,
+            stdout=out,
+            stderr=err,
+        )
+        assert code == 1  # 1 failed intent, 2 warmed
+        # Total billed credits = 2 (success #1) + 2 (failed #2) + 1 (success #3) = 5 ($0.0050)!
+        assert "spend_recorded_usd=$0.005" in out.getvalue()
+        spend_check = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert spend_check.current_spend_usd == Decimal("0.0050")
+
+        # Verify structured spend_recorded logs match CloudWatch SpendUsdFilter!
+        spend_events = [
+            json.loads(line)
+            for line in log_stream.getvalue().splitlines()
+            if line.strip().startswith("{") and '"spend_recorded"' in line
+        ]
+        assert len(spend_events) == 3
+        assert all(evt["event"] == "spend_recorded" for evt in spend_events)
+        assert all(evt["source"] == "warm_cache" for evt in spend_events)
+        assert sorted(round(evt["cost_usd"], 4) for evt in spend_events) == [0.001, 0.002, 0.002]
+
+        # 3. --refresh-within refreshes keys nearing expiry (<= 180s) and skips fresh keys (> 180s),
+        #    while --force refreshes ALL warm keys!
+        eg_entries = json.loads((WARM_INTENTS_DIR / "eg.json").read_text(encoding="utf-8"))
+        intent_0 = SearchIntent.model_validate(eg_entries[0])
+        intent_2 = SearchIntent.model_validate(eg_entries[2])
+        key_0 = cached.cache_key(intent_0)
+        key_2 = cached.cache_key(intent_2)
+        # Age key_0 to 120s remaining (nearing expiry in SALE_MODE); keep key_2 fresh at 550s.
+        await fake_redis.expire(key_0, 120)
+        await fake_redis.expire(key_2, 550)
+
+        refresh_calls: list[str] = []
+
+        class _TrackingLiveProvider:
+            async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+                refresh_calls.append(intent.query)
+                seeded = await seed.search_offers(intent)
+                return CatalogSearchResult(
+                    offers=seeded.offers,
+                    source_mode=CatalogSourceMode.LIVE,
+                    cache_hit=False,
+                    billable_credits=1,
+                )
+
+        cached_refresh = CachedCatalogProvider(
+            _TrackingLiveProvider(),
+            redis_cache,
+            ttl_seconds=600,
+            catalog_version=log_settings.catalog_version,
+        )
+        out_rw = io.StringIO()
+        err_rw = io.StringIO()
+        code_rw = await run_warm_cache(
+            ["--market", "eg", "--top", "3", "--execute", "--refresh-within", "180"],
+            settings=log_settings,
+            cache_store=redis_cache,
+            catalog_provider=cached_refresh,
+            spend_ledger=InMemorySpendLedger(),
+            stdout=out_rw,
+            stderr=err_rw,
+        )
+        assert code_rw == 0
+        # key_0 (ttl 120 <= 180) + key_1 (cold/failed earlier) refreshed; key_2 (ttl 550) skipped!
+        assert "warmed=2 already_warm=1 failed=0" in out_rw.getvalue()
+        assert await fake_redis.ttl(key_0) > 500
+        assert intent_0.query in refresh_calls
+        assert intent_2.query not in refresh_calls
+
+        # --force refreshes ALL 3 even though all 3 are now warm with > 500s remaining!
+        refresh_calls.clear()
+        out_force = io.StringIO()
+        err_force = io.StringIO()
+        code_force = await run_warm_cache(
+            ["--market", "eg", "--top", "3", "--execute", "--force"],
+            settings=log_settings,
+            cache_store=redis_cache,
+            catalog_provider=cached_refresh,
+            spend_ledger=InMemorySpendLedger(),
+            stdout=out_force,
+            stderr=err_force,
+        )
+        assert code_force == 0
+        assert "warmed=3 already_warm=0 failed=0" in out_force.getvalue()
+        assert len(refresh_calls) == 3
+    finally:
+        await fake_redis.aclose()
+
+    # 4. Bounded --concurrency 2 runs genuinely in parallel and never exceeds 2 in-flight calls.
+    active = 0
+    max_active = 0
+    two_entered = asyncio.Event()
+
+    class _ConcurrentBarrierProvider:
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            if active >= 2:
+                two_entered.set()
+            try:
+                await asyncio.wait_for(two_entered.wait(), timeout=0.5)
+                await asyncio.sleep(0)
+            finally:
+                active -= 1
+            seeded = await seed.search_offers(intent)
+            return CatalogSearchResult(
+                offers=seeded.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=1,
+            )
+
+    conc_cache = InMemoryTTLCache()
+    conc_cached = CachedCatalogProvider(_ConcurrentBarrierProvider(), conc_cache, ttl_seconds=600)
+    out_c = io.StringIO()
+    err_c = io.StringIO()
+    code_c = await run_warm_cache(
+        ["--market", "eg", "--top", "4", "--execute", "--allow-memory", "--concurrency", "2"],
+        settings=log_settings,
+        cache_store=conc_cache,
+        catalog_provider=conc_cached,
+        spend_ledger=InMemorySpendLedger(),
+        stdout=out_c,
+        stderr=err_c,
+    )
+    assert code_c == 0
+    assert max_active == 2
+    assert "warmed=4 already_warm=0 failed=0" in out_c.getvalue()

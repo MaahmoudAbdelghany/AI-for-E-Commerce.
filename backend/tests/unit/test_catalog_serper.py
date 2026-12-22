@@ -360,6 +360,10 @@ async def test_serper_filters_out_cross_country_and_third_party_offers() -> None
     assert [o.title for o in amazon_only.offers] == ["Valid Amazon Egypt Offer"]
 
 
+async def _noop_sleep(_seconds: float) -> None:
+    return None
+
+
 async def test_serper_timeout_raises_retriable_error_without_seed_fallback() -> None:
     """T3.1 — Request timeout raises retriable CatalogProviderError with zero seed fallback."""
 
@@ -371,6 +375,7 @@ async def test_serper_timeout_raises_retriable_error_without_seed_fallback() -> 
             api_key=SecretStr("key-123"),
             timeout_seconds=2.0,
             client=client,
+            sleep=_noop_sleep,
         )
         with pytest.raises(CatalogProviderError) as exc_info:
             await provider.search_offers(SearchIntent(query="Anker", country=CountryCode.EG))
@@ -399,7 +404,11 @@ async def test_serper_http_and_schema_errors_raise_typed_error() -> None:
     for fake_response, expected_retriable in error_cases:
         transport = httpx.MockTransport(lambda _req, resp=fake_response: resp)
         async with httpx.AsyncClient(transport=transport) as client:
-            provider = SerperShoppingProvider(api_key=SecretStr("key-123"), client=client)
+            provider = SerperShoppingProvider(
+                api_key=SecretStr("key-123"),
+                client=client,
+                sleep=_noop_sleep,
+            )
             with pytest.raises(CatalogProviderError) as exc_info:
                 await provider.search_offers(SearchIntent(query="iPhone", country=CountryCode.SA))
         assert exc_info.value.provider == "serper"
@@ -420,7 +429,11 @@ async def test_serper_never_logs_or_leaks_api_key(
 
     with caplog.at_level(logging.DEBUG):
         async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
-            provider = SerperShoppingProvider(api_key=SecretStr(secret), client=client)
+            provider = SerperShoppingProvider(
+                api_key=SecretStr(secret),
+                client=client,
+                sleep=_noop_sleep,
+            )
             with pytest.raises(CatalogProviderError) as exc_info:
                 await provider.search_offers(SearchIntent(query="laptop", country=CountryCode.AE))
 
@@ -599,6 +612,7 @@ async def test_serper_single_in_budget_retry_breaker_and_non_retriable() -> None
             max_retries=1,
             circuit_breaker=breaker,
             client=client,
+            sleep=_noop_sleep,
         )
         budget = DeadlineBudget(3.0, clock=clock)
         token = bind_deadline_budget(budget)
@@ -670,6 +684,7 @@ async def test_serper_single_in_budget_retry_breaker_and_non_retriable() -> None
             max_retries=1,
             circuit_breaker=breaker,
             client=client,
+            sleep=_noop_sleep,
         )
         with pytest.raises(CatalogProviderError):
             await provider_trip.search_offers(intent)
@@ -800,6 +815,7 @@ async def test_serper_credits_parsing_num_results_and_retry_failure_accumulation
             api_key=SecretStr("k"),
             max_retries=1,
             client=client,
+            sleep=_noop_sleep,
         )
         retry_res = await provider_retry.search_offers(intent)
         assert retry_attempts == 2
@@ -814,6 +830,7 @@ async def test_serper_credits_parsing_num_results_and_retry_failure_accumulation
             api_key=SecretStr("k"),
             max_retries=1,
             client=client,
+            sleep=_noop_sleep,
         )
         with pytest.raises(CatalogProviderError) as fail_503:
             await provider_503.search_offers(intent)
@@ -827,6 +844,7 @@ async def test_serper_credits_parsing_num_results_and_retry_failure_accumulation
             api_key=SecretStr("k"),
             max_retries=1,
             client=client,
+            sleep=_noop_sleep,
         )
         with pytest.raises(CatalogProviderError) as fail_to:
             await provider_to.search_offers(intent)
@@ -1542,3 +1560,155 @@ async def test_serper_breaker_lease_isolation_and_non_tripping_4xx() -> None:
         ok_res = await ok_provider.search_offers(intent)
         assert ok_res.source_mode == CatalogSourceMode.LIVE
         assert breaker.snapshot() == "closed"
+
+
+async def test_f61_f92_serper_retry_backoff_retry_after_and_min_viable_gate() -> None:
+    """F-61 / F-92 — Jittered 50-150ms backoff, capped Retry-After, and 0.80s min-viable gate."""
+    clock = _SerperClock(start=200.0)
+    sleeps: list[float] = []
+
+    async def _recording_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+
+    # 1. Transient 503 with enough budget sleeps in [0.05, 0.15] and retries cleanly.
+    calls_1 = 0
+
+    def _flaky_503(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_1
+        calls_1 += 1
+        if calls_1 == 1:
+            clock.advance(0.30)
+            return httpx.Response(503, json={"message": "temporary"})
+        return httpx.Response(200, json={"shopping": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_flaky_503)) as client:
+        provider = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            timeout_seconds=2.2,
+            max_retries=1,
+            client=client,
+            sleep=_recording_sleep,
+            jitter_fn=lambda lo, hi: (lo + hi) / 2.0,
+        )
+        tok = bind_deadline_budget(DeadlineBudget(3.0, clock=clock))
+        try:
+            res = await provider.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+    assert res.source_mode == CatalogSourceMode.LIVE
+    assert calls_1 == 2
+    assert sleeps == [pytest.approx(0.10)]
+
+    # 2. HTTP 429 with Retry-After: 0.25 honors header; Retry-After: 60 caps at 0.50s.
+    sleeps.clear()
+    calls_ra = 0
+
+    def _ra_small(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_ra
+        calls_ra += 1
+        if calls_ra == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.25"}, json={})
+        return httpx.Response(200, json={"shopping": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ra_small)) as client:
+        provider_ra = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            timeout_seconds=2.2,
+            max_retries=1,
+            client=client,
+            sleep=_recording_sleep,
+        )
+        tok = bind_deadline_budget(DeadlineBudget(3.0, clock=clock))
+        try:
+            await provider_ra.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+    assert calls_ra == 2
+    assert sleeps == [pytest.approx(0.25)]
+
+    sleeps.clear()
+    calls_cap = 0
+
+    def _ra_huge(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_cap
+        calls_cap += 1
+        if calls_cap == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"}, json={})
+        return httpx.Response(200, json={"shopping": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ra_huge)) as client:
+        provider_cap = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            timeout_seconds=2.2,
+            max_retries=1,
+            max_retry_after_seconds=0.50,
+            client=client,
+            sleep=_recording_sleep,
+        )
+        tok = bind_deadline_budget(DeadlineBudget(3.0, clock=clock))
+        try:
+            await provider_cap.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+    assert calls_cap == 2
+    assert sleeps == [pytest.approx(0.50)]
+
+    # 3. Min-viable retry gate (0.80s): remaining 0.75s SKIPS retry (0 sleeps, 1 attempt, 1 credit).
+    sleeps.clear()
+    calls_low = 0
+
+    def _slow_503(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_low
+        calls_low += 1
+        clock.advance(2.25)  # Leaves 0.75s < 0.80s min_viable_retry_seconds!
+        return httpx.Response(503, json={"message": "slow failure"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_slow_503)) as client:
+        provider_gate = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            timeout_seconds=2.2,
+            max_retries=1,
+            client=client,
+            sleep=_recording_sleep,
+        )
+        tok = bind_deadline_budget(DeadlineBudget(3.0, clock=clock))
+        try:
+            with pytest.raises(CatalogProviderError) as low_exc:
+                await provider_gate.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+    assert calls_low == 1
+    assert sleeps == []
+    assert low_exc.value.billable_credits == 1
+
+    # 4. Remaining 0.85s minus 0.10s backoff = 0.75s < 0.80s -> ALSO skips retry cleanly!
+    sleeps.clear()
+    calls_edge = 0
+
+    def _edge_503(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls_edge
+        calls_edge += 1
+        clock.advance(2.15)  # Leaves 0.85s; 0.10s backoff would leave 0.75s < 0.80s!
+        return httpx.Response(503, json={"message": "edge failure"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_edge_503)) as client:
+        provider_edge = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            timeout_seconds=2.2,
+            max_retries=1,
+            client=client,
+            sleep=_recording_sleep,
+            jitter_fn=lambda lo, hi: 0.10,
+        )
+        tok = bind_deadline_budget(DeadlineBudget(3.0, clock=clock))
+        try:
+            with pytest.raises(CatalogProviderError) as edge_exc:
+                await provider_edge.search_offers(intent)
+        finally:
+            reset_deadline_budget(tok)
+    assert calls_edge == 1
+    assert sleeps == []
+    assert edge_exc.value.billable_credits == 1

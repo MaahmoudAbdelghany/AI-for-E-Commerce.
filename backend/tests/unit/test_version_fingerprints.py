@@ -228,3 +228,52 @@ def test_prompt_and_scoring_version_fingerprints(monkeypatch: pytest.MonkeyPatch
     )
     with pytest.raises(AssertionError):
         _verify_prompt_fingerprints()
+
+
+def test_f32_seed_catalog_version_fingerprint_detects_seed_json_mutations(
+    tmp_path: Any,
+) -> None:
+    """F-32 — Changing any seeds/{eg,sa,ae}.json changes catalog_version and L1 cache key."""
+    from pathlib import Path
+
+    from commerce_ai.adapters.cache.memory import InMemoryTTLCache
+    from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
+    from commerce_ai.adapters.catalog.seed_provider import (
+        CATALOG_VERSION,
+        SeedCatalogProvider,
+        compute_seed_catalog_version,
+    )
+
+    bundled_dir = Path(__file__).resolve().parents[2] / ("src/commerce_ai/adapters/catalog/seeds")
+    bundled_provider = SeedCatalogProvider()
+    assert bundled_provider.catalog_version == CATALOG_VERSION
+    assert bundled_provider.catalog_version == compute_seed_catalog_version(bundled_dir)
+
+    seeds_copy = tmp_path / "seeds"
+    seeds_copy.mkdir()
+    for code in ("eg", "sa", "ae"):
+        (seeds_copy / f"{code}.json").write_text(
+            (bundled_dir / f"{code}.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    base_seed = SeedCatalogProvider(seeds_dir=seeds_copy)
+    assert base_seed.catalog_version == bundled_provider.catalog_version
+
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+    base_cached = CachedCatalogProvider(base_seed, InMemoryTTLCache(), catalog_version="1")
+    base_key = base_cached.cache_key(intent)
+    assert base_key.startswith(f"l1:seed:1-{base_seed.content_hash}:")
+
+    # Mutate eg.json -> both SeedCatalogProvider.catalog_version and L1 cache key MUST change!
+    eg_data = json.loads((seeds_copy / "eg.json").read_text(encoding="utf-8"))
+    eg_data["items"][0]["offer"]["price"] = "3399.00"
+    (seeds_copy / "eg.json").write_text(
+        json.dumps(eg_data, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    mutated_seed = SeedCatalogProvider(seeds_dir=seeds_copy)
+    mutated_cached = CachedCatalogProvider(mutated_seed, InMemoryTTLCache(), catalog_version="1")
+    assert mutated_seed.catalog_version != base_seed.catalog_version
+    assert mutated_cached.cache_key(intent) != base_key

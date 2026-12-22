@@ -752,3 +752,84 @@ async def test_f64_empty_l1_cached_result_honors_is_fresh_and_sale_mode_ttl() ->
     )
     await sale_cache.set(sale_mode.cache_key(intent), legacy_empty.model_dump_json(), 1800)
     assert await sale_mode.get_cached_offers(intent) is None
+
+
+async def test_f32_l1_source_mode_isolation_prevents_seed_poisoning_live_redis() -> None:
+    """F-32 — Seed smoke tests write l1:seed:* and NEVER poison l1:live:* on shared Redis."""
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    shared_cache = RedisCacheStore(client=fake_redis)
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    serper_calls = 0
+
+    def _live_serper_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal serper_calls
+        serper_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "shopping": [
+                    {
+                        "title": "LIVE Serper Anker Earbuds",
+                        "source": "Amazon.eg",
+                        "link": "https://www.amazon.eg/dp/B0LIVEONLY1",
+                        "price": "EGP 1,499.00",
+                        "rating": 4.8,
+                        "ratingCount": 320,
+                        "productId": "live-isolated-1",
+                    }
+                ]
+            },
+        )
+
+    try:
+        seed_settings = AppSettings(
+            _env_file=None,
+            catalog_mode="seed",
+            catalog_version="1",
+            cache_ttl_seconds=900,
+        )
+        live_settings = AppSettings(
+            _env_file=None,
+            catalog_mode="serper",
+            serper_api_key=SecretStr("test-live-key"),
+            catalog_version="1",
+            cache_ttl_seconds=900,
+        )
+
+        seed_cached = create_catalog_provider(seed_settings, cache=shared_cache)
+        assert isinstance(seed_cached, CachedCatalogProvider)
+        assert seed_cached.source_mode == CatalogSourceMode.SEED
+        assert seed_cached.cache_key(intent).startswith("l1:seed:1-")
+
+        seed_res = await seed_cached.search_offers(intent)
+        assert seed_res.source_mode == CatalogSourceMode.SEED
+        assert seed_res.cache_hit is False
+        assert len(seed_res.offers) >= 6
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_live_serper_handler)) as client:
+            live_cached = create_catalog_provider(
+                live_settings,
+                cache=shared_cache,
+                http_client=client,
+            )
+            assert isinstance(live_cached, CachedCatalogProvider)
+            assert live_cached.source_mode == CatalogSourceMode.LIVE
+            assert live_cached.cache_key(intent).startswith("l1:live:1:")
+            assert live_cached.cache_key(intent) != seed_cached.cache_key(intent)
+
+            # Live lookup MUST miss the seed cache entry and fetch real LIVE Serper offers!
+            live_first = await live_cached.search_offers(intent)
+            assert serper_calls == 1
+            assert live_first.source_mode == CatalogSourceMode.LIVE
+            assert live_first.cache_hit is False
+            assert [o.offer_id for o in live_first.offers] == ["serper-amazon-live-isolated-1"]
+
+            # Second live lookup hits l1:live:* cleanly with 0 extra Serper calls.
+            live_second = await live_cached.search_offers(intent)
+            assert serper_calls == 1
+            assert live_second.source_mode == CatalogSourceMode.LIVE
+            assert live_second.cache_hit is True
+            assert live_second.offers == live_first.offers
+    finally:
+        await fake_redis.aclose()

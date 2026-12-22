@@ -4,12 +4,14 @@ import asyncio
 import hashlib
 import logging
 import math
+import random
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -153,10 +155,38 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class _SerperAttemptError(Exception):
-    """Internal attempt error carrying breaker-tripping metadata cleanly inside Serper."""
+    """Internal attempt error carrying breaker-tripping and Retry-After metadata cleanly."""
 
     error: CatalogProviderError
     trip_breaker: bool = True
+    retry_after_seconds: float | None = None
+
+
+def _parse_retry_after_seconds(
+    raw_header: str | None,
+    *,
+    now: datetime,
+) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) into non-negative float seconds."""
+    if raw_header is None:
+        return None
+    cleaned = raw_header.strip()
+    if not cleaned:
+        return None
+    try:
+        numeric = float(cleaned)
+    except ValueError:
+        numeric = math.nan
+    if math.isfinite(numeric) and numeric >= 0.0:
+        return numeric
+    try:
+        parsed_dt = parsedate_to_datetime(cleaned)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    now_utc = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    return max(0.0, (parsed_dt.astimezone(UTC) - now_utc).total_seconds())
 
 
 def _normalize_currency_marker(text: str) -> str:
@@ -380,10 +410,16 @@ class SerperShoppingProvider:
         timeout_seconds: float = 1.0,
         max_retries: int = 1,
         num_results: int = 10,
+        min_viable_retry_seconds: float = 0.80,
+        retry_backoff_min_seconds: float = 0.05,
+        retry_backoff_max_seconds: float = 0.15,
+        max_retry_after_seconds: float = 0.50,
         circuit_breaker: CircuitBreaker | None = None,
         client: httpx.AsyncClient | None = None,
         http_client: httpx.AsyncClient | None = None,
         clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        jitter_fn: Callable[[float, float], float] | None = None,
         on_attempt_dispatched: Callable[[], None] | None = None,
     ) -> None:
         if not api_key.get_secret_value().strip():
@@ -410,13 +446,46 @@ class SerperShoppingProvider:
                 retriable=False,
                 reason="num_results must be between 1 and 100",
             )
+        if not math.isfinite(min_viable_retry_seconds) or min_viable_retry_seconds < 0.0:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="min_viable_retry_seconds must be finite and non-negative",
+            )
+        if (
+            not math.isfinite(retry_backoff_min_seconds)
+            or not math.isfinite(retry_backoff_max_seconds)
+            or retry_backoff_min_seconds < 0.0
+            or retry_backoff_max_seconds < retry_backoff_min_seconds
+        ):
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="retry backoff bounds must be finite with 0 <= min <= max",
+            )
+        if not math.isfinite(max_retry_after_seconds) or max_retry_after_seconds < 0.0:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="max_retry_after_seconds must be finite and non-negative",
+            )
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
         self._max_retries = min(1, max_retries)
         self._num_results = num_results
+        self._min_viable_retry_seconds = float(min_viable_retry_seconds)
+        self._retry_backoff_min_seconds = float(retry_backoff_min_seconds)
+        self._retry_backoff_max_seconds = float(retry_backoff_max_seconds)
+        self._max_retry_after_seconds = float(max_retry_after_seconds)
         self._circuit_breaker = circuit_breaker
         self._client = http_client if http_client is not None else client
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._sleep: Callable[[float], Awaitable[None]] = (
+            sleep if sleep is not None else asyncio.sleep
+        )
+        self._jitter_fn: Callable[[float, float], float] = (
+            jitter_fn if jitter_fn is not None else random.uniform
+        )
         self._on_attempt_dispatched = on_attempt_dispatched
 
     def _build_query(self, intent: SearchIntent, market: MarketConfig) -> str:
@@ -665,6 +734,14 @@ class SerperShoppingProvider:
             attempt_credits = (
                 1 if (response.status_code >= 500 or response.status_code == 408) else 0
             )
+            retry_after = (
+                _parse_retry_after_seconds(
+                    response.headers.get("Retry-After"),
+                    now=self._clock(),
+                )
+                if is_transient
+                else None
+            )
             raise _SerperAttemptError(
                 error=CatalogProviderError(
                     provider="serper",
@@ -673,6 +750,7 @@ class SerperShoppingProvider:
                     billable_credits=attempt_credits,
                 ),
                 trip_breaker=trip_breaker,
+                retry_after_seconds=retry_after,
             )
 
         try:
@@ -806,27 +884,69 @@ class SerperShoppingProvider:
                 first_exc = first_attempt.error
                 total_credits += first_exc.billable_credits
                 budget = get_current_deadline_budget()
-                retry_timeout = (
-                    budget.stage_timeout(self._timeout_seconds, min_viable_seconds=0.15)
-                    if budget is not None
-                    else self._timeout_seconds
+                eligible_for_retry = (
+                    first_exc.retriable and self._max_retries >= 1 and not is_half_open_probe
                 )
-                can_retry = (
-                    first_exc.retriable
-                    and self._max_retries >= 1
-                    and not is_half_open_probe
-                    and retry_timeout is not None
+                # Keep full min_viable_retry_seconds (0.80s) for all normal timeouts (>= 0.80s);
+                # only scale down when a caller configures a smaller stage timeout so
+                # stage_timeout(timeout_seconds, min_viable) remains mathematically feasible.
+                effective_min_viable = (
+                    self._min_viable_retry_seconds
+                    if self._timeout_seconds >= self._min_viable_retry_seconds
+                    else min(self._min_viable_retry_seconds, self._timeout_seconds * 0.5)
                 )
-                if not can_retry:
+                backoff_delay = 0.0
+                if eligible_for_retry:
+                    if first_attempt.retry_after_seconds is not None:
+                        backoff_delay = min(
+                            first_attempt.retry_after_seconds,
+                            self._max_retry_after_seconds,
+                        )
+                    else:
+                        backoff_delay = self._jitter_fn(
+                            self._retry_backoff_min_seconds,
+                            self._retry_backoff_max_seconds,
+                        )
+                        if self._timeout_seconds < self._min_viable_retry_seconds:
+                            backoff_delay = min(backoff_delay, self._timeout_seconds * 0.25)
+                    backoff_delay = max(0.0, float(backoff_delay))
+
+                retry_budget_viable = True
+                if eligible_for_retry and budget is not None:
+                    remaining_now = budget.remaining()
+                    if (
+                        remaining_now < effective_min_viable
+                        or (remaining_now - backoff_delay) < effective_min_viable
+                    ):
+                        retry_budget_viable = False
+
+                if not (eligible_for_retry and retry_budget_viable):
                     if self._circuit_breaker is not None and first_attempt.trip_breaker:
                         self._circuit_breaker.record_failure(lease)
                         outcome_recorded = True
                     raise first_exc from first_attempt.__cause__
 
-                assert retry_timeout is not None
+                if backoff_delay > 0.0:
+                    await self._sleep(backoff_delay)
+
+                retry_timeout = (
+                    budget.stage_timeout(
+                        self._timeout_seconds,
+                        min_viable_seconds=effective_min_viable,
+                    )
+                    if budget is not None
+                    else self._timeout_seconds
+                )
+                if retry_timeout is None:
+                    if self._circuit_breaker is not None and first_attempt.trip_breaker:
+                        self._circuit_breaker.record_failure(lease)
+                        outcome_recorded = True
+                    raise first_exc from first_attempt.__cause__
+
                 logger.warning(
-                    "Serper call failed (%s); retrying once within %.2fs budget",
+                    "Serper call failed (%s); retrying once after %.3fs within %.2fs budget",
                     first_exc.reason,
+                    backoff_delay,
                     retry_timeout,
                 )
                 try:
