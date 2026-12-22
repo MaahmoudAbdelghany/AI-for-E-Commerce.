@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import io
 import json
@@ -31,6 +30,7 @@ from commerce_ai.api.turn_logging import (
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CacheStoreError
 from commerce_ai.domain.models import CountryCode, FeedbackRating, FeedbackRecord
+from tests.conftest import get_src_imported_modules
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = BACKEND_DIR.parent
@@ -310,23 +310,16 @@ def test_feedback_domain_record_and_hexagonal_boto3_boundary() -> None:
         "google",
     }
     for py_file in src_root.rglob("*.py"):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         rel_parts = py_file.relative_to(src_root).parts
         in_domain_or_agent = rel_parts[0] in {"domain", "agent"}
-        for node in ast.walk(tree):
-            modules: list[str] = []
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                modules = [node.module]
-            for mod in modules:
-                top = mod.split(".")[0]
-                assert top not in {"boto3", "botocore"}, f"AWS SDK import {mod} in {py_file}"
-                if in_domain_or_agent:
-                    assert top not in forbidden_vendor, f"Vendor import {mod} in {py_file}"
-                    assert not mod.startswith("commerce_ai.adapters"), (
-                        f"Adapter import {mod} in {py_file}"
-                    )
+        for mod in get_src_imported_modules(py_file):
+            top = mod.split(".")[0]
+            assert top not in {"boto3", "botocore"}, f"AWS SDK import {mod} in {py_file}"
+            if in_domain_or_agent:
+                assert top not in forbidden_vendor, f"Vendor import {mod} in {py_file}"
+                assert not mod.startswith("commerce_ai.adapters"), (
+                    f"Adapter import {mod} in {py_file}"
+                )
 
 
 def test_feedback_schemas_validation_and_extra_forbid() -> None:

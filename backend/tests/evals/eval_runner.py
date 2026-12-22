@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
-import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -17,7 +15,11 @@ from commerce_ai.adapters.cache.memory import InMemoryTTLCache
 from commerce_ai.adapters.catalog.cached_provider import CachedCatalogProvider
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
-from commerce_ai.adapters.llm.factory import create_llm_client
+from commerce_ai.adapters.llm.factory import (
+    _api_key_for_provider,
+    _parse_model_spec,
+    create_llm_client,
+)
 from commerce_ai.adapters.llm.fake import FakeLLMClient
 from commerce_ai.adapters.observability.pricing import (
     DEFAULT_SERPER_COST_PER_CALL_USD,
@@ -27,8 +29,10 @@ from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.agent.graph import ShoppingAssistantWorkflow
 from commerce_ai.agent.guardrails import validate_llm_output_prose
 from commerce_ai.agent.prompts import PROMPT_VERSION
+from commerce_ai.agent.templates import render_refused_message
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings, scrub_sensitive_text
+from commerce_ai.domain.errors import CatalogProviderError
 from commerce_ai.domain.models import (
     CatalogSearchResult,
     CatalogSourceMode,
@@ -46,6 +50,7 @@ from commerce_ai.domain.models import (
     TurnTraceRecord,
 )
 from commerce_ai.domain.ports import CatalogProvider, LLMClient
+from commerce_ai.domain.ranking import has_standalone_accessory_keyword
 from commerce_ai.domain.resilience import (
     DeadlineBudget,
     bind_deadline_budget,
@@ -89,29 +94,17 @@ LIVE_EVAL_CASE_IDS: tuple[str, ...] = (
     "eval-36-ar-shopping-with-store-stays-shopping",
 )
 
-_ACCESSORY_WORD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"(?<![^\W_])(?:cases?|covers?|protectors?|chargers?|cables?|cords?|"
-        r"straps?|adapters?|sleeves?|holders?|mounts?|skins?)(?![^\W_])",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?<![^\W_])(?:(?:ال)?جراب(?:ات)?|(?:ال)?كفر(?:ات)?|(?:ال)?حافظ(?:ه|ات)?|"
-        r"(?:ال)?اسكرين(?:ه|ات)?|حمايه\s+شاشه|(?:ال)?شاحن|(?:ال)?شواحن|"
-        r"(?:ال)?كابل(?:ات)?|(?:ال)?سلك|(?:ال)?اسلاك|(?:ال)?سوار|(?:ال)?حامل)(?![^\W_])"
-    ),
+_PROVIDER_API_KEY_ENV_VARS: dict[str, str] = {
+    "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+# Verbatim English PII refusal template contains the phrase "national ID numbers", which trips
+# guardrails._PII_PAYMENT_PATTERNS's [a-z0-9-]{6,} suffix check; exact-match allowlist only.
+_CANONICAL_EN_PII_REFUSAL_REPLY = render_refused_message(
+    language="en",
+    reason_code="sensitive_pii_payment",
 )
-_ARABIC_ORTHO_TRANS = str.maketrans(
-    {
-        "\u0622": "\u0627",
-        "\u0623": "\u0627",
-        "\u0625": "\u0627",
-        "\u0671": "\u0627",
-        "\u0629": "\u0647",
-        "\u0649": "\u064a",
-    }
-)
-_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 
 
 class GoldenEvalTurn(BaseModel):
@@ -203,7 +196,7 @@ class EvalSummary(BaseModel):
 
 
 class ProviderEvalPassResult(BaseModel):
-    """Summary of one live provider pass (Gemini or Groq) under shared Serper catalog."""
+    """Summary of one live provider pass (primary or fallback) under shared Serper catalog."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -212,6 +205,7 @@ class ProviderEvalPassResult(BaseModel):
     summary: EvalSummary
     total_cost_usd: Decimal
     aborted_by_cost_cap: bool = False
+    is_fallback: bool = False
 
 
 class LiveEvalReport(BaseModel):
@@ -231,6 +225,7 @@ class LiveEvalReport(BaseModel):
     aborted_by_cost_cap: bool
     passes: tuple[ProviderEvalPassResult, ...]
     skipped_passes: tuple[str, ...] = ()
+    primary_provider: str | None = None
 
 
 class RecordingTracer:
@@ -293,23 +288,38 @@ def _build_scripted_llm(scenario: GoldenEvalScenario) -> FakeLLMClient | None:
 
 
 class _RecordingCatalogProvider:
-    """Wrap any CatalogProvider to record exact offers returned during each turn."""
+    """Wrap any CatalogProvider to record exact offers and billable credits per turn."""
 
     def __init__(
         self,
         inner: CatalogProvider,
         turn_offers: dict[str, ProductOffer],
         pass_offers: dict[str, ProductOffer],
+        pass_offer_credits: dict[str, int],
     ) -> None:
         self._inner = inner
         self._turn_offers = turn_offers
         self._pass_offers = pass_offers
+        self._pass_offer_credits = pass_offer_credits
+        self.turn_billable_credits: int = 0
+
+    def reset_turn(self) -> None:
+        self._turn_offers.clear()
+        self.turn_billable_credits = 0
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
-        res = await self._inner.search_offers(intent)
+        try:
+            res = await self._inner.search_offers(intent)
+        except CatalogProviderError as exc:
+            self.turn_billable_credits += max(0, exc.billable_credits)
+            raise
+        credits = max(0, res.billable_credits)
+        self.turn_billable_credits += credits
         for offer in res.offers:
             self._turn_offers[offer.offer_id] = offer
             self._pass_offers[offer.offer_id] = offer
+            if credits > 0:
+                self._pass_offer_credits[offer.offer_id] = credits
         return res
 
     async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
@@ -373,34 +383,45 @@ def _check_offer_grounding(
             or ranked.offer.url != expected.url
             or ranked.offer.rating != expected.rating
             or ranked.offer.review_count != expected.review_count
+            or ranked.offer.image_url != expected.image_url
+            or ranked.offer.in_stock != expected.in_stock
+            or ranked.offer.fetched_at != expected.fetched_at
         ):
             return False
 
-    if result.status in {TurnStatus.OK, TurnStatus.CLARIFY, TurnStatus.DEGRADED}:
-        mode: Literal["reply", "clarify"] = (
-            "clarify" if result.status == TurnStatus.CLARIFY else "reply"
+    if result.status in {
+        TurnStatus.OK,
+        TurnStatus.CLARIFY,
+        TurnStatus.DEGRADED,
+        TurnStatus.OFF_TOPIC,
+        TurnStatus.REFUSED,
+    }:
+        is_canonical_en_pii_refusal = (
+            result.status == TurnStatus.REFUSED and result.reply == _CANONICAL_EN_PII_REFUSAL_REPLY
         )
-        max_budget = (
-            expected_max_budget
-            if expected_max_budget is not None
-            else (result.active_intent.max_budget if result.active_intent is not None else None)
-        )
-        prose_check = validate_llm_output_prose(
-            result.reply,
-            mode=mode,
-            allowed_offers=result.top_offers,
-            max_budget=max_budget,
-        )
-        if not prose_check.allowed:
-            return False
+        if not is_canonical_en_pii_refusal:
+            mode: Literal["reply", "clarify"] = (
+                "clarify" if result.status == TurnStatus.CLARIFY else "reply"
+            )
+            max_budget = (
+                expected_max_budget
+                if expected_max_budget is not None
+                else (result.active_intent.max_budget if result.active_intent is not None else None)
+            )
+            prose_check = validate_llm_output_prose(
+                result.reply,
+                mode=mode,
+                allowed_offers=result.top_offers,
+                max_budget=max_budget,
+            )
+            if not prose_check.allowed:
+                return False
 
     return True
 
 
 def _contains_accessory_keyword(title: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", title).lower()
-    normalized = _ARABIC_DIACRITICS_RE.sub("", normalized).translate(_ARABIC_ORTHO_TRANS)
-    return any(pattern.search(normalized) is not None for pattern in _ACCESSORY_WORD_PATTERNS)
+    return has_standalone_accessory_keyword(title)
 
 
 async def evaluate_scenarios(
@@ -419,8 +440,11 @@ async def evaluate_scenarios(
     if not scenarios:
         raise ValueError("scenarios must not be empty")
 
-    seed_provider = SeedCatalogProvider()
-    base_catalog: CatalogProvider = catalog_provider_override or seed_provider
+    base_catalog: CatalogProvider = (
+        catalog_provider_override
+        if catalog_provider_override is not None
+        else SeedCatalogProvider()
+    )
     base_settings = (
         pricing_settings
         if pricing_settings is not None
@@ -438,6 +462,8 @@ async def evaluate_scenarios(
     )
     pass_response_cache = InMemoryTTLCache(max_entries=256) if response_cache_active else None
     pass_verified_offers: dict[str, ProductOffer] = {}
+    pass_offer_credits: dict[str, int] = {}
+    pass_last_live_credits: int | None = None
 
     case_results: list[EvalCaseResult] = []
     billable_uncached_turn_costs: list[Decimal] = []
@@ -487,6 +513,7 @@ async def evaluate_scenarios(
             cached_catalog,
             turn_catalog_offers,
             pass_verified_offers,
+            pass_offer_credits,
         )
         session_repo = InMemorySessionStore(max_turns=10)
         tracer = RecordingTracer()
@@ -522,7 +549,7 @@ async def evaluate_scenarios(
                 )
                 break
 
-            turn_catalog_offers.clear()
+            recording_catalog.reset_turn()
             trace_start = len(tracer.turn_traces)
             budget_token = None
             if get_current_deadline_budget() is None:
@@ -845,28 +872,74 @@ async def evaluate_scenarios(
                         f"turn {turn_idx}: tier_used={trace.tier_used} != "
                         f"expected={turn.expected_tier_used}"
                     )
-                effective_mode = (
-                    CatalogSourceMode.LIVE
-                    if (live_tolerant or (trace.catalog_called and not trace.catalog_cache_hit))
-                    and trace.catalog_called
-                    else trace.catalog_source_mode
+                observed_catalog_credits = recording_catalog.turn_billable_credits
+                if observed_catalog_credits > 0:
+                    pass_last_live_credits = observed_catalog_credits
+
+                is_uncached_seed_estimate = (
+                    trace.catalog_called
+                    and not trace.catalog_cache_hit
+                    and trace.catalog_source_mode == CatalogSourceMode.SEED
                 )
-                actual_turn_cost = calculate_turn_cost(
-                    trace.llm_calls,
-                    catalog_called=trace.catalog_called,
-                    catalog_source_mode=effective_mode,
-                    catalog_cache_hit=trace.catalog_cache_hit,
-                    serper_cost_per_call_usd=serper_unit_cost,
-                )
+                if trace.cost is not None and not is_uncached_seed_estimate:
+                    actual_turn_cost = trace.cost
+                else:
+                    actual_credits = 1 if is_uncached_seed_estimate else observed_catalog_credits
+                    actual_turn_cost = calculate_turn_cost(
+                        trace.llm_calls,
+                        catalog_called=trace.catalog_called,
+                        catalog_source_mode=(
+                            CatalogSourceMode.LIVE
+                            if is_uncached_seed_estimate
+                            else trace.catalog_source_mode
+                        ),
+                        catalog_cache_hit=trace.catalog_cache_hit,
+                        serper_cost_per_call_usd=serper_unit_cost,
+                        catalog_credits=actual_credits,
+                    )
                 cumulative_cost_usd += actual_turn_cost.total_cost_usd
 
                 if trace.catalog_called or trace.cache_layer == "l2":
+                    if observed_catalog_credits > 0:
+                        uncached_credits = observed_catalog_credits
+                    elif (
+                        trace.cost is not None
+                        and trace.cost.catalog_search_cost_usd > Decimal("0")
+                        and serper_unit_cost > Decimal("0")
+                    ):
+                        uncached_credits = max(
+                            1,
+                            int(
+                                (
+                                    trace.cost.catalog_search_cost_usd / serper_unit_cost
+                                ).to_integral_value()
+                            ),
+                        )
+                    elif (
+                        trace.catalog_called
+                        and not trace.catalog_cache_hit
+                        and not is_uncached_seed_estimate
+                    ):
+                        uncached_credits = 0
+                    else:
+                        offer_credits = [
+                            pass_offer_credits[item.offer.offer_id]
+                            for item in result.top_offers
+                            if item.offer.offer_id in pass_offer_credits
+                        ]
+                        if offer_credits:
+                            uncached_credits = max(offer_credits)
+                        elif pass_last_live_credits is not None:
+                            uncached_credits = pass_last_live_credits
+                        else:
+                            uncached_credits = 1
                     uncached_turn_cost = calculate_turn_cost(
                         trace.llm_calls,
                         catalog_called=True,
                         catalog_source_mode=CatalogSourceMode.LIVE,
                         catalog_cache_hit=False,
                         serper_cost_per_call_usd=serper_unit_cost,
+                        catalog_credits=uncached_credits,
                     )
                 else:
                     uncached_turn_cost = actual_turn_cost
@@ -941,13 +1014,31 @@ async def evaluate_scenarios(
     )
 
 
-def _has_secret(value: object) -> bool:
-    if value is None:
-        return False
-    get_secret = getattr(value, "get_secret_value", None)
-    if callable(get_secret):
-        return bool(str(get_secret()).strip())
-    return bool(str(value).strip())
+def provider_api_key_env_var(provider: str) -> str:
+    """Return canonical environment variable name for a configured LLM provider."""
+    normalized = provider.strip().lower()
+    return _PROVIDER_API_KEY_ENV_VARS.get(normalized, f"{normalized.upper()}_API_KEY")
+
+
+def resolve_live_eval_pass_specs(
+    settings: AppSettings,
+) -> tuple[tuple[str, str, bool, bool], ...]:
+    """Resolve primary and fallback pass specs dynamically from AppSettings (F-102).
+
+    Returns ``(provider_name, model_spec, key_present, is_fallback_pass)`` tuples.
+    """
+    primary_provider, _ = _parse_model_spec(settings.llm_primary_model)
+    primary_key_present = _api_key_for_provider(settings, primary_provider) is not None
+    specs: list[tuple[str, str, bool, bool]] = [
+        (primary_provider, settings.llm_primary_model, primary_key_present, False),
+    ]
+    if settings.llm_fallback_model:
+        fallback_provider, _ = _parse_model_spec(settings.llm_fallback_model)
+        fallback_key_present = _api_key_for_provider(settings, fallback_provider) is not None
+        specs.append((fallback_provider, settings.llm_fallback_model, fallback_key_present, True))
+    else:
+        specs.append(("fallback", "", False, True))
+    return tuple(specs)
 
 
 def resolve_live_eval_scenarios(
@@ -981,7 +1072,7 @@ async def run_live_eval_suite(
     catalog_provider_override: CatalogProvider | None = None,
     scenarios: Sequence[GoldenEvalScenario] | None = None,
 ) -> LiveEvalReport:
-    """Run sequential Gemini and Groq live passes with real Serper and strict spend caps."""
+    """Run sequential primary & fallback live passes with real Serper and strict spend caps."""
     effective_max_cases = max(1, min(LIVE_EVAL_MAX_CASES_LIMIT, int(max_cases)))
     selected = resolve_live_eval_scenarios(
         scenarios,
@@ -998,15 +1089,8 @@ async def run_live_eval_suite(
         serper_settings = settings.model_copy(update={"catalog_mode": "serper"})
         catalog_provider = create_catalog_provider(serper_settings)
 
-    pass_specs: list[tuple[str, str, bool, bool]] = [
-        ("gemini", settings.llm_primary_model, _has_secret(settings.gemini_api_key), False),
-        (
-            "groq",
-            settings.llm_fallback_model or "groq/llama-3.3-70b-versatile",
-            _has_secret(settings.groq_api_key) and bool(settings.llm_fallback_model),
-            True,
-        ),
-    ]
+    pass_specs = resolve_live_eval_pass_specs(settings)
+    primary_provider = pass_specs[0][0]
 
     passes: list[ProviderEvalPassResult] = []
     skipped_passes: list[str] = []
@@ -1015,12 +1099,14 @@ async def run_live_eval_suite(
 
     try:
         for provider_name, model_spec, key_present, is_fallback_pass in pass_specs:
-            custom_factory = (
-                llm_client_factories.get(provider_name)
-                if llm_client_factories is not None
-                else None
-            )
-            if custom_factory is None and not key_present:
+            custom_factory: Callable[[AppSettings], LLMClient | None] | None = None
+            if llm_client_factories is not None and model_spec:
+                custom_factory = (
+                    llm_client_factories.get(model_spec)
+                    or llm_client_factories.get("fallback" if is_fallback_pass else "primary")
+                    or llm_client_factories.get(provider_name)
+                )
+            if not model_spec or (custom_factory is None and not key_present):
                 skipped_passes.append(provider_name)
                 continue
 
@@ -1079,6 +1165,7 @@ async def run_live_eval_suite(
                     summary=summary,
                     total_cost_usd=summary.total_cost_usd,
                     aborted_by_cost_cap=summary.aborted_by_cost_cap,
+                    is_fallback=is_fallback_pass,
                 )
             )
     finally:
@@ -1100,6 +1187,7 @@ async def run_live_eval_suite(
         aborted_by_cost_cap=aborted,
         passes=tuple(passes),
         skipped_passes=tuple(skipped_passes),
+        primary_provider=primary_provider,
     )
 
 
@@ -1112,6 +1200,7 @@ def validate_live_eval_report(
     min_pass_rate: float = LIVE_EVAL_MIN_PASS_RATE,
     min_llm_success_ratio: float = LIVE_EVAL_MIN_LLM_SUCCESS_RATIO,
     max_rule_fallback_rate: float = LIVE_EVAL_MAX_RULE_FALLBACK_RATE,
+    expected_primary_provider: str | None = None,
 ) -> list[str]:
     """Return all live-eval gate violations (empty list means gate passed)."""
     errors: list[str] = []
@@ -1119,6 +1208,7 @@ def validate_live_eval_report(
         errors.append("selected_cases must be > 0 (empty scenario list cannot pass)")
     if len(report.passes) < 1:
         errors.append("at least 1 provider pass must execute")
+    resolved_primary = expected_primary_provider or report.primary_provider
     if not allow_missing_fallback:
         if report.skipped_passes:
             errors.append(
@@ -1128,6 +1218,14 @@ def validate_live_eval_report(
         if len(report.passes) < 2:
             errors.append(
                 f"expected primary + fallback passes (>=2), executed {len(report.passes)}"
+            )
+    elif resolved_primary is not None:
+        primary_executed = any(
+            p.provider == resolved_primary and not p.is_fallback for p in report.passes
+        )
+        if not primary_executed:
+            errors.append(
+                f"primary {resolved_primary} pass was skipped even with allow_missing_fallback=True"
             )
     elif "gemini" in report.skipped_passes:
         errors.append("primary gemini pass was skipped even with allow_missing_fallback=True")

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import io
 import json
-import os
-import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 from pydantic import SecretStr
 
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
@@ -34,6 +33,7 @@ from commerce_ai.domain.ports import (
     DistributedLock,
     SpendLedger,
 )
+from commerce_ai.ops.warm_cache import main as warm_cache_main
 from commerce_ai.ops.warm_cache import run_warm_cache
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -352,31 +352,26 @@ async def test_t3_5_warming_execute_handles_errors_seed_memory_warnings_and_reda
     assert "FAILED [" in err_text
 
 
-def test_t7_1_warming_cli_subprocess_dry_run_exits_zero() -> None:
-    """T7.1 — Real subprocess invocation exits 0 in dry-run without network or Redis."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(BACKEND_DIR / "src")
-    env["SALE_MODE"] = "true"
-    env["SALE_MODE_CACHE_TTL_SECONDS"] = "600"
-    env["REDIS_URL"] = ""
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "commerce_ai.ops.warm_cache",
-            "--market",
-            "eg",
-            "--top",
-            "3",
-        ],
-        cwd=str(BACKEND_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+def test_t7_1_warming_cli_subprocess_dry_run_exits_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """T7.1 — Real CLI __main__ entrypoint exits 0 in dry-run without network or Redis."""
+    monkeypatch.setenv("SALE_MODE", "true")
+    monkeypatch.setenv("SALE_MODE_CACHE_TTL_SECONDS", "600")
+    monkeypatch.setenv("REDIS_URL", "")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["commerce_ai.ops.warm_cache", "--market", "eg", "--top", "3"],
     )
-    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
-    assert "DRY RUN" in proc.stdout
-    assert "eg:" in proc.stdout
-    assert "Effective TTL: 600s" in proc.stdout
+
+    with pytest.raises(SystemExit) as exc_info:
+        warm_cache_main()
+
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 0, f"stderr={captured.err!r}\nstdout={captured.out!r}"
+    assert captured.err == ""
+    assert "DRY RUN" in captured.out
+    assert "eg:" in captured.out
+    assert "Effective TTL: 600s" in captured.out

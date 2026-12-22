@@ -17,6 +17,7 @@ import json
 import re
 from collections.abc import Iterator
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -76,12 +77,15 @@ FORBIDDEN_MANAGED_POLICY_MARKERS = (
 SHA_PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 
 
-class _CloudFormationSafeLoader(yaml.SafeLoader):
+_BaseSafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _CloudFormationSafeLoader(_BaseSafeLoader):  # type: ignore[valid-type, misc]
     """YAML SafeLoader that safely parses CloudFormation short-form intrinsic tags."""
 
 
 def _cfn_tag_constructor(
-    loader: yaml.SafeLoader,
+    loader: Any,
     tag_suffix: str,
     node: yaml.Node,
 ) -> dict[str, Any]:
@@ -103,18 +107,40 @@ for _tag in CFN_INTRINSIC_TAGS:
     )
 
 
+@lru_cache(maxsize=64)
+def _load_cfn_yaml_cached(resolved_path: str, mtime_ns: int, size: int) -> dict[str, Any]:
+    _ = (mtime_ns, size)
+    data = yaml.load(
+        Path(resolved_path).read_text(encoding="utf-8"),
+        Loader=_CloudFormationSafeLoader,
+    )
+    assert isinstance(data, dict), f"Expected top-level mapping in {resolved_path}"
+    return data
+
+
 def _load_cfn_yaml(path: Path) -> dict[str, Any]:
     assert path.is_file(), f"Missing CloudFormation template: {path}"
-    data = yaml.load(path.read_text(encoding="utf-8"), Loader=_CloudFormationSafeLoader)
-    assert isinstance(data, dict), f"Expected top-level mapping in {path}"
+    stat = path.stat()
+    return copy.deepcopy(_load_cfn_yaml_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size))
+
+
+@lru_cache(maxsize=64)
+def _load_plain_yaml_cached(resolved_path: str, mtime_ns: int, size: int) -> dict[str, Any]:
+    _ = (mtime_ns, size)
+    data = yaml.load(
+        Path(resolved_path).read_text(encoding="utf-8"),
+        Loader=_BaseSafeLoader,
+    )
+    assert isinstance(data, dict), f"Expected top-level mapping in {resolved_path}"
     return data
 
 
 def _load_plain_yaml(path: Path) -> dict[str, Any]:
     assert path.is_file(), f"Missing YAML file: {path}"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert isinstance(data, dict), f"Expected top-level mapping in {path}"
-    return data
+    stat = path.stat()
+    return copy.deepcopy(
+        _load_plain_yaml_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    )
 
 
 def _load_json(path: Path) -> dict[str, Any]:

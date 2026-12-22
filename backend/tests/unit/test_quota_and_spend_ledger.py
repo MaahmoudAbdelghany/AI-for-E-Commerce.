@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import io
 import json
 import logging
@@ -29,6 +28,7 @@ from commerce_ai.adapters.quota import (
 )
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.ports import DailyQuotaStore, SpendLedger
+from tests.conftest import get_src_imported_modules
 
 
 class _FakeClock:
@@ -507,14 +507,7 @@ def test_hexagonal_boundary_zero_redis_imports_in_domain_agent_api() -> None:
         py_files = sorted(pkg_dir.rglob("*.py"))
         assert len(py_files) >= 1
         for file_path in py_files:
-            tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
-            imported: list[str] = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    imported.extend(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                    imported.append(node.module)
-            for mod in imported:
+            for mod in get_src_imported_modules(file_path):
                 assert mod != "redis" and not mod.startswith("redis."), (
                     f"Forbidden redis import {mod!r} found in {pkg}/{file_path.name}"
                 )

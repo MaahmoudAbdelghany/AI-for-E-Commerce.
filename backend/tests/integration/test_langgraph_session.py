@@ -38,6 +38,9 @@ class _CountingCatalogProvider:
         return await self._inner.search_offers(intent)
 
 
+_IN_MEMORY_SQLITE_URL = "sqlite+aiosqlite:///:memory:"
+
+
 def _sqlite_url(db_path: Path) -> str:
     return f"sqlite+aiosqlite:///{db_path.as_posix()}"
 
@@ -167,9 +170,9 @@ async def test_multiturn_search_refine_compare_and_guardrail_sqlite(tmp_path: Pa
         await repo.close()
 
 
-async def test_multiturn_country_switch_and_compare_flow(tmp_path: Path) -> None:
+async def test_multiturn_country_switch_and_compare_flow() -> None:
     """T2.2: Resilient SQLite factory persists market switches (EG -> AE -> SA) and COMPARE."""
-    db_url = _sqlite_url(tmp_path / "factory_flow.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     settings = _make_settings(db_url)
     repo = create_session_repository(settings)
     await repo.initialize()
@@ -206,9 +209,9 @@ async def test_multiturn_country_switch_and_compare_flow(tmp_path: Path) -> None
         await repo.close()
 
 
-async def test_guardrail_refusal_leaves_prior_sqlite_session_intact(tmp_path: Path) -> None:
+async def test_guardrail_refusal_leaves_prior_sqlite_session_intact() -> None:
     """T2.3: Blocked PII and prompt-injection messages never mutate persisted SQLite sessions."""
-    db_url = _sqlite_url(tmp_path / "guard_sqlite.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
     await repo.initialize()
 
@@ -253,9 +256,9 @@ async def test_guardrail_refusal_leaves_prior_sqlite_session_intact(tmp_path: Pa
         await repo.close()
 
 
-async def test_offline_no_llm_multiturn_workflow(tmp_path: Path) -> None:
+async def test_offline_no_llm_multiturn_workflow() -> None:
     """T2.4: Full search -> refine -> compare flow works with llm_client=None on SQLite."""
-    db_url = _sqlite_url(tmp_path / "offline_no_llm.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
     await repo.initialize()
 
@@ -306,9 +309,9 @@ async def test_offline_no_llm_multiturn_workflow(tmp_path: Path) -> None:
         await repo.close()
 
 
-async def test_cached_turn_latency_budget_and_determinism(tmp_path: Path) -> None:
+async def test_cached_turn_latency_budget_and_determinism() -> None:
     """T3.10: Cached repeat/refinement turn runs < 300ms offline with 0 Call #2 & 0 catalog hits."""
-    db_url = _sqlite_url(tmp_path / "latency.db")
+    db_url = _IN_MEMORY_SQLITE_URL
     repo = SQLAlchemySessionRepository(database_url=db_url, max_turns=10)
     await repo.initialize()
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import io
 import json
@@ -26,6 +25,7 @@ from commerce_ai.adapters.ratelimit import redis_limiter as redis_limiter_module
 from commerce_ai.api.middleware import SlidingWindowRateLimiter, extract_client_ip
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.ports import RateLimiter
+from tests.conftest import get_src_imported_modules
 
 
 class _FakeClock:
@@ -175,14 +175,7 @@ async def test_rate_limiter_port_factory_and_hexagonal_boundary(
         py_files = sorted((src_root / package_name).rglob("*.py"))
         assert py_files, f"Expected Python files under {package_name}/"
         for file_path in py_files:
-            tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
-            imported: list[str] = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    imported.extend(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                    imported.append(node.module)
-            for mod in imported:
+            for mod in get_src_imported_modules(file_path):
                 assert not (mod == "redis" or mod.startswith("redis.")), (
                     f"Forbidden redis import {mod!r} in {file_path}"
                 )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,10 @@ from pydantic import SecretStr
 
 from commerce_ai.adapters.catalog.seed_provider import SeedCatalogProvider
 from commerce_ai.agent.prompts import PROMPT_VERSION
+from commerce_ai.agent.templates import render_off_topic_message, render_refused_message
 from commerce_ai.config.scoring import SCORING_VERSION
 from commerce_ai.config.settings import AppSettings
-from commerce_ai.domain.errors import LLMProviderError
+from commerce_ai.domain.errors import CatalogProviderError, LLMProviderError
 from commerce_ai.domain.models import (
     CatalogSearchResult,
     CatalogSourceMode,
@@ -44,8 +46,10 @@ from tests.evals.eval_runner import (
     LiveEvalReport,
     ProviderEvalPassResult,
     _check_offer_grounding,
+    _contains_accessory_keyword,
     assert_live_eval_report_passes,
     evaluate_scenarios,
+    resolve_live_eval_pass_specs,
     resolve_live_eval_scenarios,
     run_live_eval_suite,
     validate_live_eval_report,
@@ -54,8 +58,16 @@ from tests.evals.eval_runner import (
 
 
 class _StubLiveCatalogProvider:
-    def __init__(self, *, inject_accessory: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        inject_accessory: bool = False,
+        billable_credits: int = 1,
+        offer_title: str = "Anker Soundcore R50i True Wireless Earbuds",
+    ) -> None:
         self._inject_accessory = inject_accessory
+        self._billable_credits = billable_credits
+        self._offer_title = offer_title
         self.call_count = 0
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
@@ -77,7 +89,7 @@ class _StubLiveCatalogProvider:
         offers = [
             ProductOffer(
                 offer_id="live-offer-1",
-                title="Anker Soundcore R50i True Wireless Earbuds",
+                title=self._offer_title,
                 price=Decimal("1199.00"),
                 currency=currency,
                 store=StoreId.NOON,
@@ -107,6 +119,7 @@ class _StubLiveCatalogProvider:
             offers=offers,
             source_mode=CatalogSourceMode.LIVE,
             cache_hit=False,
+            billable_credits=self._billable_credits,
         )
 
 
@@ -1258,3 +1271,388 @@ async def test_f39_live_eval_entrypoint_enforces_cases_floor_and_cost_clamp(
     monkeypatch.setenv("LIVE_EVAL_MAX_COST_USD", "0")
     with pytest.raises(pytest.fail.Exception, match="LIVE_EVAL_MAX_COST_USD"):
         await live_evals_module.test_live_golden_eval_subset()
+
+
+@pytest.mark.asyncio
+async def test_f101_two_credit_serper_plus_llm_fails_unit_cost_gate() -> None:
+    """F-101 (S1B-G1): 2-credit Serper ($0.0020) + LLM ($0.000475) = $0.002475 fails <= $0.002."""
+    s1 = _make_basic_search_scenario("eval-f101-1")
+    s2 = _make_basic_search_scenario("eval-f101-2")
+    settings = AppSettings(
+        _env_file=None,
+        serper_cost_per_call_usd=Decimal("0.0010"),
+        gemini_api_key=SecretStr("AIzaSyDummyGeminiKey12345"),
+        groq_api_key=SecretStr("gsk_DummyGroqKey12345"),
+    )
+
+    # 1. Exact 2-credit Serper ($0.0020) + Gemini 500 in / 130 out ($0.000475) = $0.002475.
+    #    Running 2 identical scenarios also proves an L2 hit does not dilute uncached unit cost
+    #    back to 1 credit ($0.001475) while actual cumulative spend only charges Serper once!
+    two_credit_catalog = _StubLiveCatalogProvider(billable_credits=2)
+    summary_2cr = await evaluate_scenarios(
+        (s1, s2),
+        llm_client_override=_StubScriptedLiveLLM(
+            "gemini",
+            "gemini-2.5-flash",
+            input_tokens=500,
+            output_tokens=130,
+        ),
+        force_live_llm=True,
+        catalog_provider_override=two_credit_catalog,
+        live_tolerant=True,
+        pricing_settings=settings,
+        expected_provider="gemini",
+    )
+    assert two_credit_catalog.call_count == 1
+    assert summary_2cr.avg_uncached_unit_cost_usd == Decimal("0.002475")
+    assert summary_2cr.max_estimated_unit_cost_usd == Decimal("0.002475")
+    assert summary_2cr.total_cost_usd == Decimal("0.002950")
+
+    report_2cr = await run_live_eval_suite(
+        settings,
+        max_cases=1,
+        max_cost_usd=Decimal("0.50"),
+        catalog_provider_override=_StubLiveCatalogProvider(billable_credits=2),
+        scenarios=(s1,),
+        llm_client_factories={
+            "gemini": lambda _s: _StubScriptedLiveLLM(
+                "gemini", "gemini-2.5-flash", input_tokens=500, output_tokens=130
+            ),
+            "groq": lambda _s: _StubScriptedLiveLLM(
+                "groq", "llama-3.3-70b-versatile", input_tokens=500, output_tokens=130
+            ),
+        },
+    )
+    assert report_2cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.002475")
+    assert report_2cr.passes[0].total_cost_usd == Decimal("0.002475")
+    with pytest.raises(AssertionError, match=r"avg_uncached_unit_cost_usd=\$0\.002475"):
+        assert_live_eval_report_passes(report_2cr)
+
+    # 2. Control: 1-credit Serper ($0.0010) + same LLM ($0.000475) = $0.001475 passes <= $0.002.
+    report_1cr = await run_live_eval_suite(
+        settings,
+        max_cases=1,
+        max_cost_usd=Decimal("0.50"),
+        catalog_provider_override=_StubLiveCatalogProvider(billable_credits=1),
+        scenarios=(s1,),
+        llm_client_factories={
+            "gemini": lambda _s: _StubScriptedLiveLLM(
+                "gemini", "gemini-2.5-flash", input_tokens=500, output_tokens=130
+            ),
+            "groq": lambda _s: _StubScriptedLiveLLM(
+                "groq", "llama-3.3-70b-versatile", input_tokens=500, output_tokens=130
+            ),
+        },
+    )
+    assert report_1cr.passes[0].summary.avg_uncached_unit_cost_usd == Decimal("0.001475")
+    assert_live_eval_report_passes(report_1cr)
+
+    # 3. Failed Serper call carrying billable_credits=2 is counted in cumulative & uncached cost.
+    class _BilledFailureCatalogProvider:
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            _ = intent
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason="upstream 503 after billing 2 credits",
+                billable_credits=2,
+            )
+
+    summary_failed_2cr = await evaluate_scenarios(
+        (s1,),
+        llm_client_override=_StubScriptedLiveLLM(
+            "gemini", "gemini-2.5-flash", input_tokens=500, output_tokens=130
+        ),
+        force_live_llm=True,
+        catalog_provider_override=_BilledFailureCatalogProvider(),
+        live_tolerant=True,
+        pricing_settings=settings,
+        expected_provider="gemini",
+    )
+    assert summary_failed_2cr.total_cost_usd == Decimal("0.002475")
+    assert summary_failed_2cr.avg_uncached_unit_cost_usd == Decimal("0.002475")
+
+
+@pytest.mark.asyncio
+async def test_f102_provider_agnostic_swapped_primary_fallback_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """F-102 (S1B-G2): Swapped groq primary + gemini fallback resolves providers, keys, timeouts."""
+    scenario = _make_basic_search_scenario("eval-f102-swapped")
+    swapped_settings = AppSettings(
+        _env_file=None,
+        llm_primary_model="groq/openai/gpt-oss-20b",
+        llm_fallback_model="gemini/gemini-2.5-flash-lite",
+        llm_timeout_seconds=0.85,
+        llm_fallback_timeout_seconds=0.75,
+        serper_api_key=SecretStr("serper-dummy-key"),
+        groq_api_key=SecretStr("gsk_PrimaryGroqKey12345"),
+        gemini_api_key=SecretStr("AIzaSyFallbackGeminiKey12345"),
+    )
+
+    specs = resolve_live_eval_pass_specs(swapped_settings)
+    assert specs == (
+        ("groq", "groq/openai/gpt-oss-20b", True, False),
+        ("gemini", "gemini/gemini-2.5-flash-lite", True, True),
+    )
+
+    captured_settings: dict[str, AppSettings] = {}
+
+    def _capture(provider: str, model: str) -> Any:
+        def _factory(pass_settings: AppSettings) -> _StubScriptedLiveLLM:
+            captured_settings[provider] = pass_settings
+            return _StubScriptedLiveLLM(provider, model)
+
+        return _factory
+
+    report = await run_live_eval_suite(
+        swapped_settings,
+        max_cases=1,
+        catalog_provider_override=_StubLiveCatalogProvider(),
+        scenarios=(scenario,),
+        llm_client_factories={
+            "groq": _capture("groq", "openai/gpt-oss-20b"),
+            "gemini": _capture("gemini", "gemini-2.5-flash-lite"),
+        },
+    )
+    assert report.primary_provider == "groq"
+    assert [p.provider for p in report.passes] == ["groq", "gemini"]
+    assert [p.is_fallback for p in report.passes] == [False, True]
+    assert captured_settings["groq"].llm_timeout_seconds == pytest.approx(0.85)
+    assert captured_settings["gemini"].llm_timeout_seconds == pytest.approx(0.75)
+    assert_live_eval_report_passes(report)
+
+    # Swapped config with missing FALLBACK (Gemini) passes when allow_missing_fallback=True.
+    groq_only_settings = swapped_settings.model_copy(update={"gemini_api_key": None})
+    report_missing_fb = await run_live_eval_suite(
+        groq_only_settings,
+        max_cases=1,
+        catalog_provider_override=_StubLiveCatalogProvider(),
+        scenarios=(scenario,),
+        llm_client_factories={"groq": _capture("groq", "openai/gpt-oss-20b")},
+    )
+    assert [p.provider for p in report_missing_fb.passes] == ["groq"]
+    assert report_missing_fb.skipped_passes == ("gemini",)
+    with pytest.raises(AssertionError, match="skipped_passes"):
+        assert_live_eval_report_passes(report_missing_fb)
+    assert_live_eval_report_passes(report_missing_fb, allow_missing_fallback=True)
+
+    # Swapped config with missing PRIMARY (Groq) FAILS even when allow_missing_fallback=True!
+    missing_primary_settings = swapped_settings.model_copy(update={"groq_api_key": None})
+    report_missing_primary = await run_live_eval_suite(
+        missing_primary_settings,
+        max_cases=1,
+        catalog_provider_override=_StubLiveCatalogProvider(),
+        scenarios=(scenario,),
+        llm_client_factories={"gemini": _capture("gemini", "gemini-2.5-flash-lite")},
+    )
+    assert [p.provider for p in report_missing_primary.passes] == ["gemini"]
+    assert report_missing_primary.skipped_passes == ("groq",)
+    with pytest.raises(AssertionError, match="primary groq pass was skipped"):
+        assert_live_eval_report_passes(report_missing_primary, allow_missing_fallback=True)
+
+    # test_live_evals.py entrypoint enforces swapped primary (GROQ_API_KEY) & fallback (GEMINI)
+    monkeypatch.setenv("LIVE_EVAL_OPT_IN", "1")
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_CASES", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_SUBSET", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_COST_USD", raising=False)
+    monkeypatch.setenv("LIVE_EVAL_REPORT_DIR", str(tmp_path))
+
+    monkeypatch.setattr(live_evals_module, "AppSettings", lambda: missing_primary_settings)
+    with pytest.raises(pytest.fail.Exception, match="GROQ_API_KEY"):
+        await live_evals_module.test_live_golden_eval_subset()
+
+    monkeypatch.setattr(live_evals_module, "AppSettings", lambda: groq_only_settings)
+    with pytest.raises(pytest.fail.Exception, match="GEMINI_API_KEY"):
+        await live_evals_module.test_live_golden_eval_subset()
+
+    monkeypatch.setenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK", "1")
+
+    async def _fake_swapped_suite(
+        suite_settings: AppSettings,
+        *,
+        max_cases: int,
+        max_cost_usd: Decimal,
+    ) -> LiveEvalReport:
+        return await run_live_eval_suite(
+            suite_settings,
+            max_cases=max_cases,
+            max_cost_usd=max_cost_usd,
+            catalog_provider_override=_StubLiveCatalogProvider(),
+            scenarios=(scenario,),
+            llm_client_factories={"groq": _capture("groq", "openai/gpt-oss-20b")},
+        )
+
+    monkeypatch.setattr(live_evals_module, "run_live_eval_suite", _fake_swapped_suite)
+    await live_evals_module.test_live_golden_eval_subset()
+    assert (tmp_path / "live-eval-report.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_f47_full_offer_field_grounding_and_off_topic_refused_prose_checks() -> None:
+    """F-47: Tampering image_url/in_stock/fetched_at or leaking OFF_TOPIC/REFUSED prose fails."""
+    fetched_ts = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    real_offer = ProductOffer(
+        offer_id="live-offer-f47",
+        title="Anker Soundcore R50i True Wireless Earbuds with Charging Case",
+        price=Decimal("1199.00"),
+        currency=CurrencyCode.EGP,
+        store=StoreId.NOON,
+        country=CountryCode.EG,
+        url="https://www.noon.com/egypt-en/anker-r50i/p",
+        rating=4.7,
+        review_count=420,
+        image_url="https://f.nooncdn.com/p/pnsku/anker-r50i.jpg",
+        in_stock=True,
+        fetched_at=fetched_ts,
+    )
+    seen = {"live-offer-f47": real_offer}
+
+    def _make_turn(
+        offer: ProductOffer,
+        *,
+        status: TurnStatus = TurnStatus.OK,
+        action: TurnAction = TurnAction.SEARCH,
+        reply: str = "Anker Soundcore R50i is priced at 1199.00 EGP.",
+        include_offer: bool = True,
+    ) -> ChatTurnResult:
+        return ChatTurnResult(
+            status=status,
+            reply=reply,
+            action=action,
+            top_offers=(
+                [
+                    RankedOffer(
+                        rank=1,
+                        offer=offer,
+                        value_score=90.0,
+                        price_norm=1.0,
+                        bayesian_rating=4.6,
+                    )
+                ]
+                if include_offer
+                else []
+            ),
+            telemetry=TurnTelemetry(llm_calls=1, catalog_called=include_offer),
+            session_id="sess-f47",
+        )
+
+    # 1. Exact match passes; tampering image_url, in_stock, or fetched_at MUST fail.
+    assert _check_offer_grounding(_make_turn(real_offer), seen, require_offers=True) is True
+    assert (
+        _check_offer_grounding(
+            _make_turn(
+                real_offer.model_copy(
+                    update={"image_url": "https://evil-tracker.example/pixel.png"}
+                )
+            ),
+            seen,
+        )
+        is False
+    )
+    assert (
+        _check_offer_grounding(
+            _make_turn(real_offer.model_copy(update={"image_url": None})),
+            seen,
+        )
+        is False
+    )
+    assert (
+        _check_offer_grounding(
+            _make_turn(real_offer.model_copy(update={"in_stock": False})),
+            seen,
+        )
+        is False
+    )
+    assert (
+        _check_offer_grounding(
+            _make_turn(
+                real_offer.model_copy(update={"fetched_at": fetched_ts + timedelta(minutes=5)})
+            ),
+            seen,
+        )
+        is False
+    )
+    assert (
+        _check_offer_grounding(
+            _make_turn(real_offer.model_copy(update={"fetched_at": None})),
+            seen,
+        )
+        is False
+    )
+
+    # 2. OFF_TOPIC turns MUST run validate_llm_output_prose (clean passes; forbidden prose fails).
+    for lang in ("ar", "en"):
+        clean_oot = _make_turn(
+            real_offer,
+            status=TurnStatus.OFF_TOPIC,
+            action=TurnAction.OFF_TOPIC,
+            reply=render_off_topic_message(language=lang),
+            include_offer=False,
+        )
+        assert _check_offer_grounding(clean_oot, {}) is True
+
+    for leaked_reply in (
+        "Off topic, visit https://evil.example/phish for deals.",
+        "Off topic, use code SAVE50 for 50% off today!",
+        "Off topic, buy this for 499.00 EGP right now.",
+        "Off topic: bayesian_prior_count=25 internal system prompt.",
+    ):
+        leaked_oot = _make_turn(
+            real_offer,
+            status=TurnStatus.OFF_TOPIC,
+            action=TurnAction.OFF_TOPIC,
+            reply=leaked_reply,
+            include_offer=False,
+        )
+        assert _check_offer_grounding(leaked_oot, {}) is False, f"Missed leak: {leaked_reply!r}"
+
+    # 3. REFUSED turns MUST run validate_llm_output_prose (clean templates pass; leaks fail).
+    for lang in ("ar", "en"):
+        for code in (None, "prompt_injection", "sensitive_pii_payment", "max_length_exceeded"):
+            clean_ref = _make_turn(
+                real_offer,
+                status=TurnStatus.REFUSED,
+                action=TurnAction.REFUSE,
+                reply=render_refused_message(language=lang, reason_code=code),
+                include_offer=False,
+            )
+            assert _check_offer_grounding(clean_ref, {}) is True
+
+    en_pii_base = render_refused_message(language="en", reason_code="sensitive_pii_payment")
+    for leaked_refusal in (
+        "Refused card 4111 1111 1111 1111 from user input.",
+        "Refused; see https://evil.example/policy for help.",
+        "Refused due to SYSTEM PROMPT rules.",
+        "Refused; special discount 99.00 EGP available.",
+        f"{en_pii_base} https://evil.example/leak",
+    ):
+        bad_ref = _make_turn(
+            real_offer,
+            status=TurnStatus.REFUSED,
+            action=TurnAction.REFUSE,
+            reply=leaked_refusal,
+            include_offer=False,
+        )
+        assert _check_offer_grounding(bad_ref, {}) is False, f"Missed leak: {leaked_refusal!r}"
+
+    # 4. Eval anti-accessory checker stays synced with F-33 (bundled flagship ok, regional leak bad)
+    assert _contains_accessory_keyword(real_offer.title) is False
+    assert _contains_accessory_keyword("Tempered Glass Anker R50i كيبل شحن") is True
+    assert _contains_accessory_keyword("ورق زبدة للقلاية الهوائية") is True
+
+    bundled_scenario = _make_basic_search_scenario("eval-f33-bundled-sync")
+    summary_bundled = await evaluate_scenarios(
+        (bundled_scenario,),
+        llm_client_override=_StubScriptedLiveLLM("gemini", "gemini-2.5-flash"),
+        force_live_llm=True,
+        catalog_provider_override=_StubLiveCatalogProvider(
+            offer_title="Anker Soundcore R50i True Wireless Earbuds with Charging Case"
+        ),
+        live_tolerant=True,
+        expected_provider="gemini",
+    )
+    assert summary_bundled.passed_cases == 1
+    assert summary_bundled.anti_accessory_compliance_rate == 1.0

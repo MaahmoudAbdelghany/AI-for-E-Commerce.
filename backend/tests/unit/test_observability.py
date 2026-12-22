@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import base64
 import io
 import json
@@ -45,6 +44,7 @@ from commerce_ai.domain.models import (
     TurnTraceRecord,
 )
 from commerce_ai.domain.ports import TelemetryTracer
+from tests.conftest import get_src_imported_modules
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -175,17 +175,10 @@ def test_tracer_protocol_factory_and_hexagonal_boundary() -> None:
     for subpkg in ("config", "domain", "agent"):
         pkg_dir = BACKEND_DIR / "src" / "commerce_ai" / subpkg
         for py_file in pkg_dir.rglob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".")[0]
-                        assert top not in forbidden, f"{py_file} imports {alias.name}"
-                        assert not alias.name.startswith("commerce_ai.adapters")
-                elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                    top = node.module.split(".")[0]
-                    assert top not in forbidden, f"{py_file} imports {node.module}"
-                    assert not node.module.startswith("commerce_ai.adapters")
+            for mod in get_src_imported_modules(py_file):
+                top = mod.split(".")[0]
+                assert top not in forbidden, f"{py_file} imports {mod}"
+                assert not mod.startswith("commerce_ai.adapters")
 
 
 def test_deterministic_decimal_cost_accounting() -> None:
@@ -1076,14 +1069,9 @@ async def test_f11_telemetry_hmac_key_derivation_anti_forgery_and_pii_masking() 
 
     # 1. Pure stdlib AST boundary: domain/telemetry.py imports zero third-party or commerce_ai mods.
     telemetry_file = BACKEND_DIR / "src" / "commerce_ai" / "domain" / "telemetry.py"
-    tree = ast.parse(telemetry_file.read_text(encoding="utf-8"), filename=str(telemetry_file))
     allowed_stdlib = {"__future__", "hashlib", "hmac", "re", "secrets", "typing"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] in allowed_stdlib, alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            assert node.module.split(".")[0] in allowed_stdlib, node.module
+    for mod in get_src_imported_modules(telemetry_file):
+        assert mod.split(".")[0] in allowed_stdlib, mod
 
     # 2. Key derivation priority & domain separation (anti-forgery trap #7 P2).
     signing_secret = "unit-signing-secret-at-least-32-bytes!!"

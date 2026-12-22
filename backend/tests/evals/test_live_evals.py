@@ -8,12 +8,15 @@ from pathlib import Path
 
 import pytest
 
+from commerce_ai.adapters.llm.factory import _api_key_for_provider, _parse_model_spec
 from commerce_ai.config.settings import AppSettings
+from commerce_ai.domain.errors import LLMProviderError
 from tests.evals.eval_runner import (
     LIVE_EVAL_CASE_IDS,
     LIVE_EVAL_MAX_CASES_LIMIT,
     LIVE_EVAL_MAX_UNIT_COST_USD,
     assert_live_eval_report_passes,
+    provider_api_key_env_var,
     run_live_eval_suite,
     write_live_eval_report,
 )
@@ -90,7 +93,7 @@ def resolve_live_eval_max_cost_usd(raw_value: str | None) -> Decimal:
 
 @pytest.mark.live
 async def test_live_golden_eval_subset() -> None:
-    """Execute sequential Gemini & Groq live passes against live Serper when explicitly opted in."""
+    """Execute sequential primary & fallback passes against live Serper when explicitly opted in."""
     if os.getenv("LIVE_EVAL_OPT_IN") != "1":
         pytest.skip("Live evals skipped: set LIVE_EVAL_OPT_IN=1 to enable paid live API calls.")
 
@@ -100,16 +103,35 @@ async def test_live_golden_eval_subset() -> None:
     if not _has_secret(settings.serper_api_key):
         pytest.fail("Live eval gate failed: SERPER_API_KEY is required when LIVE_EVAL_OPT_IN=1.")
 
-    if not _has_secret(settings.gemini_api_key):
-        pytest.fail("Live eval gate failed: GEMINI_API_KEY is required when LIVE_EVAL_OPT_IN=1.")
+    try:
+        primary_provider, _ = _parse_model_spec(settings.llm_primary_model)
+    except LLMProviderError as exc:
+        pytest.fail(f"Live eval gate failed: invalid llm_primary_model: {exc}")
 
-    if not allow_missing_fallback and (
-        not settings.llm_fallback_model or not _has_secret(settings.groq_api_key)
-    ):
+    primary_env = provider_api_key_env_var(primary_provider)
+    if _api_key_for_provider(settings, primary_provider) is None:
         pytest.fail(
-            "Live eval gate failed: configured llm_fallback_model and GROQ_API_KEY are required "
-            "for fallback pass (set LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 to opt out explicitly)."
+            f"Live eval gate failed: {primary_env} is required for primary model "
+            f"{settings.llm_primary_model!r} when LIVE_EVAL_OPT_IN=1."
         )
+
+    if not allow_missing_fallback:
+        if not settings.llm_fallback_model:
+            pytest.fail(
+                "Live eval gate failed: configured llm_fallback_model is required for fallback "
+                "pass (set LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 to opt out explicitly)."
+            )
+        try:
+            fallback_provider, _ = _parse_model_spec(settings.llm_fallback_model)
+        except LLMProviderError as exc:
+            pytest.fail(f"Live eval gate failed: invalid llm_fallback_model: {exc}")
+        fallback_env = provider_api_key_env_var(fallback_provider)
+        if _api_key_for_provider(settings, fallback_provider) is None:
+            pytest.fail(
+                f"Live eval gate failed: {fallback_env} is required for fallback model "
+                f"{settings.llm_fallback_model!r} (set LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 "
+                "to opt out explicitly)."
+            )
 
     try:
         max_cases = resolve_live_eval_max_cases(

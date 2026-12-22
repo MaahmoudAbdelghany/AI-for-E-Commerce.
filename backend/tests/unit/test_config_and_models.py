@@ -1,6 +1,5 @@
 """Offline deterministic unit tests for Feature 1.1 scaffold, config, and domain models."""
 
-import ast
 import base64
 import importlib
 import io
@@ -56,6 +55,7 @@ from commerce_ai.domain import (
 )
 from commerce_ai.domain.models import _validate_positive_currency_decimal
 from commerce_ai.domain.ports import DistributedLock, LLMClient, SessionRepository
+from tests.conftest import get_src_imported_modules
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = BACKEND_DIR.parent
@@ -722,17 +722,10 @@ def test_hexagonal_boundary_no_vendor_imports() -> None:
     ]
     for directory in target_dirs:
         for py_file in directory.rglob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top_pkg = alias.name.split(".")[0]
-                        assert top_pkg not in forbidden, f"{py_file} imports {alias.name}"
-                        assert not alias.name.startswith("commerce_ai.adapters")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    top_pkg = node.module.split(".")[0]
-                    assert top_pkg not in forbidden, f"{py_file} imports {node.module}"
-                    assert not node.module.startswith("commerce_ai.adapters")
+            for mod in get_src_imported_modules(py_file):
+                top_pkg = mod.split(".")[0]
+                assert top_pkg not in forbidden, f"{py_file} imports {mod}"
+                assert not mod.startswith("commerce_ai.adapters")
 
 
 def test_scoring_config_rejects_invalid_bounds() -> None:
