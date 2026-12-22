@@ -1038,3 +1038,66 @@ async def test_f53_f08_abandoned_dispatched_fetch_meters_conservative_credits() 
         reset_deadline_budget(tok_undisp)
     assert undispatched_upstream.calls == 0
     assert undisp_exc.value.billable_credits == 0
+
+
+async def test_23_abandoned_two_attempt_serper_retry_meters_two_credits() -> None:
+    """#23 — Abandoning a 2-attempt Serper retry mid-flight bills 2 credits (never 1 or 0)."""
+    from pydantic import SecretStr
+
+    from commerce_ai.adapters.catalog.serper_provider import SerperShoppingProvider
+    from commerce_ai.adapters.quota.memory import InMemorySpendLedger
+    from commerce_ai.domain.errors import CatalogProviderError
+
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+    attempt_count = 0
+    attempt2_started = asyncio.Event()
+    attempt2_hang = asyncio.Event()
+
+    async def _retry_then_hang(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempt_count
+        attempt_count += 1
+        if attempt_count == 1:
+            return httpx.Response(503, json={"message": "temporary"})
+        attempt2_started.set()
+        await attempt2_hang.wait()
+        return httpx.Response(200, json={"shopping": []})
+
+    dispatched_events: list[int] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_retry_then_hang)) as client:
+        serper = SerperShoppingProvider(
+            api_key=SecretStr("test-key"),
+            timeout_seconds=2.0,
+            max_retries=1,
+            client=client,
+            on_attempt_dispatched=lambda: dispatched_events.append(1),
+        )
+        cached = CachedCatalogProvider(
+            serper,
+            InMemoryTTLCache(),
+            ttl_seconds=600,
+            fetch_budget_seconds=3.0,
+        )
+
+        # Wait until attempt 2 is genuinely in-flight, then cancel via tight request budget.
+        clock = _FakeClock(initial=1000.0)
+        budget = DeadlineBudget(0.01, clock=clock)
+        tok = bind_deadline_budget(budget)
+        try:
+            with pytest.raises(
+                CatalogProviderError, match="exceeded request deadline budget"
+            ) as exc_info:
+                # Start search_offers, let attempt 1 fail 503 and attempt 2 start, then expire.
+                search_task = asyncio.create_task(cached.search_offers(intent))
+                await attempt2_started.wait()
+                await search_task
+        finally:
+            reset_deadline_budget(tok)
+
+    assert attempt_count == 2
+    assert len(dispatched_events) == 2
+    assert exc_info.value.billable_credits == 2
+    ledger = InMemorySpendLedger()
+    recorded = await ledger.record_spend(
+        Decimal(exc_info.value.billable_credits) * Decimal("0.0010")
+    )
+    assert recorded == Decimal("0.0020")

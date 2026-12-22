@@ -5,7 +5,9 @@ import hashlib
 import logging
 import math
 import re
+import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
@@ -14,10 +16,12 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import HttpUrl, SecretStr, TypeAdapter, ValidationError
 
+from commerce_ai.adapters.catalog.cached_provider import record_upstream_attempt_dispatched
 from commerce_ai.config.markets import (
     MARKET_REGISTRY,
     MarketConfig,
     has_control_or_whitespace,
+    validate_image_cdn_url,
     validate_regional_offer_url,
 )
 from commerce_ai.domain.errors import CatalogProviderError, OfferValidationError
@@ -30,8 +34,10 @@ from commerce_ai.domain.models import (
     SearchIntent,
     StoreFilter,
     StoreId,
+    sanitize_offer_title,
 )
 from commerce_ai.domain.resilience import (
+    BreakerLease,
     CircuitBreaker,
     get_current_deadline_budget,
     resolve_stage_timeout,
@@ -41,68 +47,210 @@ SERPER_SHOPPING_URL = "https://google.serper.dev/shopping"
 _CENTS = Decimal("0.01")
 _PRICE_NUMBER_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
 _ARABIC_DIGITS_TRANSLATION = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٬٫", "01234567890123456789,.")
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _IMAGE_HTTP_URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
-_FOREIGN_CURRENCY_SYMBOLS = ("$", "€", "£", "¥", "₹", "₺")
-_FOREIGN_CURRENCY_CODES_BY_EXPECTED: dict[CurrencyCode, tuple[str, ...]] = {
-    CurrencyCode.EGP: ("usd", "eur", "gbp", "sar", "aed", "ر.س", "د.إ", "ريال", "درهم"),
-    CurrencyCode.SAR: ("usd", "eur", "gbp", "egp", "aed", "ج.م", "د.إ", "جنيه", "درهم"),
-    CurrencyCode.AED: ("usd", "eur", "gbp", "egp", "sar", "ج.م", "ر.س", "جنيه", "ريال"),
+# Strict positive per-market local currency allowlist (F-30 / F-95).
+# IMPORTANT: Do NOT fold 'إ' -> 'ا' during currency matching so 'د.إ' (AED) stays distinct
+# from 'د.ا' / 'د.أ' (Jordanian Dinar / JOD), and standalone '£' (GBP) stays rejected while
+# Egyptian 'E£' / '£E' passes cleanly.
+_LOCAL_CURRENCY_MARKERS: dict[CurrencyCode, frozenset[str]] = {
+    CurrencyCode.EGP: frozenset(
+        {
+            "egp",
+            "e.g.p",
+            "e.g.p.",
+            "e£",
+            "£e",
+            "eg£",
+            "le",
+            "l.e",
+            "l.e.",
+            "ج.م",
+            "ج.م.",
+            "ج م",
+            "جم",
+            "جنيه",
+            "جنية",
+            "جنيه مصري",
+            "جنية مصري",
+            "جنيها",
+            "جنيهات",
+        }
+    ),
+    CurrencyCode.SAR: frozenset(
+        {
+            "sar",
+            "s.a.r",
+            "s.a.r.",
+            "sr",
+            "s.r",
+            "s.r.",
+            "ر.س",
+            "ر.س.",
+            "ر س",
+            "ريال",
+            "ريال سعودي",
+            "ريالات",
+            "﷼",
+        }
+    ),
+    CurrencyCode.AED: frozenset(
+        {
+            "aed",
+            "a.e.d",
+            "a.e.d.",
+            "dhs",
+            "dhs.",
+            "dh",
+            "dh.",
+            "د.إ",
+            "د.إ.",
+            "د إ",
+            "درهم",
+            "درهم إماراتي",
+            "درهم اماراتي",
+            "دراهم",
+        }
+    ),
 }
-_LATIN_CODE_RE = re.compile(r"[a-z]{3}")
+
+_RATING_STR_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:(?:/|out\s+of)\s*5(?:\.0+)?|stars?)?\s*$",
+    re.IGNORECASE,
+)
+_REVIEW_COUNT_RE = re.compile(
+    r"^\s*\(?\s*(\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*([kKmM]|ألف|الف)?\s*\+?\s*"
+    r"(?:reviews?|ratings?|تقييم(?:ات)?|مراجع(?:ة|ات))?\s*\)?\s*$",
+    re.IGNORECASE,
+)
+
+# Bilingual budget/price phrase cleaner for Serper Shopping queries (F-95).
+_BUDGET_PHRASE_RE = re.compile(
+    r"(?:"
+    r"(?:for\s+)?(?:under|below|less\s+than|max(?:imum)?|up\s+to|within|around|"
+    r"budget(?:\s+of)?|<=|<)\s*"
+    r"(?:(?:egp|sar|aed|le|l\.e\.?|sr|dhs|e£|£e|\$|usd|eur|gbp)\s*)?"
+    r"[\d,٬٠-٩۰-۹]+(?:[.,٫][\d٠-٩۰-۹]+)?"
+    r"(?:\s*(?:egp|sar|aed|le|l\.e\.?|sr|dhs|e£|£e|usd|eur|gbp|"
+    r"pounds?|riyals?|dirhams?|ج\.?م\.?|جنيه(?:\s+مصري)?|جنية|جم|"
+    r"ريال(?:\s+سعودي)?|ر\.?س\.?|درهم(?:\s+[إا]ماراتي)?|د\.?إ\.?))?"
+    r"|"
+    r"(?:بسعر\s+)?(?:[أا]قل\s+من|تحت|بحد\s+[أا]قص[ىي]|لا\s+يزيد\s+عن|"
+    r"في\s+حدود|بميزاني[ةه]|ميزاني[ةه])\s*"
+    r"(?:(?:egp|sar|aed|ج\.?م\.?|جنيه|جنية|جم|ريال|ر\.?س\.?|درهم|د\.?إ\.?)\s*)?"
+    r"[\d,٬٠-٩۰-۹]+(?:[.,٫][\d٠-٩۰-۹]+)?"
+    r"(?:\s*(?:egp|sar|aed|ج\.?م\.?|جنيه(?:\s+مصري)?|جنية|جم|"
+    r"ريال(?:\s+سعودي)?|ر\.?س\.?|درهم(?:\s+[إا]ماراتي)?|د\.?إ\.?))?"
+    r")",
+    re.IGNORECASE,
+)
+_NOON_TOKEN_RE = re.compile(r"(?:\bnoon(?:\.com)?\b|نون)", re.IGNORECASE)
+_AMAZON_TOKEN_RE = re.compile(r"(?:\bamazon(?:\.[a-z]{2,3})?\b|[أاإآ]مازون)", re.IGNORECASE)
 
 logger = logging.getLogger(__name__)
 
 
-def _has_foreign_currency_marker(price_text: str, expected_currency: CurrencyCode) -> bool:
-    if any(symbol in price_text for symbol in _FOREIGN_CURRENCY_SYMBOLS):
-        return True
-    lowered = price_text.lower()
-    latin_tokens = set(_LATIN_CODE_RE.findall(lowered))
-    for marker in _FOREIGN_CURRENCY_CODES_BY_EXPECTED[expected_currency]:
-        if marker.isascii():
-            if marker in latin_tokens:
-                return True
-        elif marker in lowered:
-            return True
-    return False
+@dataclass(slots=True)
+class _SerperAttemptError(Exception):
+    """Internal attempt error carrying breaker-tripping metadata cleanly inside Serper."""
+
+    error: CatalogProviderError
+    trip_breaker: bool = True
 
 
-def _parse_price_decimal(raw_price: Any, expected_currency: CurrencyCode) -> Decimal | None:
-    """Parse regional price values into quantized positive Decimal, or None if invalid."""
+def _normalize_currency_marker(text: str) -> str:
+    """Normalize currency token whitespace/diacritics while preserving Hamza ('إ' vs 'ا')."""
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    no_diacritics = _ARABIC_DIACRITICS_RE.sub("", no_cf)
+    return " ".join(no_diacritics.strip().lower().split())
+
+
+def _is_expected_currency_marker(marker: str, expected_currency: CurrencyCode) -> bool:
+    normalized = _normalize_currency_marker(marker)
+    if not normalized:
+        return False
+    return normalized in _LOCAL_CURRENCY_MARKERS[expected_currency]
+
+
+def _parse_price_and_currency(
+    raw_item: dict[str, Any],
+    expected_currency: CurrencyCode,
+) -> tuple[Decimal | None, bool]:
+    """Parse regional price and return ``(quantized_decimal, local_currency_verified)``."""
+    field_currency_verified = False
+    if "currency" in raw_item and raw_item["currency"] is not None:
+        raw_currency = raw_item["currency"]
+        if not isinstance(raw_currency, str):
+            return None, False
+        stripped_currency = raw_currency.strip()
+        if stripped_currency:
+            if not _is_expected_currency_marker(stripped_currency, expected_currency):
+                return None, False
+            field_currency_verified = True
+
+    raw_price = raw_item.get("price")
     if raw_price is None or isinstance(raw_price, bool):
-        return None
+        return None, False
+
+    price_currency_verified = False
     if isinstance(raw_price, (int, float, Decimal)):
         try:
             value = Decimal(str(raw_price))
         except InvalidOperation:
-            return None
+            return None, False
     elif isinstance(raw_price, str):
         cleaned = raw_price.strip().translate(_ARABIC_DIGITS_TRANSLATION)
-        if not cleaned or _has_foreign_currency_marker(cleaned, expected_currency):
-            return None
+        if not cleaned:
+            return None, False
         matches = _PRICE_NUMBER_RE.findall(cleaned)
         if len(matches) != 1:
-            return None
+            return None, False
+        remainder = cleaned.replace(matches[0], " ", 1)
+        marker_text = _normalize_currency_marker(remainder)
+        if marker_text:
+            if not _is_expected_currency_marker(marker_text, expected_currency):
+                return None, False
+            price_currency_verified = True
         try:
             value = Decimal(matches[0].replace(",", ""))
         except InvalidOperation:
-            return None
+            return None, False
     else:
-        return None
+        return None, False
 
     if not value.is_finite() or value <= Decimal("0"):
-        return None
+        return None, False
     quantized = value.quantize(_CENTS, rounding=ROUND_HALF_UP)
-    return quantized if quantized > Decimal("0.00") else None
+    if quantized <= Decimal("0.00"):
+        return None, False
+    return quantized, (field_currency_verified or price_currency_verified)
+
+
+def _parse_price_decimal(raw_price: Any, expected_currency: CurrencyCode) -> Decimal | None:
+    """Parse regional price values into quantized positive Decimal, or None if invalid."""
+    parsed, _ = _parse_price_and_currency({"price": raw_price}, expected_currency)
+    return parsed
 
 
 def _parse_rating(raw_rating: Any) -> float | None:
     if raw_rating is None or isinstance(raw_rating, bool):
         return None
-    try:
-        rating = float(raw_rating)
-    except (TypeError, ValueError):
+    if isinstance(raw_rating, (int, float, Decimal)):
+        try:
+            rating = float(raw_rating)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(raw_rating, str):
+        translated = raw_rating.strip().translate(_ARABIC_DIGITS_TRANSLATION)
+        match = _RATING_STR_RE.match(translated)
+        if match is None:
+            return None
+        try:
+            rating = float(match.group(1))
+        except ValueError:
+            return None
+    else:
         return None
     if not math.isfinite(rating) or rating < 0.0 or rating > 5.0:
         return None
@@ -119,30 +267,55 @@ def _parse_review_count(raw_item: dict[str, Any]) -> int:
         return 0
     if isinstance(raw_count, int):
         return max(0, raw_count)
+    if isinstance(raw_count, float):
+        if math.isfinite(raw_count) and raw_count >= 0:
+            return int(round(raw_count))
+        return 0
     if isinstance(raw_count, str):
-        digits = raw_count.strip().translate(_ARABIC_DIGITS_TRANSLATION).replace(",", "")
-        if digits.isdigit():
-            return int(digits)
+        translated = raw_count.strip().translate(_ARABIC_DIGITS_TRANSLATION)
+        match = _REVIEW_COUNT_RE.match(translated)
+        if match is None:
+            return 0
+        num_str = match.group(1).replace(",", "")
+        suffix = (match.group(2) or "").lower()
+        if not suffix:
+            if "." in num_str:
+                return 0
+            return int(num_str)
+        multiplier = 1_000_000 if suffix == "m" else 1_000
+        try:
+            return max(0, int(round(float(num_str) * multiplier)))
+        except ValueError:
+            return 0
     return 0
 
 
 def _parse_https_image_url(raw_item: dict[str, Any]) -> str | None:
-    raw_image = raw_item.get("imageUrl") or raw_item.get("image_url") or raw_item.get("thumbnail")
-    if not isinstance(raw_image, str) or not raw_image:
-        return None
-    if has_control_or_whitespace(raw_image) or "\\" in raw_image:
-        return None
-    try:
-        parsed = urlsplit(raw_image)
-        _ = parsed.port
-        _IMAGE_HTTP_URL_ADAPTER.validate_python(raw_image)
-    except (ValueError, ValidationError):
-        return None
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        return None
-    if parsed.username is not None or parsed.password is not None:
-        return None
-    return raw_image
+    for candidate in (
+        raw_item.get("imageUrl"),
+        raw_item.get("image_url"),
+        raw_item.get("thumbnail"),
+    ):
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        if has_control_or_whitespace(candidate) or "\\" in candidate:
+            continue
+        try:
+            _IMAGE_HTTP_URL_ADAPTER.validate_python(candidate)
+            return validate_image_cdn_url(candidate)
+        except (OfferValidationError, ValidationError, ValueError):
+            continue
+    return None
+
+
+def _clean_serper_query(raw_query: str) -> str:
+    """Strip bilingual budget/price phrases from Serper q with safe non-empty fallback."""
+    stripped = raw_query.strip()
+    cleaned = _BUDGET_PHRASE_RE.sub(" ", stripped)
+    cleaned = re.sub(r"[\s,;:|/-]+$", "", cleaned)
+    cleaned = re.sub(r"^[\s,;:|/-]+", "", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned if cleaned else stripped
 
 
 def _resolve_candidate_store(
@@ -150,6 +323,7 @@ def _resolve_candidate_store(
     *,
     market: MarketConfig,
     merchant_attribution: str | None,
+    local_currency_verified: bool = False,
 ) -> StoreId | None:
     if not link or has_control_or_whitespace(link) or "\\" in link:
         return None
@@ -170,9 +344,17 @@ def _resolve_candidate_store(
     if host in (market.noon_host, f"www.{market.noon_host}"):
         return StoreId.NOON
     if host in market.google_shopping_domains:
-        if market.matches_merchant_attribution(StoreId.AMAZON, merchant_attribution):
+        if market.matches_merchant_attribution(
+            StoreId.AMAZON,
+            merchant_attribution,
+            local_currency_verified=local_currency_verified,
+        ):
             return StoreId.AMAZON
-        if market.matches_merchant_attribution(StoreId.NOON, merchant_attribution):
+        if market.matches_merchant_attribution(
+            StoreId.NOON,
+            merchant_attribution,
+            local_currency_verified=local_currency_verified,
+        ):
             return StoreId.NOON
     return None
 
@@ -189,17 +371,20 @@ def _parse_serper_credits(body: Any) -> int:
 class SerperShoppingProvider:
     """CatalogProvider executing bounded Serper.dev Shopping POST calls with breaker/retry."""
 
+    source_mode: CatalogSourceMode = CatalogSourceMode.LIVE
+
     def __init__(
         self,
         api_key: SecretStr,
         *,
         timeout_seconds: float = 1.0,
         max_retries: int = 1,
-        num_results: int = 20,
+        num_results: int = 10,
         circuit_breaker: CircuitBreaker | None = None,
         client: httpx.AsyncClient | None = None,
         http_client: httpx.AsyncClient | None = None,
         clock: Callable[[], datetime] | None = None,
+        on_attempt_dispatched: Callable[[], None] | None = None,
     ) -> None:
         if not api_key.get_secret_value().strip():
             raise CatalogProviderError(
@@ -232,6 +417,26 @@ class SerperShoppingProvider:
         self._circuit_breaker = circuit_breaker
         self._client = http_client if http_client is not None else client
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._on_attempt_dispatched = on_attempt_dispatched
+
+    def _build_query(self, intent: SearchIntent, market: MarketConfig) -> str:
+        """Clean budget/currency phrases and apply single-call regional store targeting."""
+        clean_q = _clean_serper_query(intent.query)
+        amazon_domain = market.amazon_domains[0]
+        has_noon = _NOON_TOKEN_RE.search(clean_q) is not None
+        has_amazon = _AMAZON_TOKEN_RE.search(clean_q) is not None
+
+        if intent.store == StoreFilter.NOON:
+            return clean_q if has_noon else f"{clean_q} noon"
+        if intent.store == StoreFilter.AMAZON:
+            return clean_q if amazon_domain in clean_q.lower() else f"{clean_q} {amazon_domain}"
+        if not has_noon and not has_amazon:
+            return f"{clean_q} (noon OR {amazon_domain})"
+        if has_noon and not has_amazon:
+            return f"{clean_q} {amazon_domain}"
+        if has_amazon and not has_noon:
+            return f"{clean_q} noon"
+        return clean_q
 
     def _redact_reason(self, message: str) -> str:
         secret = self._api_key.get_secret_value()
@@ -276,15 +481,33 @@ class SerperShoppingProvider:
         market: MarketConfig,
         seen_offer_ids: set[str],
         fetched_at: datetime | None = None,
+        drop_counts: dict[str, int] | None = None,
     ) -> ProductOffer | None:
         if not isinstance(raw_item, dict):
+            if drop_counts is not None:
+                drop_counts["dropped_invalid"] += 1
             return None
 
         raw_title = raw_item.get("title")
         raw_link = raw_item.get("link")
-        if not isinstance(raw_title, str) or not raw_title.strip():
+        if not isinstance(raw_title, str) or not isinstance(raw_link, str) or not raw_link.strip():
+            if drop_counts is not None:
+                drop_counts["dropped_invalid"] += 1
             return None
-        if not isinstance(raw_link, str) or not raw_link.strip():
+
+        sanitized_title = sanitize_offer_title(raw_title)
+        if not sanitized_title:
+            if drop_counts is not None:
+                drop_counts["dropped_invalid"] += 1
+            return None
+
+        parsed_price, local_currency_verified = _parse_price_and_currency(
+            raw_item,
+            market.currency,
+        )
+        if parsed_price is None:
+            if drop_counts is not None:
+                drop_counts["dropped_price_or_currency"] += 1
             return None
 
         raw_source = raw_item.get("source")
@@ -294,16 +517,19 @@ class SerperShoppingProvider:
             raw_link,
             market=market,
             merchant_attribution=merchant_attribution,
+            local_currency_verified=local_currency_verified,
         )
         if candidate_store is None:
+            if drop_counts is not None:
+                drop_counts["dropped_store_or_host"] += 1
             return None
         if store_filter == StoreFilter.NOON and candidate_store != StoreId.NOON:
+            if drop_counts is not None:
+                drop_counts["dropped_store_or_host"] += 1
             return None
         if store_filter == StoreFilter.AMAZON and candidate_store != StoreId.AMAZON:
-            return None
-
-        parsed_price = _parse_price_decimal(raw_item.get("price"), market.currency)
-        if parsed_price is None:
+            if drop_counts is not None:
+                drop_counts["dropped_store_or_host"] += 1
             return None
 
         raw_product_id = raw_item.get("productId")
@@ -329,11 +555,12 @@ class SerperShoppingProvider:
                 country=country,
                 store=candidate_store,
                 merchant_attribution=merchant_attribution,
+                local_currency_verified=local_currency_verified,
             )
             offer = ProductOffer.model_validate(
                 {
                     "offer_id": offer_id,
-                    "title": raw_title.strip(),
+                    "title": sanitized_title,
                     "price": parsed_price,
                     "currency": market.currency,
                     "store": candidate_store,
@@ -345,9 +572,14 @@ class SerperShoppingProvider:
                     "in_stock": True,
                     "fetched_at": fetched_at,
                 },
-                context={"merchant_attribution": merchant_attribution},
+                context={
+                    "merchant_attribution": merchant_attribution,
+                    "local_currency_verified": local_currency_verified,
+                },
             )
         except (OfferValidationError, ValidationError, ValueError):
+            if drop_counts is not None:
+                drop_counts["dropped_url"] += 1
             return None
 
         seen_offer_ids.add(offer.offer_id)
@@ -361,6 +593,10 @@ class SerperShoppingProvider:
         market: MarketConfig,
         timeout_seconds: float,
     ) -> CatalogSearchResult:
+        record_upstream_attempt_dispatched(1)
+        if self._on_attempt_dispatched is not None:
+            self._on_attempt_dispatched()
+
         try:
             response = await asyncio.wait_for(
                 self._post_shopping(request_payload, timeout_seconds=timeout_seconds),
@@ -371,53 +607,72 @@ class SerperShoppingProvider:
                 f"Serper Shopping request timed out after {timeout_seconds:.2f}s"
             )
             logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=True,
-                reason=reason,
-                billable_credits=1,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason=reason,
+                    billable_credits=1,
+                ),
+                trip_breaker=True,
             ) from exc
         except httpx.TimeoutException as exc:
             reason = self._redact_reason(f"Serper Shopping request timed out: {exc}")
             logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=True,
-                reason=reason,
-                billable_credits=1,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason=reason,
+                    billable_credits=1,
+                ),
+                trip_breaker=True,
             ) from exc
         except httpx.TransportError as exc:
             reason = self._redact_reason(f"Serper Shopping transport error: {exc}")
             logger.warning("Serper transport failure: %s", reason)
             attempt_credits = 0 if isinstance(exc, httpx.ConnectError) else 1
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=True,
-                reason=reason,
-                billable_credits=attempt_credits,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=True,
+                    reason=reason,
+                    billable_credits=attempt_credits,
+                ),
+                trip_breaker=True,
             ) from exc
         except httpx.HTTPError as exc:
             reason = self._redact_reason(f"Serper Shopping HTTP error: {exc}")
             logger.warning("Serper HTTP failure: %s", reason)
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=False,
-                reason=reason,
-                billable_credits=1,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=False,
+                    reason=reason,
+                    billable_credits=1,
+                ),
+                trip_breaker=True,
             ) from exc
 
         if response.status_code < 200 or response.status_code >= 300:
-            retriable = response.status_code == 429 or 500 <= response.status_code < 600
+            is_transient = response.status_code in (408, 429) or 500 <= response.status_code < 600
+            # Client 4xx errors (other than 408/429) must NOT trip the shared breaker.
+            trip_breaker = is_transient or response.status_code >= 500
             reason = f"Serper Shopping API returned HTTP {response.status_code}"
-            logger.warning("%s (retriable=%s)", reason, retriable)
+            logger.warning("%s (retriable=%s)", reason, is_transient)
             # 4xx auth/rate-limit rejections happen before search execution (0 credits);
-            # 5xx server failures may have executed upstream (conservatively bill 1 credit).
-            attempt_credits = 1 if response.status_code >= 500 else 0
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=retriable,
-                reason=reason,
-                billable_credits=attempt_credits,
+            # 408/5xx failures may have executed upstream (conservatively bill 1 credit).
+            attempt_credits = (
+                1 if (response.status_code >= 500 or response.status_code == 408) else 0
+            )
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=is_transient,
+                    reason=reason,
+                    billable_credits=attempt_credits,
+                ),
+                trip_breaker=trip_breaker,
             )
 
         try:
@@ -425,37 +680,53 @@ class SerperShoppingProvider:
         except ValueError as exc:
             reason = "Serper Shopping API returned malformed JSON"
             logger.warning("%s", reason)
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=False,
-                reason=reason,
-                billable_credits=1,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=False,
+                    reason=reason,
+                    billable_credits=1,
+                ),
+                trip_breaker=True,
             ) from exc
 
         attempt_credits = _parse_serper_credits(body)
         if not isinstance(body, dict) or not isinstance(body.get("shopping"), list):
             reason = "Serper Shopping API response missing list 'shopping' field"
             logger.warning("%s", reason)
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=False,
-                reason=reason,
-                billable_credits=attempt_credits,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=False,
+                    reason=reason,
+                    billable_credits=attempt_credits,
+                ),
+                trip_breaker=True,
             )
 
         raw_fetched_at = self._clock()
         if raw_fetched_at.tzinfo is None or raw_fetched_at.utcoffset() is None:
-            raise CatalogProviderError(
-                provider="serper",
-                retriable=False,
-                reason="SerperShoppingProvider clock must return a timezone-aware datetime",
-                billable_credits=attempt_credits,
+            raise _SerperAttemptError(
+                error=CatalogProviderError(
+                    provider="serper",
+                    retriable=False,
+                    reason="SerperShoppingProvider clock must return a timezone-aware datetime",
+                    billable_credits=attempt_credits,
+                ),
+                trip_breaker=False,
             )
         fetched_at = raw_fetched_at.astimezone(UTC)
 
         seen_offer_ids: set[str] = set()
         offers: list[ProductOffer] = []
-        for raw_item in body["shopping"]:
+        drop_counts = {
+            "dropped_invalid": 0,
+            "dropped_store_or_host": 0,
+            "dropped_price_or_currency": 0,
+            "dropped_url": 0,
+        }
+        raw_items = body["shopping"]
+        for raw_item in raw_items:
             offer = self._parse_item(
                 raw_item,
                 country=intent.country,
@@ -463,9 +734,22 @@ class SerperShoppingProvider:
                 market=market,
                 seen_offer_ids=seen_offer_ids,
                 fetched_at=fetched_at,
+                drop_counts=drop_counts,
             )
             if offer is not None:
                 offers.append(offer)
+
+        logger.debug(
+            "serper_parse_summary",
+            extra={
+                "country": intent.country.value,
+                "store": intent.store.value,
+                "raw_items": len(raw_items),
+                "parsed_offers": len(offers),
+                "credits": attempt_credits,
+                **drop_counts,
+            },
+        )
 
         return CatalogSearchResult(
             offers=offers,
@@ -475,7 +759,7 @@ class SerperShoppingProvider:
         )
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
-        """Issue Serper Shopping POST with deadline budget, breaker, and <=1 in-budget retry."""
+        """Issue Serper Shopping POST with deadline budget, breaker lease, and <=1 retry."""
         viable, attempt1_timeout = resolve_stage_timeout(self._timeout_seconds)
         if not viable:
             raise CatalogProviderError(
@@ -485,23 +769,20 @@ class SerperShoppingProvider:
                 billable_credits=0,
             )
 
-        is_half_open_probe = False
+        lease: BreakerLease | None = None
         if self._circuit_breaker is not None:
-            if not self._circuit_breaker.allow_request():
+            lease = self._circuit_breaker.acquire_lease()
+            if not lease.allowed:
                 raise CatalogProviderError(
                     provider="serper",
                     retriable=True,
                     reason="serper circuit breaker is open",
                     billable_credits=0,
                 )
-            is_half_open_probe = self._circuit_breaker.snapshot() == "half_open"
+        is_half_open_probe = lease.is_probe if lease is not None else False
 
         market = MARKET_REGISTRY[intent.country]
-        query = intent.query.strip()
-        if intent.store == StoreFilter.NOON:
-            query = f"{query} noon"
-        elif intent.store == StoreFilter.AMAZON:
-            query = f"{query} amazon"
+        query = self._build_query(intent, market)
 
         request_payload = {
             "q": query,
@@ -521,7 +802,8 @@ class SerperShoppingProvider:
                     timeout_seconds=attempt1_timeout,
                 )
                 total_credits += result.billable_credits
-            except CatalogProviderError as first_exc:
+            except _SerperAttemptError as first_attempt:
+                first_exc = first_attempt.error
                 total_credits += first_exc.billable_credits
                 budget = get_current_deadline_budget()
                 retry_timeout = (
@@ -536,10 +818,10 @@ class SerperShoppingProvider:
                     and retry_timeout is not None
                 )
                 if not can_retry:
-                    if self._circuit_breaker is not None:
-                        self._circuit_breaker.record_failure()
+                    if self._circuit_breaker is not None and first_attempt.trip_breaker:
+                        self._circuit_breaker.record_failure(lease)
                         outcome_recorded = True
-                    raise
+                    raise first_exc from first_attempt.__cause__
 
                 assert retry_timeout is not None
                 logger.warning(
@@ -555,10 +837,11 @@ class SerperShoppingProvider:
                         timeout_seconds=retry_timeout,
                     )
                     total_credits += result.billable_credits
-                except CatalogProviderError as second_exc:
+                except _SerperAttemptError as second_attempt:
+                    second_exc = second_attempt.error
                     total_credits += second_exc.billable_credits
-                    if self._circuit_breaker is not None:
-                        self._circuit_breaker.record_failure()
+                    if self._circuit_breaker is not None and second_attempt.trip_breaker:
+                        self._circuit_breaker.record_failure(lease)
                         outcome_recorded = True
                     raise CatalogProviderError(
                         provider=second_exc.provider,
@@ -568,11 +851,11 @@ class SerperShoppingProvider:
                     ) from second_exc
 
             if self._circuit_breaker is not None:
-                self._circuit_breaker.record_success()
+                self._circuit_breaker.record_success(lease)
                 outcome_recorded = True
             if result.billable_credits != total_credits:
                 return result.model_copy(update={"billable_credits": total_credits})
             return result
         finally:
             if not outcome_recorded and self._circuit_breaker is not None:
-                self._circuit_breaker.release_probe()
+                self._circuit_breaker.release_probe(lease)

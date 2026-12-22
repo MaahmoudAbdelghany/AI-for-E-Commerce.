@@ -1,19 +1,96 @@
 """Regional market definitions and strict store URL / merchant attribution rules."""
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from commerce_ai.domain.errors import OfferValidationError
 from commerce_ai.domain.models import CountryCode, CurrencyCode, StoreId
 
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_ARABIC_MERCHANT_FOLD = str.maketrans(
+    {
+        "\u0622": "\u0627",  # آ -> ا
+        "\u0623": "\u0627",  # أ -> ا
+        "\u0625": "\u0627",  # إ -> ا
+        "\u0671": "\u0627",  # ٱ -> ا
+        "\u0629": "\u0647",  # ة -> ه
+        "\u0649": "\u064a",  # ى -> ي
+    }
+)
+_BARE_AMAZON_LABELS = frozenset({"amazon", "امازون"})
+_BARE_NOON_LABELS = frozenset({"noon", "نون"})
+_SUB_SELLER_DELIMITER_RE = re.compile(r"[-/|()\[\]]")
+
+_GOOGLE_REDIRECT_PARAMS = frozenset(
+    {"url", "adurl", "dest", "u", "continue", "redir", "redirect", "target", "goto", "next"}
+)
+_GOOGLE_DISALLOWED_FIRST_SEGMENTS = frozenset({"url", "aclk", "imgres"})
+_URL_SCHEME_PREFIXES = ("http://", "https://", "//", "ftp://", "javascript:", "vbscript:", "data:")
+
+_ALLOWED_IMAGE_CDN_EXACT_HOSTS = frozenset(
+    {
+        "m.media-amazon.com",
+        "images-na.ssl-images-amazon.com",
+        "images-eu.ssl-images-amazon.com",
+        "images-fe.ssl-images-amazon.com",
+        "images-cn.ssl-images-amazon.com",
+        "lh3.googleusercontent.com",
+        "shopping.googleusercontent.com",
+    }
+)
+_ALLOWED_IMAGE_CDN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^[a-z0-9-]+\.nooncdn\.com$"),
+    re.compile(r"^encrypted-tbn[0-9]+\.gstatic\.com$"),
+    re.compile(r"^(?:lh[3-6]|shopping)\.googleusercontent\.com$"),
+)
+
 
 def _normalize_merchant_label(label: str) -> str:
-    """Normalize merchant attribution labels while preserving host dots."""
-    collapsed = re.sub(r"[\s\-_()/]+", " ", label.strip().lower())
+    """Normalize merchant attribution labels with Arabic folding while preserving host dots."""
+    folded = unicodedata.normalize("NFKC", label).strip().lower()
+    folded = _ARABIC_DIACRITICS_RE.sub("", folded)
+    folded = folded.translate(_ARABIC_MERCHANT_FOLD)
+    collapsed = re.sub(r"[\s\-_()/]+", " ", folded)
     return " ".join(collapsed.split())
+
+
+def is_allowed_image_cdn_host(host: str) -> bool:
+    """Return True iff host is on the verified HTTPS marketplace/Google image CDN allowlist."""
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if normalized in _ALLOWED_IMAGE_CDN_EXACT_HOSTS:
+        return True
+    return any(pattern.fullmatch(normalized) is not None for pattern in _ALLOWED_IMAGE_CDN_PATTERNS)
+
+
+def validate_image_cdn_url(url: str) -> str:
+    """Validate that image_url is a clean HTTPS URL hosted on an allowlisted image CDN."""
+    if not url:
+        raise OfferValidationError("image_url must not be empty")
+    if has_control_or_whitespace(url):
+        raise OfferValidationError("image_url must not contain whitespace or control characters")
+    if "\\" in url:
+        raise OfferValidationError("image_url must not contain backslashes")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise OfferValidationError("image_url must be a valid https:// URL") from exc
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise OfferValidationError("image_url must be a valid https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise OfferValidationError("image_url must not contain embedded credentials")
+    if port not in (None, 443):
+        raise OfferValidationError("image_url must use standard HTTPS port")
+    host = parsed.hostname.lower().rstrip(".")
+    if not is_allowed_image_cdn_host(host):
+        raise OfferValidationError(f"image_url host {host!r} is not on the allowed image CDN list")
+    return url
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,19 +111,43 @@ class MarketConfig:
         self,
         store: StoreId,
         merchant_attribution: str | None,
+        *,
+        local_currency_verified: bool = False,
     ) -> bool:
-        """Return True iff merchant_attribution explicitly identifies the regional store."""
+        """Return True iff merchant_attribution identifies the regional store safely.
+
+        Bare country-unqualified labels (``amazon``/``امازون``, ``noon``/``نون``/``noon.com``)
+        are accepted ONLY when ``local_currency_verified=True`` and contain zero sub-seller
+        delimiters (blocking ``Amazon - <seller>`` and similar third-party spoofing).
+        """
         if merchant_attribution is None:
             return False
-        normalized = _normalize_merchant_label(merchant_attribution)
+        raw = merchant_attribution.strip()
+        if not raw:
+            return False
+        normalized = _normalize_merchant_label(raw)
         if not normalized:
             return False
+
+        # Reject sub-seller attributions like "Amazon - Seller" or trailing delimiters ("Amazon -").
+        has_sub_seller_delimiter = _SUB_SELLER_DELIMITER_RE.search(raw) is not None
+
         allowed = (
             self.amazon_merchant_attributions
             if store == StoreId.AMAZON
             else self.noon_merchant_attributions
         )
-        return normalized in allowed
+        if not has_sub_seller_delimiter and any(
+            _normalize_merchant_label(entry) == normalized for entry in allowed
+        ):
+            return True
+
+        if local_currency_verified and not has_sub_seller_delimiter:
+            bare_labels = _BARE_AMAZON_LABELS if store == StoreId.AMAZON else _BARE_NOON_LABELS
+            if normalized in bare_labels:
+                return True
+
+        return False
 
 
 MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
@@ -74,13 +175,11 @@ MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
                 "امازون مصر",
             ),
             noon_merchant_attributions=(
-                "noon",
                 "noon.com",
                 "www.noon.com",
                 "noon eg",
                 "noon egypt",
                 "noon.com egypt",
-                "نون",
                 "نون مصر",
             ),
         ),
@@ -108,7 +207,6 @@ MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
                 "امازون السعودية",
             ),
             noon_merchant_attributions=(
-                "noon",
                 "noon.com",
                 "www.noon.com",
                 "noon sa",
@@ -116,7 +214,6 @@ MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
                 "noon saudi arabia",
                 "noon ksa",
                 "noon.com saudi",
-                "نون",
                 "نون السعودية",
             ),
         ),
@@ -144,7 +241,6 @@ MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
                 "امازون الامارات",
             ),
             noon_merchant_attributions=(
-                "noon",
                 "noon.com",
                 "www.noon.com",
                 "noon ae",
@@ -152,7 +248,6 @@ MARKET_REGISTRY: Mapping[CountryCode, MarketConfig] = MappingProxyType(
                 "noon emirates",
                 "noon dubai",
                 "noon.com uae",
-                "نون",
                 "نون الإمارات",
             ),
         ),
@@ -202,6 +297,61 @@ def _matches_noon_path(segments: tuple[str, ...], prefixes: tuple[str, ...]) -> 
     return False
 
 
+def _validate_google_shopping_path_and_query(
+    segments: tuple[str, ...],
+    raw_query: str,
+    url: str,
+) -> None:
+    """Strictly allow Google Shopping product/overlay URLs and block all open redirects."""
+    if not segments or segments[0] in _GOOGLE_DISALLOWED_FIRST_SEGMENTS:
+        raise OfferValidationError(
+            f"Google URL {url!r} uses a disallowed path instead of Google Shopping"
+        )
+
+    # Parse both '&' and ';' parameter separators so semicolon smuggling cannot hide redirects.
+    params: dict[str, list[str]] = {}
+    for chunk in raw_query.split(";"):
+        if not chunk:
+            continue
+        for raw_key, raw_vals in parse_qs(chunk, keep_blank_values=True).items():
+            params.setdefault(raw_key.strip().lower(), []).extend(raw_vals)
+
+    for key in params:
+        if key in _GOOGLE_REDIRECT_PARAMS:
+            raise OfferValidationError(
+                f"Google Shopping URL {url!r} contains disallowed redirect parameter {key!r}"
+            )
+
+    for q_val in params.get("q", ()):
+        decoded_once = unquote(q_val).strip().lower()
+        decoded_twice = unquote(decoded_once).strip().lower()
+        for candidate in (q_val.strip().lower(), decoded_once, decoded_twice):
+            if candidate.startswith(_URL_SCHEME_PREFIXES) or "://" in candidate:
+                raise OfferValidationError(
+                    f"Google Shopping URL {url!r} contains a URL redirect payload in 'q'"
+                )
+
+    is_product_path = len(segments) >= 3 and segments[0] == "shopping" and segments[1] == "product"
+    if is_product_path:
+        return
+
+    if segments == ("search",):
+        ibp_vals = [v.strip().lower() for v in params.get("ibp", ())]
+        tbm_vals = [v.strip().lower() for v in params.get("tbm", ())]
+        udm_vals = [v.strip().lower() for v in params.get("udm", ())]
+        has_shopping_overlay = (
+            any(v == "oshop" or v.startswith("oshop,") for v in ibp_vals)
+            or "shop" in tbm_vals
+            or "28" in udm_vals
+        )
+        if has_shopping_overlay:
+            return
+
+    raise OfferValidationError(
+        f"Google URL {url!r} must target /shopping/product/<id> or a Google Shopping overlay"
+    )
+
+
 def _validate_regional_offer_url(
     url: str,
     *,
@@ -209,6 +359,7 @@ def _validate_regional_offer_url(
     store: StoreId,
     merchant_attribution: str | None = None,
     require_attribution_for_google: bool = True,
+    local_currency_verified: bool = False,
 ) -> str:
     """Internal URL validator supporting optional Google attribution skip on JSON reload."""
     if not url:
@@ -251,12 +402,11 @@ def _validate_regional_offer_url(
         return url
 
     if host in market.google_shopping_domains:
-        if not segments or segments[0] != "shopping":
-            raise OfferValidationError(
-                f"Google URL {url!r} must target /shopping/... rather than non-shopping paths"
-            )
+        _validate_google_shopping_path_and_query(segments, parsed.query, url)
         if require_attribution_for_google and not market.matches_merchant_attribution(
-            store, merchant_attribution
+            store,
+            merchant_attribution,
+            local_currency_verified=local_currency_verified,
         ):
             raise OfferValidationError(
                 f"Google Shopping URL for {country.value}/{store.value} requires matching "
@@ -276,6 +426,7 @@ def validate_regional_offer_url(
     country: CountryCode,
     store: StoreId,
     merchant_attribution: str | None = None,
+    local_currency_verified: bool = False,
 ) -> str:
     """Validate an HTTPS regional Noon/Amazon or attributed Google Shopping offer URL."""
     return _validate_regional_offer_url(
@@ -284,4 +435,5 @@ def validate_regional_offer_url(
         store=store,
         merchant_attribution=merchant_attribution,
         require_attribution_for_google=True,
+        local_currency_verified=local_currency_verified,
     )

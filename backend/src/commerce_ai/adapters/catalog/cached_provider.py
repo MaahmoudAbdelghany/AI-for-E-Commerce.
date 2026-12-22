@@ -28,6 +28,17 @@ from commerce_ai.domain.resilience import (
 
 logger = logging.getLogger(__name__)
 
+_CATALOG_ATTEMPT_OBSERVER: contextvars.ContextVar[Callable[[int], None] | None] = (
+    contextvars.ContextVar("commerce_ai_catalog_attempt_observer", default=None)
+)
+
+
+def record_upstream_attempt_dispatched(attempts: int = 1) -> None:
+    """Notify an active CachedCatalogProvider single-flight fetch of a dispatched attempt."""
+    observer = _CATALOG_ATTEMPT_OBSERVER.get()
+    if observer is not None:
+        observer(max(1, int(attempts)))
+
 
 @dataclass
 class _KeyLockEntry:
@@ -42,6 +53,7 @@ class _InFlightEntry:
     task: asyncio.Task[CatalogSearchResult]
     active_waiters: int = 0
     upstream_dispatched: bool = False
+    upstream_attempts_dispatched: int = 0
     leader_abandoned: bool = False
     billing_claimed: bool = False
 
@@ -363,9 +375,20 @@ class CachedCatalogProvider:
             upstream_token = bind_deadline_budget(DeadlineBudget(effective_cap, clock=self._clock))
         if entry is not None:
             entry.upstream_dispatched = True
+
+        def _on_attempt_dispatched(attempts: int = 1) -> None:
+            if entry is not None:
+                entry.upstream_dispatched = True
+                entry.upstream_attempts_dispatched += max(1, attempts)
+
+        observer_token = (
+            _CATALOG_ATTEMPT_OBSERVER.set(_on_attempt_dispatched) if entry is not None else None
+        )
         try:
             result = await self._provider.search_offers(intent)
         finally:
+            if observer_token is not None:
+                _CATALOG_ATTEMPT_OBSERVER.reset(observer_token)
             if upstream_token is not None:
                 reset_deadline_budget(upstream_token)
         normalized_result = self._ensure_fetched_at(result)
@@ -604,14 +627,15 @@ class CachedCatalogProvider:
         def _conservative_abandoned_credits() -> int:
             if isinstance(self._provider, SeedCatalogProvider):
                 return 0
+            dispatched_floor = max(1, entry.upstream_attempts_dispatched)
             if entry.task.done() and not entry.task.cancelled():
                 exc_obj = entry.task.exception()
                 if isinstance(exc_obj, CatalogProviderError):
-                    return max(1, exc_obj.billable_credits)
+                    return max(dispatched_floor, exc_obj.billable_credits)
                 if exc_obj is None:
                     res_obj = entry.task.result()
                     return 0 if res_obj.cache_hit else max(1, res_obj.billable_credits)
-            return 1
+            return dispatched_floor
 
         def _release_waiter(*, cancel_if_orphaned: bool) -> int:
             entry.active_waiters = max(0, entry.active_waiters - 1)

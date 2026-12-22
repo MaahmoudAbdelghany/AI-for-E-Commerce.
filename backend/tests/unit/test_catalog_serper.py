@@ -38,18 +38,21 @@ from commerce_ai.domain.resilience import (
 )
 
 
-async def test_serper_sends_single_configured_shopping_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """T1.7 — SerperShoppingProvider issues strictly 1 POST /shopping call with P5 settings."""
-    monkeypatch.delenv("SERPER_TIMEOUT_SECONDS", raising=False)
+async def test_serper_sends_single_configured_shopping_request() -> None:
+    """T1.7 / F-57 / F-95 — Serper sends 1 POST /shopping with num=10 & regional store target."""
     cases = [
-        (CountryCode.EG, "ar", StoreFilter.BOTH, "سماعة بلوتوث", "eg", "سماعة بلوتوث"),
+        (
+            CountryCode.EG,
+            "ar",
+            StoreFilter.BOTH,
+            "سماعة بلوتوث",
+            "eg",
+            "سماعة بلوتوث (noon OR amazon.eg)",
+        ),
         (CountryCode.SA, "en", StoreFilter.NOON, "Anker earbuds", "sa", "Anker earbuds noon"),
-        (CountryCode.AE, "en", StoreFilter.AMAZON, "iPhone 15", "ae", "iPhone 15 amazon"),
+        (CountryCode.AE, "en", StoreFilter.AMAZON, "iPhone 15", "ae", "iPhone 15 amazon.ae"),
     ]
-    default_timeout = AppSettings(_env_file=None).serper_timeout_seconds
-    assert default_timeout == 1.0
+    configured_timeout = 1.5
 
     for country, language, store_filter, query, expected_gl, expected_q in cases:
         captured: list[httpx.Request] = []
@@ -65,10 +68,11 @@ async def test_serper_sends_single_configured_shopping_request(
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             provider = SerperShoppingProvider(
                 api_key=SecretStr("test-serper-key"),
-                timeout_seconds=default_timeout,
+                timeout_seconds=configured_timeout,
                 client=client,
             )
             assert isinstance(provider, CatalogProvider)
+            assert provider._num_results == 10
             intent = SearchIntent(
                 query=query,
                 country=country,
@@ -86,15 +90,15 @@ async def test_serper_sends_single_configured_shopping_request(
         assert req.method == "POST"
         assert str(req.url) == SERPER_SHOPPING_URL
         assert req.headers["x-api-key"] == "test-serper-key"
-        assert req.extensions["timeout"]["read"] == 1.0
-        assert req.extensions["timeout"]["connect"] == 1.0
+        assert req.extensions["timeout"]["read"] == configured_timeout
+        assert req.extensions["timeout"]["connect"] == configured_timeout
 
         body = json.loads(req.content.decode("utf-8"))
         assert body == {
             "q": expected_q,
             "gl": expected_gl,
             "hl": language,
-            "num": 20,
+            "num": 10,
         }
 
 
@@ -102,7 +106,7 @@ async def test_serper_parses_official_and_attributed_google_shopping_offers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T1.8 — Serper parses official regional URLs & attributed Google Shopping links."""
-    validation_calls: list[tuple[str, CountryCode, StoreId, str | None]] = []
+    validation_calls: list[tuple[str, CountryCode, StoreId, str | None, bool]] = []
     real_validator = serper_module.validate_regional_offer_url
 
     def spy_validator(
@@ -111,13 +115,17 @@ async def test_serper_parses_official_and_attributed_google_shopping_offers(
         country: CountryCode,
         store: StoreId,
         merchant_attribution: str | None = None,
+        local_currency_verified: bool = False,
     ) -> str:
-        validation_calls.append((url, country, store, merchant_attribution))
+        validation_calls.append(
+            (url, country, store, merchant_attribution, local_currency_verified)
+        )
         return real_validator(
             url,
             country=country,
             store=store,
             merchant_attribution=merchant_attribution,
+            local_currency_verified=local_currency_verified,
         )
 
     monkeypatch.setattr(serper_module, "validate_regional_offer_url", spy_validator)
@@ -859,3 +867,678 @@ async def test_serper_credits_parsing_num_results_and_retry_failure_accumulation
     with pytest.raises(CatalogProviderError) as exc_open:
         await provider_open.search_offers(intent)
     assert exc_open.value.billable_credits == 0
+
+
+async def test_f95_query_cleaning_regional_targeting_and_dedupe() -> None:
+    """F-95 / F-57 — Strips bilingual budget phrases, targets regional stores, keeps num=10."""
+    from commerce_ai.config.markets import MARKET_REGISTRY
+
+    provider = SerperShoppingProvider(api_key=SecretStr("test-key"))
+    assert provider._num_results == 10
+
+    cases = [
+        (
+            SearchIntent(
+                query="سماعات بلوتوث اقل من 2000 جنيه",
+                country=CountryCode.EG,
+                store=StoreFilter.BOTH,
+                language="ar",
+            ),
+            "سماعات بلوتوث (noon OR amazon.eg)",
+        ),
+        (
+            SearchIntent(
+                query="laptop under 3000 SAR",
+                country=CountryCode.SA,
+                store=StoreFilter.BOTH,
+                language="en",
+            ),
+            "laptop (noon OR amazon.sa)",
+        ),
+        (
+            SearchIntent(
+                query="smartwatch under 1000 AED",
+                country=CountryCode.AE,
+                store=StoreFilter.BOTH,
+                language="en",
+            ),
+            "smartwatch (noon OR amazon.ae)",
+        ),
+        (
+            SearchIntent(
+                query="شاشة ألعاب تحت ١٥٠٠ ريال",
+                country=CountryCode.SA,
+                store=StoreFilter.BOTH,
+                language="ar",
+            ),
+            "شاشة ألعاب (noon OR amazon.sa)",
+        ),
+        (
+            SearchIntent(
+                query="Anker earbuds noon",
+                country=CountryCode.SA,
+                store=StoreFilter.NOON,
+                language="en",
+            ),
+            "Anker earbuds noon",
+        ),
+        (
+            SearchIntent(
+                query="iPhone 15 amazon.ae",
+                country=CountryCode.AE,
+                store=StoreFilter.AMAZON,
+                language="en",
+            ),
+            "iPhone 15 amazon.ae",
+        ),
+        (
+            SearchIntent(
+                query="قهوة عربية 500 جم",
+                country=CountryCode.SA,
+                store=StoreFilter.NOON,
+                language="ar",
+            ),
+            "قهوة عربية 500 جم noon",
+        ),
+        # Budget-only fallback never collapses to an empty query.
+        (
+            SearchIntent(
+                query="under 3000 SAR",
+                country=CountryCode.SA,
+                store=StoreFilter.BOTH,
+                language="en",
+            ),
+            "under 3000 SAR (noon OR amazon.sa)",
+        ),
+    ]
+    for intent, expected_q in cases:
+        built = provider._build_query(intent, MARKET_REGISTRY[intent.country])
+        assert built == expected_q
+
+
+async def test_f95_f48_bare_merchants_oshop_links_and_security_traps() -> None:
+    """F-95 / F-48 / #8 Trap #2 — Bare Amazon/Noon + ibp=oshop pass ONLY with local currency."""
+    from pydantic import ValidationError
+
+    from commerce_ai.config.markets import MARKET_REGISTRY, validate_regional_offer_url
+    from commerce_ai.domain.errors import OfferValidationError
+    from commerce_ai.domain.models import ProductOffer
+
+    # Standalone URL validator keeps local_currency_verified=False by default (never weakens).
+    with pytest.raises(OfferValidationError):
+        validate_regional_offer_url(
+            "https://www.google.com/shopping/product/123",
+            country=CountryCode.AE,
+            store=StoreId.AMAZON,
+            merchant_attribution="Amazon",
+        )
+    with pytest.raises(OfferValidationError):
+        validate_regional_offer_url(
+            "https://www.google.com/shopping/product/123",
+            country=CountryCode.AE,
+            store=StoreId.NOON,
+            merchant_attribution="Noon",
+        )
+
+    # F-48 Arabic Hamza / ة->ه folding in merchant labels (same market passes, cross-market fails).
+    assert MARKET_REGISTRY[CountryCode.AE].matches_merchant_attribution(
+        StoreId.NOON, "نون الامارات"
+    )
+    assert MARKET_REGISTRY[CountryCode.SA].matches_merchant_attribution(
+        StoreId.AMAZON, "امازون السعوديه"
+    )
+    assert MARKET_REGISTRY[CountryCode.EG].matches_merchant_attribution(
+        StoreId.AMAZON, "أمازون مصر"
+    )
+    assert not MARKET_REGISTRY[CountryCode.AE].matches_merchant_attribution(
+        StoreId.NOON, "نون السعوديه", local_currency_verified=True
+    )
+    assert not MARKET_REGISTRY[CountryCode.AE].matches_merchant_attribution(
+        StoreId.AMAZON, "Amazon - ThirdParty", local_currency_verified=True
+    )
+    assert not MARKET_REGISTRY[CountryCode.AE].matches_merchant_attribution(
+        StoreId.AMAZON, "Amazon - ", local_currency_verified=True
+    )
+
+    ae_payload = {
+        "shopping": [
+            # VALID AE bare Amazon & Noon with explicit AED markers and modern Google links
+            {
+                "title": "AE Bare Amazon Product Path AED",
+                "source": "Amazon",
+                "link": "https://www.google.com/shopping/product/1001",
+                "price": "AED 499.00",
+                "productId": "ae-ok-1",
+            },
+            {
+                "title": "AE Bare Arabic Amazon ibp=oshop Dirham",
+                "source": "أمازون",
+                "link": "https://www.google.ae/search?ibp=oshop&q=smartwatch&gl=ae",
+                "price": "499 درهم",
+                "productId": "ae-ok-2",
+            },
+            {
+                "title": "AE Bare Amazon tbm=shop Arabic AED",
+                "source": "Amazon",
+                "link": "https://www.google.com/search?tbm=shop&q=smartwatch",
+                "price": "\u200f499.00 د.إ",
+                "productId": "ae-ok-3",
+            },
+            {
+                "title": "AE Bare Amazon udm=28 DHS",
+                "source": "Amazon",
+                "link": "https://www.google.com/search?udm=28&q=smartwatch",
+                "price": "DHS 499",
+                "productId": "ae-ok-4",
+            },
+            {
+                "title": "AE Bare Noon ibp=oshop AED",
+                "source": "Noon",
+                "link": "https://www.google.com/search?ibp=oshop&q=smartwatch",
+                "price": "AED 399.00",
+                "productId": "ae-ok-5",
+            },
+            {
+                "title": "AE Arabic Noon Hamza Folded",
+                "source": "نون الامارات",
+                "link": "https://www.google.ae/shopping/product/1006",
+                "price": "399 درهم",
+                "productId": "ae-ok-6",
+            },
+            # NEGATIVE TRAPS — EVERY SINGLE ONE BELOW MUST BE HARD REJECTED!
+            {
+                "title": "TRAP Bare Amazon Unmarked Price",
+                "source": "Amazon",
+                "link": "https://www.google.com/shopping/product/2001",
+                "price": "499",
+            },
+            {
+                "title": "TRAP Bare Noon Unmarked Price",
+                "source": "Noon",
+                "link": "https://www.google.com/shopping/product/2002",
+                "price": "499.00",
+            },
+            {
+                "title": "TRAP Bare Amazon Numeric Without Currency Field",
+                "source": "Amazon",
+                "link": "https://www.google.com/shopping/product/2003",
+                "price": 499,
+            },
+            {
+                "title": "TRAP Dollar Price",
+                "source": "Amazon",
+                "link": "https://www.google.com/shopping/product/2004",
+                "price": "$199.00",
+            },
+            {
+                "title": "TRAP JOD Arabic Dinar Without Hamza Below",
+                "source": "Amazon",
+                "link": "https://www.google.com/shopping/product/2005",
+                "price": "50 د.ا",
+            },
+            {
+                "title": "TRAP Amazon.com Source",
+                "source": "Amazon.com",
+                "link": "https://www.google.com/shopping/product/2006",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP eBay Source",
+                "source": "eBay",
+                "link": "https://www.google.com/shopping/product/2007",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Amazon Sub-Seller",
+                "source": "Amazon - ThirdParty",
+                "link": "https://www.google.com/shopping/product/2008",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Amazon.com Direct Link",
+                "source": "Amazon",
+                "link": "https://www.amazon.com/dp/B0US999",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google /url Open Redirect",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/url?q=https://evil.example/phish",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google /aclk Ad Redirect",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/aclk?sa=l&adurl=https://evil.example/phish",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google /imgres Redirect",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/imgres?imgurl=https://evil.example/a.jpg",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Plain Google /search Without Shopping Overlay",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/search?q=smartwatch",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google ibp=oshop With url= Redirect Param",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/search?ibp=oshop&url=https://evil.example",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google ibp=oshop With adurl= Redirect Param",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/search?ibp=oshop&adurl=https://evil.example",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google ibp=oshop With Semicolon url= Smuggling",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/search?ibp=oshop;url=https://evil.example",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google ibp=oshop With URL Inside q=",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/search?ibp=oshop&q=https://evil.example",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google /shopping/product With url= Redirect Param",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/shopping/product/999?url=https://evil.example",
+                "price": "AED 499.00",
+            },
+            {
+                "title": "TRAP Google /shopping Without /product/<id>",
+                "source": "Amazon.ae",
+                "link": "https://www.google.com/shopping",
+                "price": "AED 499.00",
+            },
+        ]
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=ae_payload))
+    ) as client:
+        provider = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        result = await provider.search_offers(
+            SearchIntent(query="smartwatch under 1000 AED", country=CountryCode.AE, language="en")
+        )
+
+    assert [o.offer_id for o in result.offers] == [
+        "serper-amazon-ae-ok-1",
+        "serper-amazon-ae-ok-2",
+        "serper-amazon-ae-ok-3",
+        "serper-amazon-ae-ok-4",
+        "serper-noon-ae-ok-5",
+        "serper-noon-ae-ok-6",
+    ]
+
+    # Cache round-trip preserves valid /search?ibp=oshop while still rejecting tampered /url.
+    oshop_json = result.offers[1].model_dump_json()
+    restored = ProductOffer.model_validate_json(
+        oshop_json,
+        context={"allow_verified_google_shopping_from_cache": True},
+    )
+    assert restored.url == "https://www.google.ae/search?ibp=oshop&q=smartwatch&gl=ae"
+    tampered = oshop_json.replace("/search?ibp=oshop&q=smartwatch&gl=ae", "/url?q=https://evil.io")
+    with pytest.raises(ValidationError):
+        ProductOffer.model_validate_json(
+            tampered,
+            context={"allow_verified_google_shopping_from_cache": True},
+        )
+
+
+async def test_f30_strict_currency_allowlist_and_rating_review_parsing() -> None:
+    """F-30 — Valid EG/SA/AE currencies & ratings/reviews pass; foreign currencies drop."""
+    eg_payload = {
+        "shopping": [
+            {
+                "title": "EG E£ Price + Compact 1.2K Reviews + Arabic Rating",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0EG1",
+                "price": "E£ 1,200.00",
+                "rating": "٤٫٧",
+                "ratingCount": "1.2K",
+                "productId": "eg-1",
+            },
+            {
+                "title": "EG £E Price + Parenthesized Reviews + Fraction Rating",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0EG2",
+                "price": "£E 1,350",
+                "rating": "4.7/5",
+                "ratingCount": "(420)",
+                "productId": "eg-2",
+            },
+            {
+                "title": "EG Arabic Jim Price + Reviews Suffix",
+                "source": "Noon Egypt",
+                "link": "https://www.noon.com/egypt-ar/item/N1/p/",
+                "price": "1500 جم",
+                "rating": "4.6 out of 5",
+                "ratingCount": "1,200 reviews",
+                "productId": "eg-3",
+            },
+            {
+                "title": "EG Numeric With Explicit EGP Currency + Arabic Compact Count",
+                "source": "Amazon",
+                "link": "https://www.google.com.eg/shopping/product/3004",
+                "price": 950,
+                "currency": "EGP",
+                "rating": "٤٫٨/٥",
+                "ratingCount": "١٫٥K",
+                "productId": "eg-4",
+            },
+            # Rejected foreign currencies (including previously non-blocklisted KWD/QAR/BHD/OMR/JOD)
+            {
+                "title": "REJECT Numeric Price With currency=USD",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD1",
+                "price": 50,
+                "currency": "USD",
+            },
+            {
+                "title": "REJECT Standalone GBP Pound Sign",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD2",
+                "price": "£199.00",
+            },
+            {
+                "title": "REJECT KWD",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD3",
+                "price": "KWD 45.00",
+            },
+            {
+                "title": "REJECT QAR",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD4",
+                "price": "QAR 100.00",
+            },
+            {
+                "title": "REJECT BHD",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD5",
+                "price": "BHD 20.00",
+            },
+            {
+                "title": "REJECT OMR",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD6",
+                "price": "OMR 30.00",
+            },
+            {
+                "title": "REJECT JOD",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD7",
+                "price": "JOD 50.00",
+            },
+            {
+                "title": "REJECT Contradictory Currency Field",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0BAD8",
+                "price": "EGP 500.00",
+                "currency": "EUR",
+            },
+        ]
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=eg_payload))
+    ) as client:
+        provider = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        res = await provider.search_offers(SearchIntent(query="earbuds", country=CountryCode.EG))
+
+    assert [o.offer_id for o in res.offers] == [
+        "serper-amazon-eg-1",
+        "serper-amazon-eg-2",
+        "serper-noon-eg-3",
+        "serper-amazon-eg-4",
+    ]
+    assert res.offers[0].price == Decimal("1200.00")
+    assert res.offers[0].rating == 4.7
+    assert res.offers[0].review_count == 1200
+
+    assert res.offers[1].price == Decimal("1350.00")
+    assert res.offers[1].rating == 4.7
+    assert res.offers[1].review_count == 420
+
+    assert res.offers[2].price == Decimal("1500.00")
+    assert res.offers[2].rating == 4.6
+    assert res.offers[2].review_count == 1200
+
+    assert res.offers[3].price == Decimal("950.00")
+    assert res.offers[3].rating == 4.8
+    assert res.offers[3].review_count == 1500
+
+    # Bare decimal review count without K/M and non-/5 rating fractions stay rejected cleanly.
+    assert serper_module._parse_review_count({"ratingCount": "4.7"}) == 0
+    assert serper_module._parse_review_count({"ratingCount": "420 تقييم"}) == 420
+    assert serper_module._parse_rating("9/10") is None
+
+
+async def test_f13_f100_title_sanitization_and_image_cdn_allowlist() -> None:
+    """F-13 / F-100 — Sanitizes Cc/Cf/bidi/URLs/len in titles and enforces image CDN allowlist."""
+    from pydantic import ValidationError
+
+    from commerce_ai.domain.models import ProductOffer
+
+    # Direct ProductOffer sanitization (F-13)
+    dirty_title = (
+        "Anker \u202eSoundcore\u202c\u200d\x07 R50i\n\t"
+        "https://evil.example/phish www.bad.invalid/deal " + ("A" * 250)
+    )
+    direct = ProductOffer(
+        offer_id="direct-f13",
+        title=dirty_title,
+        price=Decimal("1199.00"),
+        currency=CurrencyCode.EGP,
+        store=StoreId.AMAZON,
+        country=CountryCode.EG,
+        url="https://www.amazon.eg/dp/B0F13TEST",
+        image_url="https://encrypted-tbn0.gstatic.com/shopping?q=tbn:ANd9Gc123",
+    )
+    assert "\u202e" not in direct.title
+    assert "\u202c" not in direct.title
+    assert "\u200d" not in direct.title
+    assert "\x07" not in direct.title
+    assert "evil.example" not in direct.title
+    assert "www.bad.invalid" not in direct.title
+    assert len(direct.title) <= 200
+    assert direct.title.startswith("Anker Soundcore R50i ")
+
+    # Pure bidi/URL title becomes empty and raises ValidationError on direct construction.
+    with pytest.raises(ValidationError):
+        ProductOffer(
+            offer_id="direct-empty",
+            title="\u202e https://evil.example/only-url",
+            price=Decimal("100.00"),
+            currency=CurrencyCode.EGP,
+            store=StoreId.AMAZON,
+            country=CountryCode.EG,
+            url="https://www.amazon.eg/dp/B0EMPTY",
+        )
+
+    # Direct ProductOffer F-100 image CDN allowlist: allowed CDNs pass, arbitrary hosts fail.
+    for good_img in (
+        "https://f.nooncdn.com/p/pnsku/N1/img.jpg",
+        "https://m.media-amazon.com/images/I/img.jpg",
+        "https://images-na.ssl-images-amazon.com/images/I/img.jpg",
+        "https://images-eu.ssl-images-amazon.com/images/I/img.jpg",
+        "https://encrypted-tbn2.gstatic.com/shopping?q=tbn:abc",
+        "https://lh3.googleusercontent.com/spp/abc",
+        "https://shopping.googleusercontent.com/img/abc",
+    ):
+        ok = ProductOffer(
+            offer_id="img-ok",
+            title="Valid Product",
+            price=Decimal("100.00"),
+            currency=CurrencyCode.EGP,
+            store=StoreId.AMAZON,
+            country=CountryCode.EG,
+            url="https://www.amazon.eg/dp/B0IMGOK",
+            image_url=good_img,
+        )
+        assert ok.image_url == good_img
+
+    for evil_img in (
+        "https://evil-tracker.invalid/pixel.png",
+        "https://evil-nooncdn.com/pixel.png",
+        "https://f.nooncdn.com.evil.com/pixel.png",
+        "https://attacker.googleusercontent.com/pixel.png",
+        "https://evil.gstatic.com/pixel.png",
+        "https://f.nooncdn.com:8443/img.jpg",
+    ):
+        with pytest.raises(ValidationError):
+            ProductOffer(
+                offer_id="img-bad",
+                title="Valid Product",
+                price=Decimal("100.00"),
+                currency=CurrencyCode.EGP,
+                store=StoreId.AMAZON,
+                country=CountryCode.EG,
+                url="https://www.amazon.eg/dp/B0IMGBAD",
+                image_url=evil_img,
+            )
+
+    # Serper _parse_item coerces evil imageUrl to None (or falls back to allowlisted thumbnail).
+    payload = {
+        "shopping": [
+            {
+                "title": "Anker \u202eEarbuds https://phish.invalid/x",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0SERP1",
+                "price": "EGP 1,199.00",
+                "imageUrl": "https://evil-tracker.invalid/pixel.png",
+                "productId": "f100-1",
+            },
+            {
+                "title": "Anker Fallback Thumbnail",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0SERP2",
+                "price": "EGP 1,299.00",
+                "imageUrl": "https://evil-tracker.invalid/pixel.png",
+                "thumbnail": "https://encrypted-tbn1.gstatic.com/shopping?q=tbn:safe",
+                "productId": "f100-2",
+            },
+            {
+                "title": "\u202e https://only-url.invalid",
+                "source": "Amazon.eg",
+                "link": "https://www.amazon.eg/dp/B0SERP3",
+                "price": "EGP 1,399.00",
+                "productId": "f100-drop",
+            },
+        ]
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=payload))
+    ) as client:
+        provider = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        res = await provider.search_offers(SearchIntent(query="earbuds", country=CountryCode.EG))
+
+    assert [o.offer_id for o in res.offers] == ["serper-amazon-f100-1", "serper-amazon-f100-2"]
+    assert res.offers[0].title == "Anker Earbuds"
+    assert res.offers[0].image_url is None
+    assert res.offers[1].image_url == "https://encrypted-tbn1.gstatic.com/shopping?q=tbn:safe"
+
+
+async def test_serper_breaker_lease_isolation_and_non_tripping_4xx() -> None:
+    """#21 — Serper uses acquire_lease(), ignores stale leases, and keeps 4xx non-tripping."""
+    import asyncio
+
+    clock = _SerperClock(start=100.0)
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+
+    # 1. 4xx (non-408/non-429) responses NEVER trip the shared breaker even after 5+ errors.
+    breaker_4xx = CircuitBreaker("serper", consecutive_failures=3, open_seconds=30.0, clock=clock)
+    statuses = [400, 401, 403, 404, 422]
+    status_iter = iter(statuses)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(next(status_iter), json={}))
+    ) as client:
+        provider_4xx = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=1,
+            circuit_breaker=breaker_4xx,
+            client=client,
+        )
+        for _ in statuses:
+            with pytest.raises(CatalogProviderError) as exc_info:
+                await provider_4xx.search_offers(intent)
+            assert exc_info.value.retriable is False
+            assert exc_info.value.billable_credits == 0
+    assert breaker_4xx.snapshot() == "closed"
+
+    # 2. Stale pre-open in-flight call finishing late with HTTP 200 CANNOT flip open -> closed.
+    breaker = CircuitBreaker("serper", consecutive_failures=1, open_seconds=30.0, clock=clock)
+    stale_started = asyncio.Event()
+    release_stale = asyncio.Event()
+
+    async def _stale_handler(request: httpx.Request) -> httpx.Response:
+        stale_started.set()
+        await release_stale.wait()
+        return httpx.Response(200, json={"shopping": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_stale_handler)) as stale_client:
+        stale_provider = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=0,
+            circuit_breaker=breaker,
+            client=stale_client,
+        )
+        stale_task = asyncio.create_task(stale_provider.search_offers(intent))
+        await stale_started.wait()
+
+        # Trip breaker open from another failure while stale_task is still in-flight.
+        breaker.record_failure()
+        assert breaker.snapshot() == "open"
+
+        # Late success on stale generation MUST keep breaker open!
+        release_stale.set()
+        stale_res = await stale_task
+        assert stale_res.source_mode == CatalogSourceMode.LIVE
+        assert breaker.snapshot() == "open"
+
+    # 3. Cancelled half-open probe releases its probe lease so the next caller can probe cleanly.
+    clock.advance(30.0)
+    probe_entered = asyncio.Event()
+    probe_hang = asyncio.Event()
+
+    async def _hanging_probe(_req: httpx.Request) -> httpx.Response:
+        probe_entered.set()
+        await probe_hang.wait()
+        return httpx.Response(200, json={"shopping": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_hanging_probe)) as probe_client:
+        probe_provider = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=0,
+            circuit_breaker=breaker,
+            client=probe_client,
+        )
+        probe_task = asyncio.create_task(probe_provider.search_offers(intent))
+        await probe_entered.wait()
+        assert breaker.snapshot() == "half_open"
+        probe_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe_task
+
+    # Next caller acquires the released half-open probe and closes the breaker on success.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"shopping": []}))
+    ) as ok_client:
+        ok_provider = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=0,
+            circuit_breaker=breaker,
+            client=ok_client,
+        )
+        ok_res = await ok_provider.search_offers(intent)
+        assert ok_res.source_mode == CatalogSourceMode.LIVE
+        assert breaker.snapshot() == "closed"

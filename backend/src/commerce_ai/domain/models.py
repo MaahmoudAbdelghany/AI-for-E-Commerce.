@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Literal, Self
-from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -27,7 +26,25 @@ from commerce_ai.domain.errors import OfferValidationError
 
 _CENTS = Decimal("0.01")
 MAX_BUDGET_DECIMAL = Decimal("10000000.00")
+MAX_OFFER_TITLE_LENGTH = 200
 _HTTP_URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
+_TITLE_WHITESPACE_CONTROL_RE = re.compile(r"[\t\r\n\f\v\u0085\u2028\u2029]+")
+_TITLE_EMBEDDED_URL_RE = re.compile(
+    r"(?:(?:https?|ftp)://\S+|(?:javascript|vbscript|data):[^\s]+|"
+    r"(?<!\w)www\.[^\s]+|(?<!:)(?<!\w)//[a-z0-9.-]+\.[a-z]{2,}\S*)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_offer_title(value: str, *, max_length: int = MAX_OFFER_TITLE_LENGTH) -> str:
+    """Sanitize external offer titles by stripping Cc/Cf/bidi chars, URLs, and excess length."""
+    spaced = _TITLE_WHITESPACE_CONTROL_RE.sub(" ", value)
+    filtered = "".join(ch for ch in spaced if unicodedata.category(ch) not in {"Cc", "Cf", "Cs"})
+    without_urls = _TITLE_EMBEDDED_URL_RE.sub(" ", filtered)
+    collapsed = " ".join(without_urls.split())
+    if max_length > 0 and len(collapsed) > max_length:
+        collapsed = collapsed[:max_length].rstrip()
+    return collapsed
 
 
 def _normalize_optional_utc_datetime(value: Any, *, field_name: str) -> datetime | None:
@@ -232,7 +249,10 @@ class ProductOffer(BaseModel):
     @field_validator("title")
     @classmethod
     def _validate_title(cls, value: str) -> str:
-        return _require_non_empty_text(value, field_name="title")
+        sanitized = sanitize_offer_title(value)
+        if not sanitized:
+            raise ValueError("title must not be empty")
+        return sanitized
 
     @field_validator("price")
     @classmethod
@@ -249,17 +269,10 @@ class ProductOffer(BaseModel):
     def _validate_image_url(cls, value: Any) -> str | None:
         if value is None:
             return None
+        from commerce_ai.config.markets import validate_image_cdn_url
+
         raw = _validate_clean_url_input(value, field_name="image_url")
-        try:
-            parsed = urlsplit(raw)
-            _ = parsed.port
-        except ValueError as exc:
-            raise OfferValidationError("image_url must be a valid https:// URL") from exc
-        if parsed.scheme.lower() != "https" or not parsed.hostname:
-            raise OfferValidationError("image_url must be a valid https:// URL")
-        if parsed.username is not None or parsed.password is not None:
-            raise OfferValidationError("image_url must not contain embedded credentials")
-        return raw
+        return validate_image_cdn_url(raw)
 
     @field_validator("fetched_at", mode="before")
     @classmethod
@@ -286,6 +299,10 @@ class ProductOffer(BaseModel):
         if raw_attribution is not None and not isinstance(raw_attribution, str):
             raise OfferValidationError("merchant_attribution context value must be a string")
 
+        local_currency_verified = (
+            isinstance(context, Mapping) and context.get("local_currency_verified") is True
+        )
+
         allow_cached_google = (
             isinstance(context, Mapping)
             and context.get("allow_verified_google_shopping_from_cache") is True
@@ -302,6 +319,7 @@ class ProductOffer(BaseModel):
             store=self.store,
             merchant_attribution=raw_attribution,
             require_attribution_for_google=require_attribution,
+            local_currency_verified=local_currency_verified,
         )
         self._google_attribution_verified = True
         return self
