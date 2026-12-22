@@ -9,7 +9,7 @@ from pydantic import SecretStr
 
 from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
 from commerce_ai.domain.errors import LLMProviderError
-from commerce_ai.domain.models import LLMRequest, LLMResponse
+from commerce_ai.domain.models import LLMCallUsage, LLMRequest, LLMResponse
 from commerce_ai.domain.resilience import CircuitBreaker
 
 GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -35,6 +35,21 @@ def _extract_non_neg_int(mapping: dict[str, Any], key: str) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool):
         return max(0, raw)
     return 0
+
+
+def _supports_zero_thinking_budget(model_id: str) -> bool:
+    """Return True only for Gemini 2.5 Flash variants that accept thinkingBudget=0.
+
+    Gemini 2.5 Pro rejects thinkingBudget=0 and Gemini 3 uses thinkingLevel instead.
+    """
+    normalized = model_id.strip().lower()
+    if normalized.startswith("gemini/"):
+        normalized = normalized.split("/", 1)[1].strip()
+    if normalized.startswith("models/"):
+        normalized = normalized.split("/", 1)[1].strip()
+    return normalized == "gemini-2.5-flash" or normalized.startswith(
+        ("gemini-2.5-flash-", "gemini-2.5-flash:", "gemini-2.5-flash.")
+    )
 
 
 class GeminiLLMClient:
@@ -124,6 +139,8 @@ class GeminiLLMClient:
             "maxOutputTokens": request.max_tokens,
             "temperature": request.temperature,
         }
+        if _supports_zero_thinking_budget(self._model_id):
+            generation_config["thinkingConfig"] = {"thinkingBudget": 0}
         if request.json_mode:
             generation_config["responseMimeType"] = "application/json"
 
@@ -178,6 +195,46 @@ class GeminiLLMClient:
                     reason="Gemini API response must be a JSON object",
                 )
 
+            rounded_latency_ms = round(latency_ms, 2)
+            usage = body.get("usageMetadata")
+            has_usage = isinstance(usage, dict) and bool(usage)
+            input_tokens = (
+                _extract_non_neg_int(usage, "promptTokenCount") if isinstance(usage, dict) else 0
+            )
+            raw_cached_tokens = (
+                _extract_non_neg_int(usage, "cachedContentTokenCount")
+                if isinstance(usage, dict)
+                else 0
+            )
+            cached_input_tokens = min(raw_cached_tokens, input_tokens)
+            candidates_tokens = (
+                _extract_non_neg_int(usage, "candidatesTokenCount")
+                if isinstance(usage, dict)
+                else 0
+            )
+            thoughts_tokens = (
+                _extract_non_neg_int(usage, "thoughtsTokenCount") if isinstance(usage, dict) else 0
+            )
+            # Google bills thoughtsTokenCount at output rate separately from candidatesTokenCount.
+            # reasoning_tokens is informational only (already included in output_tokens).
+            output_tokens = candidates_tokens + thoughts_tokens
+            reasoning_tokens = thoughts_tokens
+            error_usage = (
+                LLMCallUsage(
+                    task_name=request.task_name,
+                    provider="gemini",
+                    model=self._model_id,
+                    input_tokens=input_tokens,
+                    cached_input_tokens=cached_input_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    latency_ms=rounded_latency_ms,
+                    used_fallback_model=False,
+                )
+                if has_usage
+                else None
+            )
+
             candidates = body.get("candidates")
             if (
                 not isinstance(candidates, list)
@@ -188,6 +245,7 @@ class GeminiLLMClient:
                     provider="gemini",
                     retriable=False,
                     reason="Gemini API response missing valid 'candidates' list",
+                    usage=error_usage,
                 )
 
             content_obj = candidates[0].get("content")
@@ -197,12 +255,15 @@ class GeminiLLMClient:
                     provider="gemini",
                     retriable=False,
                     reason="Gemini API candidate missing 'content.parts'",
+                    usage=error_usage,
                 )
 
             text_segments = [
                 part["text"]
                 for part in parts
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
+                if isinstance(part, dict)
+                and part.get("thought") is not True
+                and isinstance(part.get("text"), str)
             ]
             combined_text = "".join(text_segments)
             if not combined_text.strip():
@@ -210,23 +271,8 @@ class GeminiLLMClient:
                     provider="gemini",
                     retriable=False,
                     reason="Gemini API returned empty text content",
+                    usage=error_usage,
                 )
-
-            usage = body.get("usageMetadata")
-            input_tokens = (
-                _extract_non_neg_int(usage, "promptTokenCount") if isinstance(usage, dict) else 0
-            )
-            raw_cached_tokens = (
-                _extract_non_neg_int(usage, "cachedContentTokenCount")
-                if isinstance(usage, dict)
-                else 0
-            )
-            cached_input_tokens = min(raw_cached_tokens, input_tokens)
-            output_tokens = (
-                _extract_non_neg_int(usage, "candidatesTokenCount")
-                if isinstance(usage, dict)
-                else 0
-            )
 
             return LLMResponse(
                 content=combined_text,
@@ -235,7 +281,8 @@ class GeminiLLMClient:
                 input_tokens=input_tokens,
                 cached_input_tokens=cached_input_tokens,
                 output_tokens=output_tokens,
-                latency_ms=round(latency_ms, 2),
+                reasoning_tokens=reasoning_tokens,
+                latency_ms=rounded_latency_ms,
                 used_fallback_model=False,
             )
 
@@ -244,4 +291,5 @@ class GeminiLLMClient:
             default_timeout_seconds=self._timeout_seconds,
             circuit_breaker=self._circuit_breaker,
             call_fn=_send,
+            operation=request.task_name,
         )

@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import logging
 
 import pytest
 
+from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
+from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.config.settings import AppSettings
+from commerce_ai.domain.errors import LLMProviderError
+from commerce_ai.domain.models import LLMResponse
 from commerce_ai.domain.resilience import (
     CircuitBreaker,
     CircuitBreakerRegistry,
@@ -240,3 +247,42 @@ def test_circuit_breaker_release_probe_and_registry() -> None:
     assert cb.allow_request() is True
     cb.record_success()
     assert cb.snapshot() == "closed"
+
+
+async def test_execute_bounded_llm_call_logs_structured_timeout_warning() -> None:
+    """F-08 — _resilience.py emits structured warning on TimeoutError before raising."""
+    stream = io.StringIO()
+    configure_logging(
+        AppSettings(_env_file=None, log_json=True, log_level="WARNING"), stream=stream
+    )
+    try:
+
+        async def _slow_call(_timeout: float) -> LLMResponse:
+            await asyncio.sleep(0.5)
+            return LLMResponse(content="late", provider="gemini", model="gemini-2.5-flash")
+
+        with pytest.raises(LLMProviderError) as exc_info:
+            await execute_bounded_llm_call(
+                provider="gemini",
+                default_timeout_seconds=0.05,
+                circuit_breaker=None,
+                call_fn=_slow_call,
+                operation="intent_extraction",
+            )
+        assert exc_info.value.provider == "gemini"
+        assert exc_info.value.retriable is True
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+
+    lines = [line for line in stream.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    assert parsed["event"] == "llm_call_timeout"
+    assert parsed["level"] == "warning"
+    assert parsed["adapter"] == "gemini"
+    assert parsed["operation"] == "intent_extraction"
+    assert parsed["timeout_seconds"] == pytest.approx(0.05, abs=0.01)

@@ -9,13 +9,21 @@ from pydantic import SecretStr
 
 from commerce_ai.adapters.llm._resilience import execute_bounded_llm_call
 from commerce_ai.domain.errors import LLMProviderError
-from commerce_ai.domain.models import LLMRequest, LLMResponse
+from commerce_ai.domain.models import LLMCallUsage, LLMRequest, LLMResponse
 from commerce_ai.domain.resilience import CircuitBreaker
 
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "openai": "https://api.openai.com/v1",
 }
+_REASONING_MODEL_PREFIXES: tuple[str, ...] = (
+    "openai/gpt-oss",
+    "gpt-oss",
+    "qwen3",
+    "o1",
+    "o3",
+    "o4",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +92,22 @@ def _extract_non_neg_int(mapping: dict[str, Any], key: str) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool):
         return max(0, raw)
     return 0
+
+
+def _matches_model_prefix(candidate: str, prefix: str) -> bool:
+    return candidate == prefix or candidate.startswith(
+        (f"{prefix}-", f"{prefix}:", f"{prefix}.", f"{prefix}_")
+    )
+
+
+def _supports_reasoning_effort(model_id: str) -> bool:
+    """Return True only for reasoning-capable models accepting reasoning_effort."""
+    normalized = model_id.strip().lower()
+    leaf = normalized.rsplit("/", 1)[-1]
+    return any(
+        _matches_model_prefix(normalized, prefix) or _matches_model_prefix(leaf, prefix)
+        for prefix in _REASONING_MODEL_PREFIXES
+    )
 
 
 class OpenAICompatibleLLMClient:
@@ -173,6 +197,8 @@ class OpenAICompatibleLLMClient:
         }
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if _supports_reasoning_effort(self._model_id):
+            payload["reasoning_effort"] = "low"
 
         async def _send(effective_timeout: float) -> LLMResponse:
             started = time.perf_counter()
@@ -234,24 +260,16 @@ class OpenAICompatibleLLMClient:
                     reason=f"{self._provider} API response must be a JSON object",
                 )
 
-            choices = body.get("choices")
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                raise LLMProviderError(
-                    provider=self._provider,
-                    retriable=False,
-                    reason=f"{self._provider} API response missing valid 'choices' list",
-                )
-
-            message_obj = choices[0].get("message")
-            raw_content = message_obj.get("content") if isinstance(message_obj, dict) else None
-            if not isinstance(raw_content, str) or not raw_content.strip():
-                raise LLMProviderError(
-                    provider=self._provider,
-                    retriable=False,
-                    reason=f"{self._provider} API response missing text message content",
-                )
+            rounded_latency_ms = round(latency_ms, 2)
+            raw_model = body.get("model")
+            model_used = (
+                raw_model.strip()
+                if isinstance(raw_model, str) and raw_model.strip()
+                else self._model_id
+            )
 
             usage = body.get("usage")
+            has_usage = isinstance(usage, dict) and bool(usage)
             input_tokens = (
                 _extract_non_neg_int(usage, "prompt_tokens") if isinstance(usage, dict) else 0
             )
@@ -262,16 +280,52 @@ class OpenAICompatibleLLMClient:
                 else 0
             )
             cached_input_tokens = min(raw_cached_tokens, input_tokens)
+            # OpenAI/Groq completion_tokens ALREADY includes reasoning_tokens; NEVER add twice.
             output_tokens = (
                 _extract_non_neg_int(usage, "completion_tokens") if isinstance(usage, dict) else 0
             )
-
-            raw_model = body.get("model")
-            model_used = (
-                raw_model.strip()
-                if isinstance(raw_model, str) and raw_model.strip()
-                else self._model_id
+            completion_details = (
+                usage.get("completion_tokens_details") if isinstance(usage, dict) else None
             )
+            reasoning_tokens = (
+                _extract_non_neg_int(completion_details, "reasoning_tokens")
+                if isinstance(completion_details, dict)
+                else 0
+            )
+            error_usage = (
+                LLMCallUsage(
+                    task_name=request.task_name,
+                    provider=self._provider,
+                    model=model_used,
+                    input_tokens=input_tokens,
+                    cached_input_tokens=cached_input_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    latency_ms=rounded_latency_ms,
+                    used_fallback_model=False,
+                )
+                if has_usage
+                else None
+            )
+
+            choices = body.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise LLMProviderError(
+                    provider=self._provider,
+                    retriable=False,
+                    reason=f"{self._provider} API response missing valid 'choices' list",
+                    usage=error_usage,
+                )
+
+            message_obj = choices[0].get("message")
+            raw_content = message_obj.get("content") if isinstance(message_obj, dict) else None
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                raise LLMProviderError(
+                    provider=self._provider,
+                    retriable=False,
+                    reason=f"{self._provider} API response missing text message content",
+                    usage=error_usage,
+                )
 
             return LLMResponse(
                 content=raw_content,
@@ -280,7 +334,8 @@ class OpenAICompatibleLLMClient:
                 input_tokens=input_tokens,
                 cached_input_tokens=cached_input_tokens,
                 output_tokens=output_tokens,
-                latency_ms=round(latency_ms, 2),
+                reasoning_tokens=reasoning_tokens,
+                latency_ms=rounded_latency_ms,
                 used_fallback_model=False,
             )
 
@@ -289,4 +344,5 @@ class OpenAICompatibleLLMClient:
             default_timeout_seconds=self._timeout_seconds,
             circuit_breaker=self._circuit_breaker,
             call_fn=_send,
+            operation=request.task_name,
         )

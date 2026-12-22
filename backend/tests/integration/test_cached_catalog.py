@@ -119,6 +119,7 @@ async def test_cached_live_serper_with_fakeredis() -> None:
         assert http_calls == 1
         assert first.source_mode == CatalogSourceMode.LIVE
         assert first.cache_hit is False
+        assert first.billable_credits == 1
         assert len(first.offers) == 2
 
         # Verify fakeredis holds the serialized entry with TTL.
@@ -131,6 +132,7 @@ async def test_cached_live_serper_with_fakeredis() -> None:
         assert http_calls == 1
         assert second.source_mode == CatalogSourceMode.LIVE
         assert second.cache_hit is True
+        assert second.billable_credits == 0
         assert second.offers == first.offers
         assert second.offers[1].url == "https://www.google.com/shopping/product/sa-google-1"
 
@@ -503,3 +505,107 @@ async def test_cached_catalog_version_isolation_and_read_freshness_guard() -> No
     assert isinstance(wired, CachedCatalogProvider)
     assert wired._ttl_seconds == 450
     assert wired._catalog_version == "2026-06"
+
+
+async def test_single_flight_followers_receive_zero_billable_credits_and_cache_hit() -> None:
+    """F-54 — N concurrent LIVE callers bill strictly once; followers get cache_hit=True, 0."""
+    seed = SeedCatalogProvider()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowLiveProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
+            self.calls += 1
+            started.set()
+            await release.wait()
+            raw = await seed.search_offers(intent)
+            return CatalogSearchResult(
+                offers=raw.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=2,
+            )
+
+    upstream = _SlowLiveProvider()
+    cached = CachedCatalogProvider(provider=upstream, cache=InMemoryTTLCache(), ttl_seconds=1800)
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG, language="en")
+
+    tasks = [asyncio.create_task(cached.search_offers(intent)) for _ in range(4)]
+    await started.wait()
+    release.set()
+    results = await asyncio.gather(*tasks)
+
+    assert upstream.calls == 1
+    leader = results[0]
+    followers = results[1:]
+    assert leader.cache_hit is False
+    assert leader.billable_credits == 2
+    assert all(f.cache_hit is True for f in followers)
+    assert all(f.billable_credits == 0 for f in followers)
+    assert sum(r.billable_credits for r in results) == 2
+
+    # When original leader cancels mid-flight, exactly 1 surviving peer claims billing.
+    started_cancel = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    class _SlowLiveCancelProvider:
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            started_cancel.set()
+            await release_cancel.wait()
+            raw = await seed.search_offers(search_intent)
+            return CatalogSearchResult(
+                offers=raw.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=2,
+            )
+
+    cached_cancel = CachedCatalogProvider(
+        provider=_SlowLiveCancelProvider(),
+        cache=InMemoryTTLCache(),
+        ttl_seconds=1800,
+    )
+    t_leader = asyncio.create_task(cached_cancel.search_offers(intent))
+    t_peer1 = asyncio.create_task(cached_cancel.search_offers(intent))
+    t_peer2 = asyncio.create_task(cached_cancel.search_offers(intent))
+    await started_cancel.wait()
+    t_leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_leader
+    release_cancel.set()
+    p1, p2 = await asyncio.gather(t_peer1, t_peer2)
+    assert sorted([p1.billable_credits, p2.billable_credits]) == [0, 2]
+    assert sorted([p1.cache_hit, p2.cache_hit]) == [False, True]
+
+    # Coalesced failure bills billable_credits strictly once (followers get 0).
+    started_err = asyncio.Event()
+    release_err = asyncio.Event()
+
+    class _SlowFailLiveProvider:
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            started_err.set()
+            await release_err.wait()
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason="503 after retry",
+                billable_credits=2,
+            )
+
+    cached_err = CachedCatalogProvider(
+        provider=_SlowFailLiveProvider(),
+        cache=InMemoryTTLCache(),
+        ttl_seconds=1800,
+    )
+    err_tasks = [asyncio.create_task(cached_err.search_offers(intent)) for _ in range(3)]
+    await started_err.wait()
+    release_err.set()
+    err_results = await asyncio.gather(*err_tasks, return_exceptions=True)
+    assert all(isinstance(item, CatalogProviderError) for item in err_results)
+    err_credits = [
+        item.billable_credits for item in err_results if isinstance(item, CatalogProviderError)
+    ]
+    assert sorted(err_credits) == [0, 0, 2]

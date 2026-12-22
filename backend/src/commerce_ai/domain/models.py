@@ -391,13 +391,24 @@ class RankingResult(BaseModel):
 
 
 class CatalogSearchResult(BaseModel):
-    """Catalog search response carrying provenance and cache metadata."""
+    """Catalog search response carrying provenance, cache, and credit-billing metadata.
+
+    ``billable_credits`` is normalized to ``0`` whenever ``cache_hit`` is ``True``
+    or ``source_mode == CatalogSourceMode.SEED``.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     offers: list[ProductOffer]
     source_mode: CatalogSourceMode
     cache_hit: bool = False
+    billable_credits: int = Field(default=1, ge=0)
+
+    @model_validator(mode="after")
+    def _normalize_billable_credits(self) -> Self:
+        if self.cache_hit or self.source_mode == CatalogSourceMode.SEED:
+            self.billable_credits = 0
+        return self
 
 
 class LLMMessage(BaseModel):
@@ -423,7 +434,11 @@ class LLMRequest(BaseModel):
 
 
 class LLMResponse(BaseModel):
-    """Completion output and usage telemetry returned by an LLMClient adapter."""
+    """Completion output and usage telemetry returned by an LLMClient adapter.
+
+    ``reasoning_tokens`` is informational only; it is ALREADY included in ``output_tokens``.
+    NEVER add ``reasoning_tokens`` on top of ``output_tokens`` when computing billing costs.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -433,6 +448,14 @@ class LLMResponse(BaseModel):
     input_tokens: int = Field(default=0, ge=0)
     cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Informational only; already included in output_tokens. "
+            "Never add reasoning_tokens on top of output_tokens when billing."
+        ),
+    )
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
 
@@ -524,7 +547,11 @@ class ChatTurnResult(BaseModel):
 
 
 class LLMCallUsage(BaseModel):
-    """Internal per-call LLM token, latency, and routing metadata for LLMOps tracing."""
+    """Internal per-call LLM token, latency, and routing metadata for LLMOps tracing.
+
+    ``reasoning_tokens`` is informational only; it is ALREADY included in ``output_tokens``.
+    NEVER add ``reasoning_tokens`` on top of ``output_tokens`` when computing billing costs.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -534,6 +561,14 @@ class LLMCallUsage(BaseModel):
     input_tokens: int = Field(default=0, ge=0)
     cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Informational only; already included in output_tokens. "
+            "Never add reasoning_tokens on top of output_tokens when billing."
+        ),
+    )
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     used_fallback_model: bool = False
     guardrail_fallback: bool = False

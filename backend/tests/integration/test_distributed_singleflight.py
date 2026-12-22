@@ -89,7 +89,12 @@ async def test_t2_1_cross_instance_singleflight_coalesces_with_memory_and_redis_
                 holder_entered.set()
                 await release_holder.wait()
                 seeded = await seed.search_offers(search_intent)
-                return seeded.model_copy(update={"source_mode": CatalogSourceMode.LIVE})
+                return CatalogSearchResult(
+                    offers=seeded.offers,
+                    source_mode=CatalogSourceMode.LIVE,
+                    cache_hit=False,
+                    billable_credits=1,
+                )
 
         spy_lock = _SpyLock(lock)
         slow_provider = _SlowLiveProvider()
@@ -133,18 +138,25 @@ async def test_t2_1_cross_instance_singleflight_coalesces_with_memory_and_redis_
 
         res_a1, res_a2, res_b1, res_b2 = results
         assert res_a1.cache_hit is False
-        assert res_a2.cache_hit is False
+        assert res_a1.billable_credits == 1
+        assert res_a2.cache_hit is True
+        assert res_a2.billable_credits == 0
         assert res_b1.cache_hit is True
+        assert res_b1.billable_credits == 0
         assert res_b2.cache_hit is True
+        assert res_b2.billable_credits == 0
+        assert sum(r.billable_credits for r in results) == 1
         assert res_a1.offers == res_b1.offers == res_b2.offers
 
-        # Waiter results incur zero Serper spend.
-        waiter_cost = calculate_search_cost(
-            source_mode=res_b1.source_mode,
-            cache_hit=res_b1.cache_hit,
-            serper_cost_per_call_usd=Decimal("0.0005"),
-        )
-        assert waiter_cost.total_cost_usd == Decimal("0")
+        # Coalesced in-process and cross-instance waiter results incur zero Serper spend.
+        for waiter in (res_a2, res_b1, res_b2):
+            waiter_cost = calculate_search_cost(
+                source_mode=waiter.source_mode,
+                cache_hit=waiter.cache_hit,
+                serper_cost_per_call_usd=Decimal("0.0010"),
+                catalog_credits=waiter.billable_credits,
+            )
+            assert waiter_cost.total_cost_usd == Decimal("0")
 
     # (a) InMemoryDistributedLock + InMemoryTTLCache
     await _run_scenario(InMemoryDistributedLock(), InMemoryTTLCache())

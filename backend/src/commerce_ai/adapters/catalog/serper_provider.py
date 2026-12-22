@@ -177,6 +177,15 @@ def _resolve_candidate_store(
     return None
 
 
+def _parse_serper_credits(body: Any) -> int:
+    """Extract positive integer credit cost from Serper HTTP 200 JSON (fallback 1)."""
+    if isinstance(body, dict):
+        raw_credits = body.get("credits")
+        if isinstance(raw_credits, int) and not isinstance(raw_credits, bool) and raw_credits > 0:
+            return raw_credits
+    return 1
+
+
 class SerperShoppingProvider:
     """CatalogProvider executing bounded Serper.dev Shopping POST calls with breaker/retry."""
 
@@ -186,6 +195,7 @@ class SerperShoppingProvider:
         *,
         timeout_seconds: float = 1.0,
         max_retries: int = 1,
+        num_results: int = 20,
         circuit_breaker: CircuitBreaker | None = None,
         client: httpx.AsyncClient | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -209,9 +219,16 @@ class SerperShoppingProvider:
                 retriable=False,
                 reason="max_retries must be non-negative",
             )
+        if num_results < 1 or num_results > 100:
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason="num_results must be between 1 and 100",
+            )
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
         self._max_retries = min(1, max_retries)
+        self._num_results = num_results
         self._circuit_breaker = circuit_breaker
         self._client = http_client if http_client is not None else client
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -354,37 +371,77 @@ class SerperShoppingProvider:
                 f"Serper Shopping request timed out after {timeout_seconds:.2f}s"
             )
             logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
-            raise CatalogProviderError(provider="serper", retriable=True, reason=reason) from exc
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason=reason,
+                billable_credits=1,
+            ) from exc
         except httpx.TimeoutException as exc:
             reason = self._redact_reason(f"Serper Shopping request timed out: {exc}")
             logger.warning("Serper timeout for country=%s: %s", intent.country.value, reason)
-            raise CatalogProviderError(provider="serper", retriable=True, reason=reason) from exc
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason=reason,
+                billable_credits=1,
+            ) from exc
         except httpx.TransportError as exc:
             reason = self._redact_reason(f"Serper Shopping transport error: {exc}")
             logger.warning("Serper transport failure: %s", reason)
-            raise CatalogProviderError(provider="serper", retriable=True, reason=reason) from exc
+            attempt_credits = 0 if isinstance(exc, httpx.ConnectError) else 1
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=True,
+                reason=reason,
+                billable_credits=attempt_credits,
+            ) from exc
         except httpx.HTTPError as exc:
             reason = self._redact_reason(f"Serper Shopping HTTP error: {exc}")
             logger.warning("Serper HTTP failure: %s", reason)
-            raise CatalogProviderError(provider="serper", retriable=False, reason=reason) from exc
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason=reason,
+                billable_credits=1,
+            ) from exc
 
         if response.status_code < 200 or response.status_code >= 300:
             retriable = response.status_code == 429 or 500 <= response.status_code < 600
             reason = f"Serper Shopping API returned HTTP {response.status_code}"
             logger.warning("%s (retriable=%s)", reason, retriable)
-            raise CatalogProviderError(provider="serper", retriable=retriable, reason=reason)
+            # 4xx auth/rate-limit rejections happen before search execution (0 credits);
+            # 5xx server failures may have executed upstream (conservatively bill 1 credit).
+            attempt_credits = 1 if response.status_code >= 500 else 0
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=retriable,
+                reason=reason,
+                billable_credits=attempt_credits,
+            )
 
         try:
             body: Any = response.json()
         except ValueError as exc:
             reason = "Serper Shopping API returned malformed JSON"
             logger.warning("%s", reason)
-            raise CatalogProviderError(provider="serper", retriable=False, reason=reason) from exc
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason=reason,
+                billable_credits=1,
+            ) from exc
 
+        attempt_credits = _parse_serper_credits(body)
         if not isinstance(body, dict) or not isinstance(body.get("shopping"), list):
             reason = "Serper Shopping API response missing list 'shopping' field"
             logger.warning("%s", reason)
-            raise CatalogProviderError(provider="serper", retriable=False, reason=reason)
+            raise CatalogProviderError(
+                provider="serper",
+                retriable=False,
+                reason=reason,
+                billable_credits=attempt_credits,
+            )
 
         raw_fetched_at = self._clock()
         if raw_fetched_at.tzinfo is None or raw_fetched_at.utcoffset() is None:
@@ -392,6 +449,7 @@ class SerperShoppingProvider:
                 provider="serper",
                 retriable=False,
                 reason="SerperShoppingProvider clock must return a timezone-aware datetime",
+                billable_credits=attempt_credits,
             )
         fetched_at = raw_fetched_at.astimezone(UTC)
 
@@ -413,6 +471,7 @@ class SerperShoppingProvider:
             offers=offers,
             source_mode=CatalogSourceMode.LIVE,
             cache_hit=False,
+            billable_credits=attempt_credits,
         )
 
     async def search_offers(self, intent: SearchIntent) -> CatalogSearchResult:
@@ -423,6 +482,7 @@ class SerperShoppingProvider:
                 provider="serper",
                 retriable=True,
                 reason="Serper skipped: request deadline budget exhausted",
+                billable_credits=0,
             )
 
         is_half_open_probe = False
@@ -432,6 +492,7 @@ class SerperShoppingProvider:
                     provider="serper",
                     retriable=True,
                     reason="serper circuit breaker is open",
+                    billable_credits=0,
                 )
             is_half_open_probe = self._circuit_breaker.snapshot() == "half_open"
 
@@ -446,9 +507,10 @@ class SerperShoppingProvider:
             "q": query,
             "gl": market.serper_gl,
             "hl": intent.language,
-            "num": 40,
+            "num": self._num_results,
         }
 
+        total_credits = 0
         outcome_recorded = False
         try:
             try:
@@ -458,7 +520,9 @@ class SerperShoppingProvider:
                     market=market,
                     timeout_seconds=attempt1_timeout,
                 )
+                total_credits += result.billable_credits
             except CatalogProviderError as first_exc:
+                total_credits += first_exc.billable_credits
                 budget = get_current_deadline_budget()
                 retry_timeout = (
                     budget.stage_timeout(self._timeout_seconds, min_viable_seconds=0.15)
@@ -490,15 +554,24 @@ class SerperShoppingProvider:
                         market=market,
                         timeout_seconds=retry_timeout,
                     )
-                except CatalogProviderError:
+                    total_credits += result.billable_credits
+                except CatalogProviderError as second_exc:
+                    total_credits += second_exc.billable_credits
                     if self._circuit_breaker is not None:
                         self._circuit_breaker.record_failure()
                         outcome_recorded = True
-                    raise
+                    raise CatalogProviderError(
+                        provider=second_exc.provider,
+                        retriable=second_exc.retriable,
+                        reason=second_exc.reason,
+                        billable_credits=total_credits,
+                    ) from second_exc
 
             if self._circuit_breaker is not None:
                 self._circuit_breaker.record_success()
                 outcome_recorded = True
+            if result.billable_credits != total_credits:
+                return result.model_copy(update={"billable_credits": total_credits})
             return result
         finally:
             if not outcome_recorded and self._circuit_breaker is not None:

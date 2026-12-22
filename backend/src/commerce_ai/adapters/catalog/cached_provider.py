@@ -25,6 +25,15 @@ class _KeyLockEntry:
     waiters: int = 0
 
 
+@dataclass
+class _InFlightEntry:
+    """Tracks one in-process single-flight fetch so billing is claimed strictly once."""
+
+    task: asyncio.Task[CatalogSearchResult]
+    leader_abandoned: bool = False
+    billing_claimed: bool = False
+
+
 def build_l1_catalog_cache_key(intent: SearchIntent, *, catalog_version: str = "1") -> str:
     """Build catalog-version-namespaced L1 cache key for a normalized SearchIntent."""
     return f"l1:{catalog_version}:{intent.catalog_cache_key()}"
@@ -74,7 +83,7 @@ class CachedCatalogProvider:
         self._lock_outage_active: bool = False
         self._lock = asyncio.Lock()
         self._key_locks: dict[str, _KeyLockEntry] = {}
-        self._in_flight: dict[str, asyncio.Task[CatalogSearchResult]] = {}
+        self._in_flight: dict[str, _InFlightEntry] = {}
 
     def cache_key(self, intent: SearchIntent) -> str:
         """Return active L1 cache key for intent under this provider's catalog_version."""
@@ -148,7 +157,7 @@ class CachedCatalogProvider:
             )
             if not self._is_fresh(cached_result):
                 return None
-            return cached_result.model_copy(update={"cache_hit": True})
+            return cached_result.model_copy(update={"cache_hit": True, "billable_credits": 0})
         except (ValidationError, ValueError) as exc:
             logger.warning(
                 "Corrupt cache entry for key %s; bypassing cache: %s",
@@ -250,9 +259,10 @@ class CachedCatalogProvider:
 
         async with self._use_key_lock(cache_key):
             try:
+                cached_payload = normalized_result.model_copy(update={"billable_credits": 0})
                 await self._cache.set(
                     cache_key,
-                    normalized_result.model_dump_json(),
+                    cached_payload.model_dump_json(),
                     self._ttl_seconds,
                 )
             except CacheStoreError as exc:
@@ -262,7 +272,8 @@ class CachedCatalogProvider:
                     exc,
                 )
             current_task = asyncio.current_task()
-            if self._in_flight.get(cache_key) is current_task:
+            in_flight_entry = self._in_flight.get(cache_key)
+            if in_flight_entry is not None and in_flight_entry.task is current_task:
                 self._in_flight.pop(cache_key, None)
 
         return normalized_result
@@ -334,9 +345,11 @@ class CachedCatalogProvider:
             return await self._wait_for_holder_or_fetch(cache_key, intent)
         finally:
             current_task = asyncio.current_task()
-            if self._in_flight.get(cache_key) is current_task:
+            in_flight_entry = self._in_flight.get(cache_key)
+            if in_flight_entry is not None and in_flight_entry.task is current_task:
                 async with self._use_key_lock(cache_key):
-                    if self._in_flight.get(cache_key) is current_task:
+                    in_flight_entry = self._in_flight.get(cache_key)
+                    if in_flight_entry is not None and in_flight_entry.task is current_task:
                         self._in_flight.pop(cache_key, None)
 
     async def get_cached_offers(self, intent: SearchIntent) -> CatalogSearchResult | None:
@@ -365,29 +378,78 @@ class CachedCatalogProvider:
                     reason="Catalog request skipped: request deadline budget exhausted",
                 )
 
-            task = self._in_flight.get(cache_key)
-            if task is None:
+            entry = self._in_flight.get(cache_key)
+            is_leader = entry is None
+            if entry is None:
                 task = asyncio.create_task(self._fetch_and_cache(cache_key, intent))
                 task.add_done_callback(_consume_unretrieved_exception)
-                self._in_flight[cache_key] = task
+                entry = _InFlightEntry(task=task)
+                self._in_flight[cache_key] = entry
 
         budget = get_current_deadline_budget()
-        if budget is not None:
-            remaining = budget.remaining()
-            if remaining <= 0.0:
-                raise CatalogProviderError(
-                    provider="catalog",
-                    retriable=True,
-                    reason="Catalog single-flight wait skipped: request deadline budget exhausted",
+        if budget is not None and budget.remaining() <= 0.0:
+            if is_leader:
+                entry.leader_abandoned = True
+            raise CatalogProviderError(
+                provider="catalog",
+                retriable=True,
+                reason="Catalog single-flight wait skipped: request deadline budget exhausted",
+                billable_credits=0,
+            )
+
+        try:
+            if budget is not None:
+                result = await asyncio.wait_for(
+                    asyncio.shield(entry.task),
+                    timeout=budget.remaining(),
                 )
-            try:
-                result = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
-            except TimeoutError as exc:
+            else:
+                result = await asyncio.shield(entry.task)
+        except TimeoutError as exc:
+            if is_leader:
+                entry.leader_abandoned = True
+            raise CatalogProviderError(
+                provider="catalog",
+                retriable=True,
+                reason="Catalog single-flight wait exceeded request deadline budget",
+                billable_credits=0,
+            ) from exc
+        except CatalogProviderError as exc:
+            can_claim = (is_leader or entry.leader_abandoned) and not entry.billing_claimed
+            if can_claim:
+                entry.billing_claimed = True
+                raise
+            if exc.billable_credits > 0:
                 raise CatalogProviderError(
-                    provider="catalog",
-                    retriable=True,
-                    reason="Catalog single-flight wait exceeded request deadline budget",
+                    provider=exc.provider,
+                    retriable=exc.retriable,
+                    reason=exc.reason,
+                    billable_credits=0,
                 ) from exc
-        else:
-            result = await asyncio.shield(task)
-        return result.model_copy(update={"offers": list(result.offers)})
+            raise
+        except BaseException:
+            if is_leader:
+                entry.leader_abandoned = True
+            raise
+
+        if result.cache_hit:
+            return result.model_copy(
+                update={
+                    "offers": list(result.offers),
+                    "cache_hit": True,
+                    "billable_credits": 0,
+                }
+            )
+
+        can_claim = (is_leader or entry.leader_abandoned) and not entry.billing_claimed
+        if can_claim:
+            entry.billing_claimed = True
+            return result.model_copy(update={"offers": list(result.offers)})
+
+        return result.model_copy(
+            update={
+                "offers": list(result.offers),
+                "cache_hit": True,
+                "billable_credits": 0,
+            }
+        )

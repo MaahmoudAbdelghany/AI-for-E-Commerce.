@@ -226,4 +226,5 @@ class SeedCatalogProvider:
             offers=matched_offers,
             source_mode=CatalogSourceMode.SEED,
             cache_hit=False,
+            billable_credits=0,
         )

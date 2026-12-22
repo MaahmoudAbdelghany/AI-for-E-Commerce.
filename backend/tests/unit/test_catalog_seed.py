@@ -143,8 +143,10 @@ async def test_seed_provider_bilingual_query_and_store_filter() -> None:
 
         assert ar_both.source_mode == CatalogSourceMode.SEED
         assert ar_both.cache_hit is False
+        assert ar_both.billable_credits == 0
         assert en_both.source_mode == CatalogSourceMode.SEED
         assert en_both.cache_hit is False
+        assert en_both.billable_credits == 0
 
         ar_ids = {o.offer_id for o in ar_both.offers}
         en_ids = {o.offer_id for o in en_both.offers}
@@ -184,6 +186,7 @@ async def test_seed_provider_arabic_variants_and_empty_match() -> None:
     )
     assert nonexistent.source_mode == CatalogSourceMode.SEED
     assert nonexistent.cache_hit is False
+    assert nonexistent.billable_credits == 0
     assert nonexistent.offers == []
 
     iphone_res = await provider.search_offers(

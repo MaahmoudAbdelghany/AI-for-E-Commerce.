@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 
+import structlog
+
 from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.models import LLMResponse
 from commerce_ai.domain.resilience import CircuitBreaker, resolve_stage_timeout
+
+logger = structlog.get_logger(__name__)
 
 
 async def execute_bounded_llm_call(
@@ -16,6 +20,7 @@ async def execute_bounded_llm_call(
     default_timeout_seconds: float,
     circuit_breaker: CircuitBreaker | None,
     call_fn: Callable[[float], Awaitable[LLMResponse]],
+    operation: str = "complete",
 ) -> LLMResponse:
     """Execute one non-retried LLM call guarded by DeadlineBudget and CircuitBreaker."""
     viable, effective_timeout = resolve_stage_timeout(default_timeout_seconds)
@@ -41,6 +46,12 @@ async def execute_bounded_llm_call(
                 timeout=effective_timeout,
             )
         except TimeoutError as exc:
+            logger.warning(
+                "llm_call_timeout",
+                adapter=provider,
+                operation=operation,
+                timeout_seconds=round(effective_timeout, 3),
+            )
             raise LLMProviderError(
                 provider=provider,
                 retriable=True,

@@ -1,5 +1,6 @@
 """Deterministic Decimal USD cost accounting for LLM calls and live Serper searches."""
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -7,7 +8,10 @@ from decimal import Decimal
 from commerce_ai.domain.models import CatalogSourceMode, CostBreakdown, LLMCallUsage
 
 _ONE_MILLION = Decimal("1000000")
-DEFAULT_SERPER_COST_PER_CALL_USD = Decimal("0.0005")
+# Serper.dev Starter tier published rate ($50 / 50k credits = $0.0010/credit; F-57).
+DEFAULT_SERPER_COST_PER_CALL_USD = Decimal("0.0010")
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,22 +29,33 @@ FALLBACK_MODEL_RATE = ModelRate(
     cached_input_usd_per_1m=None,
 )
 
+# Published GA provider rate cards (USD per 1M tokens; rate card stays in domain per INV-02).
 DEFAULT_MODEL_RATES: dict[str, ModelRate] = {
+    # Google Gemini 2.5 Flash GA (spec/system-design.md §2; thinking tokens billed at output rate).
     "gemini/gemini-2.5-flash": ModelRate(
-        input_usd_per_1m=Decimal("0.15"),
-        output_usd_per_1m=Decimal("0.60"),
-        cached_input_usd_per_1m=Decimal("0.0375"),
+        input_usd_per_1m=Decimal("0.30"),
+        output_usd_per_1m=Decimal("2.50"),
+        cached_input_usd_per_1m=Decimal("0.075"),
     ),
+    # Google Gemini 2.5 Flash-Lite GA (90% cached input discount on $0.10/1M input).
     "gemini/gemini-2.5-flash-lite": ModelRate(
         input_usd_per_1m=Decimal("0.10"),
         output_usd_per_1m=Decimal("0.40"),
-        cached_input_usd_per_1m=Decimal("0.025"),
+        cached_input_usd_per_1m=Decimal("0.010"),
     ),
+    # Groq Llama 3.3 70B Versatile published pricing.
     "groq/llama-3.3-70b-versatile": ModelRate(
         input_usd_per_1m=Decimal("0.59"),
         output_usd_per_1m=Decimal("0.79"),
         cached_input_usd_per_1m=None,
     ),
+    # Groq OpenAI gpt-oss-20b published pricing (F-96; completion_tokens includes reasoning).
+    "groq/openai/gpt-oss-20b": ModelRate(
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+        cached_input_usd_per_1m=None,
+    ),
+    # OpenAI GPT-4o mini published pricing (50% cached input discount).
     "openai/gpt-4o-mini": ModelRate(
         input_usd_per_1m=Decimal("0.15"),
         output_usd_per_1m=Decimal("0.60"),
@@ -93,6 +108,15 @@ def resolve_model_rate(
             if candidate.startswith((f"{known_key}-", f"{known_key}:", f"{known_key}.")):
                 return rates[known_key], False
 
+    logger.warning(
+        "pricing_fallback_used",
+        extra={
+            "provider": norm_provider,
+            "model": norm_model,
+            "fallback_input_usd": str(FALLBACK_MODEL_RATE.input_usd_per_1m),
+            "fallback_output_usd": str(FALLBACK_MODEL_RATE.output_usd_per_1m),
+        },
+    )
     return FALLBACK_MODEL_RATE, True
 
 
@@ -119,6 +143,8 @@ def estimate_llm_call_cost(
         Decimal(uncached_tokens) * rate.input_usd_per_1m + Decimal(cached_tokens) * cached_rate
     ) / _ONE_MILLION
     input_cost = min(undiscounted_input_cost, max(Decimal("0"), raw_input_cost))
+    # usage.output_tokens already includes reasoning/thinking tokens;
+    # usage.reasoning_tokens is informational only and must NEVER be added here.
     output_cost = (Decimal(usage.output_tokens) * rate.output_usd_per_1m) / _ONE_MILLION
     return input_cost, output_cost, input_cost + output_cost, is_fallback
 
@@ -133,6 +159,7 @@ def calculate_turn_cost(
     catalog_source_mode: CatalogSourceMode | None,
     catalog_cache_hit: bool,
     serper_cost_per_call_usd: Decimal = DEFAULT_SERPER_COST_PER_CALL_USD,
+    catalog_credits: int | None = None,
     pricing_table: Mapping[str, ModelRate] | None = None,
 ) -> CostBreakdown:
     """Aggregate exact Decimal USD costs across all turn LLM calls and live Serper lookup."""
@@ -152,10 +179,20 @@ def calculate_turn_cost(
         any_fallback = any_fallback or is_fallback
 
     llm_total = total_input + total_output
-    live_serper = (
-        catalog_called and catalog_source_mode == CatalogSourceMode.LIVE and not catalog_cache_hit
-    )
-    catalog_cost = serper_cost_per_call_usd if live_serper else Decimal("0")
+    if catalog_credits is not None:
+        effective_credits = max(0, catalog_credits)
+        catalog_cost = (
+            Decimal(effective_credits) * serper_cost_per_call_usd
+            if catalog_source_mode != CatalogSourceMode.SEED and effective_credits > 0
+            else Decimal("0")
+        )
+    else:
+        live_serper = (
+            catalog_called
+            and catalog_source_mode == CatalogSourceMode.LIVE
+            and not catalog_cache_hit
+        )
+        catalog_cost = serper_cost_per_call_usd if live_serper else Decimal("0")
 
     return CostBreakdown(
         llm_input_cost_usd=total_input,
@@ -173,13 +210,22 @@ def calculate_search_cost(
     source_mode: CatalogSourceMode,
     cache_hit: bool,
     serper_cost_per_call_usd: Decimal = DEFAULT_SERPER_COST_PER_CALL_USD,
+    catalog_credits: int | None = None,
 ) -> CostBreakdown:
     """Compute deterministic USD cost for a zero-LLM direct catalog search request."""
-    catalog_cost = (
-        serper_cost_per_call_usd
-        if source_mode == CatalogSourceMode.LIVE and not cache_hit
-        else Decimal("0")
-    )
+    if catalog_credits is not None:
+        effective_credits = max(0, catalog_credits)
+        catalog_cost = (
+            Decimal(effective_credits) * serper_cost_per_call_usd
+            if source_mode != CatalogSourceMode.SEED and effective_credits > 0
+            else Decimal("0")
+        )
+    else:
+        catalog_cost = (
+            serper_cost_per_call_usd
+            if source_mode == CatalogSourceMode.LIVE and not cache_hit
+            else Decimal("0")
+        )
     return CostBreakdown(
         catalog_search_cost_usd=catalog_cost,
         total_cost_usd=catalog_cost,

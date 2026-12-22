@@ -79,6 +79,7 @@ async def test_serper_sends_single_configured_shopping_request(
 
         assert result.source_mode == CatalogSourceMode.LIVE
         assert result.cache_hit is False
+        assert result.billable_credits == 1
         assert len(captured) == 1
 
         req = captured[0]
@@ -93,7 +94,7 @@ async def test_serper_sends_single_configured_shopping_request(
             "q": expected_q,
             "gl": expected_gl,
             "hl": language,
-            "num": 40,
+            "num": 20,
         }
 
 
@@ -723,3 +724,138 @@ async def test_serper_provider_stamps_utc_fetched_at_on_receipt() -> None:
     assert len(res.offers) == 1
     assert res.offers[0].fetched_at == fixed_ts
     assert res.offers[0].fetched_at is not None and res.offers[0].fetched_at.tzinfo == UTC
+
+
+async def test_serper_credits_parsing_num_results_and_retry_failure_accumulation() -> None:
+    """F-08, F-57 — Serper meters response credits, configurable num_results, retries, failures."""
+    intent = SearchIntent(query="Anker earbuds", country=CountryCode.EG)
+
+    # 1. Configurable num_results + exact response credits (2, 1, missing/invalid -> 1).
+    captured_nums: list[int] = []
+    credit_responses: list[dict[str, object]] = [
+        {"shopping": [], "credits": 2},
+        {"shopping": [], "credits": 1},
+        {"shopping": []},
+        {"shopping": [], "credits": 0},
+        {"shopping": [], "credits": True},
+        {"shopping": [], "credits": "2"},
+    ]
+    resp_iter = iter(credit_responses)
+
+    def credits_handler(request: httpx.Request) -> httpx.Response:
+        captured_nums.append(json.loads(request.content.decode("utf-8"))["num"])
+        return httpx.Response(200, json=next(resp_iter))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(credits_handler)) as client:
+        p10 = SerperShoppingProvider(api_key=SecretStr("k"), num_results=10, client=client)
+        r_two = await p10.search_offers(intent)
+        assert r_two.billable_credits == 2
+
+        p40 = SerperShoppingProvider(api_key=SecretStr("k"), num_results=40, client=client)
+        r_one = await p40.search_offers(intent)
+        assert r_one.billable_credits == 1
+
+        for _ in range(4):
+            fallback_res = await p40.search_offers(intent)
+            assert fallback_res.billable_credits == 1
+
+    assert captured_nums[0] == 10
+    assert captured_nums[1] == 40
+
+    with pytest.raises(CatalogProviderError):
+        SerperShoppingProvider(api_key=SecretStr("k"), num_results=0)
+
+    # Factory forwards getattr(settings, "serper_num_results", 20).
+    class _SettingsWithNum:
+        catalog_mode = "serper"
+        serper_api_key = SecretStr("k")
+        serper_timeout_seconds = 1.0
+        serper_max_retries = 1
+        serper_num_results = 15
+
+    wired_custom = create_catalog_provider(_SettingsWithNum())  # type: ignore[arg-type]
+    assert isinstance(wired_custom, SerperShoppingProvider)
+    assert wired_custom._num_results == 15
+
+    # 2. Retry success accumulates credits across attempts: 503 (1) + 200 credits=2 (2) -> 3.
+    retry_attempts = 0
+
+    def retry_ok_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if retry_attempts == 1:
+            return httpx.Response(503, json={"message": "temporary"})
+        return httpx.Response(200, json={"shopping": [], "credits": 2})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(retry_ok_handler)) as client:
+        provider_retry = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=1,
+            client=client,
+        )
+        retry_res = await provider_retry.search_offers(intent)
+        assert retry_attempts == 2
+        assert retry_res.billable_credits == 3
+
+    # 3. Total failure after retry accumulates billable_credits onto CatalogProviderError.
+    def always_503(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"message": "down"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_503)) as client:
+        provider_503 = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=1,
+            client=client,
+        )
+        with pytest.raises(CatalogProviderError) as fail_503:
+            await provider_503.search_offers(intent)
+        assert fail_503.value.billable_credits == 2
+
+    def always_timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timeout", request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_timeout)) as client:
+        provider_to = SerperShoppingProvider(
+            api_key=SecretStr("k"),
+            max_retries=1,
+            client=client,
+        )
+        with pytest.raises(CatalogProviderError) as fail_to:
+            await provider_to.search_offers(intent)
+        assert fail_to.value.billable_credits == 2
+
+    # 4. HTTP 200 malformed JSON -> 1 credit; missing shopping with credits=2 -> 2 credits.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"{bad"))
+    ) as client:
+        provider_bad_json = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        with pytest.raises(CatalogProviderError) as bad_json_exc:
+            await provider_bad_json.search_offers(intent)
+        assert bad_json_exc.value.billable_credits == 1
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"credits": 2}))
+    ) as client:
+        provider_bad_shape = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        with pytest.raises(CatalogProviderError) as bad_shape_exc:
+            await provider_bad_shape.search_offers(intent)
+        assert bad_shape_exc.value.billable_credits == 2
+
+    # 5. Auth failure (401) and open breaker incur 0 billable_credits.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(401, json={"message": "no"}))
+    ) as client:
+        provider_401 = SerperShoppingProvider(api_key=SecretStr("k"), client=client)
+        with pytest.raises(CatalogProviderError) as exc_401:
+            await provider_401.search_offers(intent)
+        assert exc_401.value.billable_credits == 0
+
+    open_breaker = CircuitBreaker("serper", consecutive_failures=1, open_seconds=30.0)
+    open_breaker.record_failure()
+    provider_open = SerperShoppingProvider(
+        api_key=SecretStr("k"),
+        circuit_breaker=open_breaker,
+    )
+    with pytest.raises(CatalogProviderError) as exc_open:
+        await provider_open.search_offers(intent)
+    assert exc_open.value.billable_credits == 0

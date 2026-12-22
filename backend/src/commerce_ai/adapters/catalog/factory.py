@@ -24,6 +24,8 @@ def create_catalog_provider(
     has_api_key = api_key is not None and bool(api_key.get_secret_value().strip())
     serper_breaker = circuit_breakers.get("serper") if circuit_breakers is not None else None
 
+    serper_num_results = int(getattr(settings, "serper_num_results", 20))
+
     provider: CatalogProvider
     if settings.catalog_mode == "seed":
         provider = SeedCatalogProvider()
@@ -38,6 +40,7 @@ def create_catalog_provider(
             api_key=api_key,
             timeout_seconds=settings.serper_timeout_seconds,
             max_retries=settings.serper_max_retries,
+            num_results=serper_num_results,
             circuit_breaker=serper_breaker,
             client=http_client,
         )
@@ -47,6 +50,7 @@ def create_catalog_provider(
                 api_key=api_key,
                 timeout_seconds=settings.serper_timeout_seconds,
                 max_retries=settings.serper_max_retries,
+                num_results=serper_num_results,
                 circuit_breaker=serper_breaker,
                 client=http_client,
             )

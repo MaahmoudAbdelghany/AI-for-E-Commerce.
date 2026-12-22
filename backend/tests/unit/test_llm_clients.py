@@ -3,6 +3,7 @@
 import ast
 import json
 import tomllib
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -18,8 +19,9 @@ from commerce_ai.adapters.llm import (
 )
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import LLMProviderError
-from commerce_ai.domain.models import LLMMessage, LLMRequest, LLMResponse
+from commerce_ai.domain.models import LLMCallUsage, LLMMessage, LLMRequest, LLMResponse
 from commerce_ai.domain.ports import LLMClient
+from commerce_ai.domain.pricing import calculate_llm_call_cost
 from commerce_ai.domain.resilience import (
     CircuitBreaker,
     CircuitBreakerRegistry,
@@ -757,3 +759,223 @@ async def test_cached_input_tokens_parsed_clamped_and_preserved_on_fallback() ->
     routed = await router.complete(_req("fallback"))
     assert routed.used_fallback_model is True
     assert routed.cached_input_tokens == 250
+
+
+async def test_gemini_model_aware_thinking_config_and_thought_filtering() -> None:
+    """F-08, F-35 — thinkingBudget=0 for 2.5-flash*, thought parts stripped, thoughts billed."""
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Internal reasoning summary...", "thought": True},
+                                {"text": '{"action":"search","query":"Anker earbuds"}'},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 400,
+                    "candidatesTokenCount": 50,
+                    "thoughtsTokenCount": 150,
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        for model_name in (
+            "gemini/gemini-2.5-flash",
+            "gemini/gemini-2.5-flash-lite",
+            "gemini/gemini-2.5-pro",
+            "gemini/gemini-2.5-pro-preview-06-05",
+            "gemini/gemini-3-flash",
+        ):
+            client = GeminiLLMClient(
+                api_key=SecretStr("gem-k"),
+                model=model_name,
+                http_client=hc,
+            )
+            resp = await client.complete(_sample_request(json_mode=True))
+            # Thought parts never leak into JSON content.
+            assert json.loads(resp.content) == {"action": "search", "query": "Anker earbuds"}
+            # output_tokens = candidatesTokenCount (50) + thoughtsTokenCount (150) = 200.
+            assert resp.input_tokens == 400
+            assert resp.output_tokens == 200
+            assert resp.reasoning_tokens == 150
+
+    # Only 2.5-flash variants send thinkingConfig.thinkingBudget=0.
+    assert captured_bodies[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}  # type: ignore[index]
+    assert captured_bodies[1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}  # type: ignore[index]
+    assert "thinkingConfig" not in captured_bodies[2]["generationConfig"]  # type: ignore[operator]
+    assert "thinkingConfig" not in captured_bodies[3]["generationConfig"]  # type: ignore[operator]
+    assert "thinkingConfig" not in captured_bodies[4]["generationConfig"]  # type: ignore[operator]
+
+    # Verify pricing bills 200 output tokens (NOT 200 + 150 = 350).
+    usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="gemini",
+        model="gemini-2.5-flash",
+        input_tokens=400,
+        output_tokens=200,
+        reasoning_tokens=150,
+    )
+    in_cost, out_cost, total_cost, is_fb = calculate_llm_call_cost(usage)
+    assert in_cost == Decimal("0.00012")
+    assert out_cost == Decimal("0.0005")
+    assert total_cost == Decimal("0.00062")
+    assert is_fb is False
+
+
+async def test_gemini_http_200_empty_and_thought_only_errors_carry_usage() -> None:
+    """F-08 — Billed HTTP 200 empty/MAX_TOKENS/thought-only Gemini responses attach usage."""
+    error_payloads: list[dict[str, object]] = [
+        {
+            "candidates": [{"finishReason": "MAX_TOKENS", "content": {"role": "model"}}],
+            "usageMetadata": {
+                "promptTokenCount": 320,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 350,
+            },
+        },
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [{"text": "Only thought text", "thought": True}],
+                    }
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 320,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 350,
+            },
+        },
+        {
+            "candidates": [],
+            "usageMetadata": {
+                "promptTokenCount": 320,
+                "candidatesTokenCount": 0,
+                "thoughtsTokenCount": 350,
+            },
+        },
+    ]
+
+    for payload in error_payloads:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r, p=payload: httpx.Response(200, json=p))
+        ) as hc:
+            client = GeminiLLMClient(
+                api_key=SecretStr("gem-k"),
+                model="gemini/gemini-2.5-flash",
+                http_client=hc,
+            )
+            with pytest.raises(LLMProviderError) as exc_info:
+                await client.complete(_sample_request(json_mode=True))
+            err = exc_info.value
+            assert err.usage is not None
+            assert err.usage.provider == "gemini"
+            assert err.usage.model == "gemini-2.5-flash"
+            assert err.usage.task_name == "intent_extraction"
+            assert err.usage.input_tokens == 320
+            assert err.usage.output_tokens == 350
+            assert err.usage.reasoning_tokens == 350
+
+
+async def test_openai_compat_model_aware_reasoning_effort_no_double_count_and_error_usage() -> None:
+    """F-08, F-93 — reasoning_effort only on reasoning models; no double-count; 200-empty usage."""
+    captured_bodies: list[dict[str, object]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"content": '{"action":"search","query":"earbuds"}'}}],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 180,
+                    "completion_tokens_details": {"reasoning_tokens": 120},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as hc:
+        reasoning_models = [
+            "groq/openai/gpt-oss-20b",
+            "groq/qwen/qwen3-32b",
+            "openai/o3-mini",
+            "openai/o4-mini",
+        ]
+        non_reasoning_models = [
+            "groq/llama-3.3-70b-versatile",
+            "openai/gpt-4o-mini",
+        ]
+
+        for model_name in (*reasoning_models, *non_reasoning_models):
+            client = OpenAICompatibleLLMClient(
+                api_key=SecretStr("api-k"),
+                model=model_name,
+                http_client=hc,
+            )
+            resp = await client.complete(_sample_request(json_mode=True))
+            # OpenAI/Groq completion_tokens (180) ALREADY includes reasoning_tokens (120).
+            assert resp.output_tokens == 180
+            assert resp.reasoning_tokens == 120
+
+    for idx in range(len(reasoning_models)):
+        assert captured_bodies[idx]["reasoning_effort"] == "low"
+    for idx in range(len(reasoning_models), len(captured_bodies)):
+        assert "reasoning_effort" not in captured_bodies[idx]
+
+    # Verify Groq gpt-oss-20b bills 180 output tokens (NOT 180 + 120 = 300).
+    oss_usage = LLMCallUsage(
+        task_name="intent_extraction",
+        provider="groq",
+        model="openai/gpt-oss-20b",
+        input_tokens=500,
+        output_tokens=180,
+        reasoning_tokens=120,
+    )
+    in_cost, out_cost, total_cost, is_fb = calculate_llm_call_cost(oss_usage)
+    assert in_cost == Decimal("0.0000375")
+    assert out_cost == Decimal("0.000054")
+    assert total_cost == Decimal("0.0000915")
+    assert is_fb is False
+
+    # HTTP 200 empty content (e.g. reasoning starved max_tokens) attaches parsed LLMCallUsage.
+    empty_payload = {
+        "model": "openai/gpt-oss-20b",
+        "choices": [{"message": {"content": "", "reasoning": "Spent all tokens thinking"}}],
+        "usage": {
+            "prompt_tokens": 410,
+            "completion_tokens": 350,
+            "completion_tokens_details": {"reasoning_tokens": 350},
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=empty_payload))
+    ) as hc:
+        groq_oss = OpenAICompatibleLLMClient(
+            api_key=SecretStr("groq-k"),
+            model="groq/openai/gpt-oss-20b",
+            http_client=hc,
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            await groq_oss.complete(_sample_request(json_mode=True))
+        err = exc_info.value
+        assert err.usage is not None
+        assert err.usage.provider == "groq"
+        assert err.usage.model == "openai/gpt-oss-20b"
+        assert err.usage.task_name == "intent_extraction"
+        assert err.usage.input_tokens == 410
+        assert err.usage.output_tokens == 350
+        assert err.usage.reasoning_tokens == 350

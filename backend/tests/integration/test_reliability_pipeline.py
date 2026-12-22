@@ -20,6 +20,7 @@ from commerce_ai.api.schemas import ChatResponse
 from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.models import (
     CatalogSearchResult,
+    CatalogSourceMode,
     CountryCode,
     CurrencyCode,
     SearchIntent,
@@ -256,5 +257,55 @@ async def test_single_flight_waiter_budget_timeout_preserves_peer_fetch() -> Non
     peer_res = await peer_task
     assert upstream.calls == 1
     assert len(peer_res.offers) > 0
+    assert peer_res.billable_credits == 0
     assert all(o.currency == CurrencyCode.EGP for o in peer_res.offers)
     assert isinstance(SerperShoppingProvider(api_key=SecretStr("k")), CatalogProvider)
+
+    # Also verify LIVE single-flight leader timeout transfers billing to surviving peer (1x total).
+    live_started = asyncio.Event()
+    live_release = asyncio.Event()
+
+    class _SlowLiveCatalog(CatalogProvider):
+        def __init__(self) -> None:
+            self._inner = SeedCatalogProvider()
+
+        async def search_offers(self, search_intent: SearchIntent) -> CatalogSearchResult:
+            live_started.set()
+            await live_release.wait()
+            raw = await self._inner.search_offers(search_intent)
+            return CatalogSearchResult(
+                offers=raw.offers,
+                source_mode=CatalogSourceMode.LIVE,
+                cache_hit=False,
+                billable_credits=2,
+            )
+
+    cached_live = CachedCatalogProvider(_SlowLiveCatalog(), InMemoryTTLCache(), ttl_seconds=60)
+
+    async def _short_leader() -> Any:
+        token = bind_deadline_budget(DeadlineBudget(0.05))
+        try:
+            return await cached_live.search_offers(intent)
+        except Exception as exc:
+            return exc
+        finally:
+            reset_deadline_budget(token)
+
+    async def _long_follower() -> CatalogSearchResult:
+        token = bind_deadline_budget(DeadlineBudget(5.0))
+        try:
+            return await cached_live.search_offers(intent)
+        finally:
+            reset_deadline_budget(token)
+
+    leader_task = asyncio.create_task(_short_leader())
+    await live_started.wait()
+    follower_task = asyncio.create_task(_long_follower())
+    leader_exc = await leader_task
+    assert "exceeded request deadline budget" in str(leader_exc)
+    assert getattr(leader_exc, "billable_credits", None) == 0
+
+    live_release.set()
+    follower_res = await follower_task
+    assert follower_res.cache_hit is False
+    assert follower_res.billable_credits == 2
