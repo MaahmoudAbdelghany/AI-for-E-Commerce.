@@ -950,7 +950,7 @@ async def test_f53_f08_abandoned_dispatched_fetch_meters_conservative_credits() 
         fetch_budget_seconds=3.0,
     )
     spend_ledger = InMemorySpendLedger()
-    tok_lone = bind_deadline_budget(DeadlineBudget(0.015))
+    tok_lone = bind_deadline_budget(DeadlineBudget(0.05))
     try:
         with pytest.raises(
             CatalogProviderError, match="exceeded request deadline budget"
@@ -987,9 +987,9 @@ async def test_f53_f08_abandoned_dispatched_fetch_meters_conservative_credits() 
         finally:
             reset_deadline_budget(tok)
 
-    leader_task = asyncio.create_task(_timed_out_caller(0.01))
-    await all_started.wait()
-    follower_task = asyncio.create_task(_timed_out_caller(0.025))
+    leader_task = asyncio.create_task(_timed_out_caller(0.08))
+    await asyncio.wait_for(all_started.wait(), timeout=1.0)
+    follower_task = asyncio.create_task(_timed_out_caller(0.16))
     leader_err, follower_err = await asyncio.gather(leader_task, follower_task)
 
     assert all_upstream.calls == 1
@@ -1084,7 +1084,7 @@ async def test_23_abandoned_two_attempt_serper_retry_meters_two_credits() -> Non
 
         # Wait until attempt 2 is genuinely in-flight, then cancel via tight request budget.
         clock = _FakeClock(initial=1000.0)
-        budget = DeadlineBudget(0.01, clock=clock)
+        budget = DeadlineBudget(0.08, clock=clock)
         tok = bind_deadline_budget(budget)
         try:
             with pytest.raises(
@@ -1092,7 +1092,7 @@ async def test_23_abandoned_two_attempt_serper_retry_meters_two_credits() -> Non
             ) as exc_info:
                 # Start search_offers, let attempt 1 fail 503 and attempt 2 start, then expire.
                 search_task = asyncio.create_task(cached.search_offers(intent))
-                await attempt2_started.wait()
+                await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
                 await search_task
         finally:
             reset_deadline_budget(tok)

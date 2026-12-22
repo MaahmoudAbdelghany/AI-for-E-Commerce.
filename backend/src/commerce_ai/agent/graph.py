@@ -109,6 +109,27 @@ def _iter_catalog_provider_chain(provider: Any) -> list[Any]:
     return chain
 
 
+def _extract_provider_source_mode(node: Any) -> CatalogSourceMode | None:
+    """Return explicit CatalogSourceMode declared on a provider node, if any."""
+    for attr in ("source_mode", "_source_mode"):
+        candidate = getattr(node, attr, None)
+        if isinstance(candidate, CatalogSourceMode):
+            return candidate
+        if isinstance(candidate, str) and candidate in {
+            CatalogSourceMode.SEED.value,
+            CatalogSourceMode.LIVE.value,
+        }:
+            return CatalogSourceMode(candidate)
+    return None
+
+
+def _is_cache_wrapper_provider(node: Any) -> bool:
+    """Detect caching decorator wrappers via duck typing without adapter imports (INV-02)."""
+    return callable(getattr(node, "get_cached_offers", None)) and (
+        getattr(node, "_provider", None) is not None or getattr(node, "_inner", None) is not None
+    )
+
+
 def _record_observed_provider_mode(provider: Any, mode: CatalogSourceMode) -> None:
     chain = _iter_catalog_provider_chain(provider)
     if not chain:
@@ -445,6 +466,7 @@ class ShoppingAssistantWorkflow:
         telemetry_tracer: TelemetryTracer | None = None,
         *,
         response_cache: CacheStore | None = None,
+        catalog_source_mode: CatalogSourceMode | None = None,
         clock: Callable[[], float] = time.monotonic,
         utc_clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -455,6 +477,7 @@ class ShoppingAssistantWorkflow:
         self._scoring_config = scoring_config or settings.scoring
         self._telemetry_tracer = telemetry_tracer
         self._response_cache = response_cache
+        self._catalog_source_mode = catalog_source_mode
         self._clock = clock
         self._utc_clock = utc_clock or (lambda: datetime.now(UTC))
         self._compiled_graph = self._build_graph()
@@ -672,17 +695,21 @@ class ShoppingAssistantWorkflow:
         return state["route_target"]
 
     def _resolve_catalog_source_mode(self) -> CatalogSourceMode:
+        if self._catalog_source_mode is not None:
+            return self._catalog_source_mode
+
         chain = _iter_catalog_provider_chain(self._catalog_provider)
-        for node in chain:
-            for attr in ("source_mode", "_source_mode"):
-                candidate = getattr(node, attr, None)
-                if isinstance(candidate, CatalogSourceMode):
-                    return candidate
-                if isinstance(candidate, str) and candidate in {
-                    CatalogSourceMode.SEED.value,
-                    CatalogSourceMode.LIVE.value,
-                }:
-                    return CatalogSourceMode(candidate)
+        non_cache_nodes = [node for node in chain if not _is_cache_wrapper_provider(node)]
+        cache_nodes = [node for node in chain if _is_cache_wrapper_provider(node)]
+
+        # 1. Inspect inner/non-cache providers first so a caching decorator's constructor default
+        #    cannot shadow an inner provider's authoritative source_mode (F-32).
+        for node in non_cache_nodes:
+            mode = _extract_provider_source_mode(node)
+            if mode is not None:
+                return mode
+
+        # 2. Prefer observed runtime mode from the leaf provider over a cache wrapper default.
         if chain:
             try:
                 observed = _OBSERVED_PROVIDER_MODES.get(chain[-1])
@@ -690,6 +717,13 @@ class ShoppingAssistantWorkflow:
                 observed = None
             if observed is not None:
                 return observed
+
+        # 3. Fall back to a cache wrapper's declared mode (e.g. Serper before first fetch).
+        for node in cache_nodes:
+            mode = _extract_provider_source_mode(node)
+            if mode is not None:
+                return mode
+
         if self._settings.catalog_mode == "seed":
             return CatalogSourceMode.SEED
         if self._settings.catalog_mode == "serper":
@@ -1134,39 +1168,41 @@ class ShoppingAssistantWorkflow:
             assert active_intent is not None
             assert ranking_result is not None
             assert catalog_source_mode is not None
-            now_utc = self._now_utc()
-            l2_key = self._build_l2_key(
-                active_intent,
-                language,
-                source_mode=catalog_source_mode,
-            )
-            cache_payload = build_cached_chat_payload(
-                reply=reply_text,
-                active_intent=active_intent,
-                top_offers=top_offers,
-                ranking_result=ranking_result,
-                catalog_source_mode=catalog_source_mode,
-                catalog_candidates_count=int(state.get("catalog_candidates_count", 0)),
-                degraded_fewer_than_k=bool(state.get("degraded_fewer_than_k", False)),
-                now_utc=now_utc,
-            )
-            write_ttl = compute_remaining_l2_ttl_seconds(
-                cache_payload,
-                effective_ttl_seconds=self._settings.effective_cache_ttl_seconds,
-                now_utc=now_utc,
-            )
-            if write_ttl > 0:
-                try:
-                    await self._response_cache.set(
-                        l2_key,
-                        cache_payload.model_dump_json(),
-                        write_ttl,
-                    )
-                except CacheStoreError as exc:
-                    logger.warning(
-                        "L2 cache write failed; returning uncached turn cleanly: %s",
-                        _scrub_log_text(str(exc), settings=self._settings),
-                    )
+            resolved_source_mode = self._resolve_catalog_source_mode()
+            if resolved_source_mode == catalog_source_mode:
+                now_utc = self._now_utc()
+                l2_key = self._build_l2_key(
+                    active_intent,
+                    language,
+                    source_mode=resolved_source_mode,
+                )
+                cache_payload = build_cached_chat_payload(
+                    reply=reply_text,
+                    active_intent=active_intent,
+                    top_offers=top_offers,
+                    ranking_result=ranking_result,
+                    catalog_source_mode=catalog_source_mode,
+                    catalog_candidates_count=int(state.get("catalog_candidates_count", 0)),
+                    degraded_fewer_than_k=bool(state.get("degraded_fewer_than_k", False)),
+                    now_utc=now_utc,
+                )
+                write_ttl = compute_remaining_l2_ttl_seconds(
+                    cache_payload,
+                    effective_ttl_seconds=self._settings.effective_cache_ttl_seconds,
+                    now_utc=now_utc,
+                )
+                if write_ttl > 0:
+                    try:
+                        await self._response_cache.set(
+                            l2_key,
+                            cache_payload.model_dump_json(),
+                            write_ttl,
+                        )
+                    except CacheStoreError as exc:
+                        logger.warning(
+                            "L2 cache write failed; returning uncached turn cleanly: %s",
+                            _scrub_log_text(str(exc), settings=self._settings),
+                        )
 
         has_llm_provider_error = any(reason.startswith("llm_provider_error:") for reason in reasons)
         final_status = (

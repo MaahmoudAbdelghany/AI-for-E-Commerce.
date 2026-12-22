@@ -21,6 +21,7 @@ from commerce_ai.config.settings import AppSettings
 from commerce_ai.domain.errors import CacheStoreError, CatalogProviderError
 from commerce_ai.domain.models import (
     CatalogSearchResult,
+    CatalogSourceMode,
     SearchIntent,
     TurnAction,
     TurnStatus,
@@ -355,3 +356,69 @@ async def test_l2_freshness_guard_policy_exclusions_spend_cap_and_resilience() -
     err_res = await wf_err.run_turn(message="Anker earbuds in Egypt", session_id="s-err")
     assert err_res.status == TurnStatus.DEGRADED
     assert err_res.telemetry.cache_layer == "miss"
+
+
+async def test_f32_l2_write_and_lookup_use_same_mode_through_wrapped_seed_provider() -> None:
+    """F-32 — Wrapped SeedCatalogProvider hits L2 on turn 2; explicit LIVE mode stays isolated."""
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    l1_cache = InMemoryTTLCache()
+    l2_cache = InMemoryTTLCache()
+    spy = _CountingCatalogProvider(SeedCatalogProvider(clock=lambda: t0))
+    # CachedCatalogProvider defaults source_mode=LIVE because spy wraps SeedCatalogProvider,
+    # while inner SeedCatalogProvider declares SEED.
+    cached_catalog = CachedCatalogProvider(
+        provider=spy,
+        cache=l1_cache,
+        ttl_seconds=600,
+        utc_clock=lambda: t0,
+    )
+    assert cached_catalog.source_mode == CatalogSourceMode.LIVE
+
+    sessions = InMemorySessionStore()
+    settings = AppSettings(
+        _env_file=None,
+        explain_mode="template",
+        catalog_version="v1",
+        response_cache_enabled=True,
+    )
+    wf = ShoppingAssistantWorkflow(
+        settings=settings,
+        catalog_provider=cached_catalog,
+        session_repository=sessions,
+        llm_client=FakeLLMClient(),
+        response_cache=l2_cache,
+        utc_clock=lambda: t0,
+    )
+
+    turn1 = await wf.run_turn(message="Anker earbuds in Egypt", session_id="wrap-s1")
+    assert turn1.status == TurnStatus.OK
+    assert turn1.telemetry.cache_layer == "miss"
+    assert turn1.telemetry.catalog_source_mode == CatalogSourceMode.SEED
+    assert spy.calls == 1
+    assert any(key.startswith("l2:seed:template:") for key in l2_cache._entries)
+
+    turn2 = await wf.run_turn(message="Anker earbuds in Egypt", session_id="wrap-s2")
+    assert turn2.status == TurnStatus.OK
+    assert turn2.telemetry.cache_layer == "l2"
+    assert turn2.telemetry.catalog_called is False
+    assert turn2.telemetry.catalog_cache_hit is True
+    assert turn2.top_offers == turn1.top_offers
+    assert spy.calls == 1
+
+    # Explicit catalog_source_mode=LIVE stays isolated from l2:seed:* and never poisons l2:live:*.
+    wf_explicit_live = ShoppingAssistantWorkflow(
+        settings=settings,
+        catalog_provider=cached_catalog,
+        session_repository=sessions,
+        llm_client=FakeLLMClient(),
+        response_cache=l2_cache,
+        catalog_source_mode=CatalogSourceMode.LIVE,
+        utc_clock=lambda: t0,
+    )
+    live_turn = await wf_explicit_live.run_turn(
+        message="Anker earbuds in Egypt",
+        session_id="wrap-live-1",
+    )
+    assert live_turn.status == TurnStatus.OK
+    assert live_turn.telemetry.cache_layer == "l1"
+    assert not any(key.startswith("l2:live:template:") for key in l2_cache._entries)
