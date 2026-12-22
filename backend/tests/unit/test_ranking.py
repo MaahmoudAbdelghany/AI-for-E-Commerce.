@@ -1056,3 +1056,89 @@ def test_f33_positive_regional_accessory_queries_unlock_matching_concept_group()
         res = rank_top_offers(pool, SearchIntent(query=query, country=CountryCode.EG))
         assert res.filtered_accessories_count == 1, f"Failed group unlock for query={query!r}"
         assert {item.offer.offer_id for item in res.ranked_offers} == {"match-a", "match-b"}
+
+
+def test_bundled_air_fryer_liners_pass_while_standalone_liners_rejected() -> None:
+    """#19 Note #4 — Bundled EN/AR air-fryer liners pass; standalone liners stay filtered."""
+    bundled_air_fryers: list[tuple[str, str, str]] = [
+        (
+            "af-en-parchment-liners",
+            "Philips Air Fryer 6.2L with 50 Parchment Paper Liners",
+            "Air Fryer",
+        ),
+        (
+            "af-en-bare-liners",
+            "Ninja Dual Zone Air Fryer with 100 Liners",
+            "Air Fryer",
+        ),
+        (
+            "af-en-plus-disposable-liners",
+            "Cosori 5.5L Air Fryer + 50 Disposable Air Fryer Liners",
+            "Air Fryer",
+        ),
+        (
+            "af-en-silicone-liner",
+            "Tefal Easy Fry Digital Air Fryer with Silicone Liner",
+            "Air Fryer",
+        ),
+        (
+            "af-en-parchment-paper",
+            "Black+Decker 4L Air Fryer including Free 50pcs Parchment Paper",
+            "Air Fryer",
+        ),
+        (
+            "af-ar-waraq-zebda",
+            "قلاية هوائية فيليبس 6 لتر مع 50 ورق زبدة",
+            "قلاية هوائية",
+        ),
+        (
+            "af-ar-waraq-qalaya",
+            "قلاية هوائية نينجا + 100 قطعة ورق قلاية هوائية",
+            "قلاية هوائية",
+        ),
+    ]
+    standalone_liners: list[tuple[str, str]] = [
+        ("standalone-en-50-parchment", "50 Parchment Paper Liners for Air Fryer"),
+        ("standalone-en-disposable", "Air Fryer Disposable Parchment Paper Liners 100 Pack"),
+        ("standalone-en-bare-liners", "100 Air Fryer Liners Non-Stick Square"),
+        ("standalone-en-prefixless-with", "with 50 Parchment Paper Liners"),
+        ("standalone-en-prefixless-plus", "+ 50 Air Fryer Liners"),
+        (
+            "standalone-en-liner-plus-liner",
+            "Silicone Air Fryer Liner with 50 Parchment Paper Liners",
+        ),
+        ("standalone-ar-waraq-zebda", "50 ورق زبدة للقلاية الهوائية فيليبس"),
+        ("standalone-ar-waraq-qalaya", "ورق قلاية هوائية غير لاصق 100 قطعة"),
+        ("standalone-ar-prefixless", "مع 50 ورق زبدة"),
+        ("standalone-ar-liner-plus-liner", "ورق قلاية هوائية مع 50 ورق زبدة"),
+    ]
+
+    for offer_id, title, query in bundled_air_fryers:
+        assert has_standalone_accessory_keyword(title) is False, f"Bundled dropped: {title!r}"
+        res = rank_top_offers(
+            [_make_offer(offer_id, title=title, price="5499.00", rating=4.7, review_count=240)],
+            SearchIntent(query=query, country=CountryCode.EG),
+        )
+        assert res.filtered_accessories_count == 0, f"Bundled filtered: {title!r}"
+        assert [item.offer.offer_id for item in res.ranked_offers] == [offer_id]
+
+    for _offer_id, title in standalone_liners:
+        assert has_standalone_accessory_keyword(title) is True, f"Standalone leaked: {title!r}"
+
+    mixed_pool = [
+        _make_offer(
+            "af-flagship",
+            title="Air Fryer with 50 Parchment Paper Liners",
+            price="4999.00",
+            rating=4.8,
+            review_count=310,
+        ),
+        *(_make_offer(oid, title=title, price="199.00") for oid, title in standalone_liners),
+    ]
+    mixed_res = rank_top_offers(
+        mixed_pool,
+        SearchIntent(query="Air Fryer", country=CountryCode.EG),
+    )
+    assert mixed_res.filtered_accessories_count == len(standalone_liners)
+    assert mixed_res.filtered_outliers_count == 0
+    assert [item.offer.offer_id for item in mixed_res.ranked_offers] == ["af-flagship"]

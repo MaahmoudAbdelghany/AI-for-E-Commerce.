@@ -108,6 +108,11 @@ _EN_BUNDLED_ITEM = (
     r"|(?:(?:original|official|fast|usb[- ]?c|type[- ]?c|lightning|braided|charging)\s+)+)cable"
     r"|(?:(?:original|official|genuine|fast|super\s+fast|quick|turbo|wall|wireless|magnetic|"
     r"magsafe|usb[- ]?c|gan|\d{1,3}w)\s+)+charger(?:\s+(?:adapter|brick))?"
+    r"|(?:(?:free|bonus|extra)\s+)?"
+    r"(?:\d{1,4}(?:\s*(?:pcs|pieces|pack|sheets|count|x))?\s+)?"
+    r"(?:(?:disposable|reusable|non[- ]?stick|silicone|air\s+fryer|"
+    r"parchment|paper|baking|square|round)\s+){0,4}"
+    r"(?:liners?|parchment\s+paper)"
     r")"
 )
 _EN_BUNDLED_CLAUSE_RE = re.compile(
@@ -125,6 +130,8 @@ _AR_BUNDLED_ITEM = (
     r"|(?:ال)?شاحن(?:\s+(?:اصلي|سريع|لاسلكي|مغناطيسي|\d{1,3}\s*(?:وات|واط|w)))+"
     r"|(?:ال)?سوار(?:\s+(?:رياضي|سيليكون|جلد(?:ي)?|معدن(?:ي)?|قماش(?:ي)?|اصلي|اضافي))+"
     r"|(?:ال)?(?:كيبل|كابل)(?:\s+(?:شحن|مدمج|سريع|تايب\s*سي|usb[- ]?c|اصلي))+"
+    r"|(?:\d{1,4}(?:\s*(?:قطعه|ورقه|حبه))?\s+)?"
+    r"(?:ال)?ورق\s+(?:ال)?(?:زبده|قلايه(?:\s+(?:ال)?هوائيه)?)"
     r")"
 )
 _AR_BUNDLED_CLAUSE_RE = re.compile(
