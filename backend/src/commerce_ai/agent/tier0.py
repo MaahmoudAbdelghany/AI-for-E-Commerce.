@@ -61,21 +61,31 @@ _COMPARE_STRIP_RE = re.compile(
 
 STORE_SUPPORT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:track\s+(?:my\s+)?order|where(?:'s|\s+is)\s+my\s+order"
+        r"\b(?:track\s+(?:my\s+)?(?:order|package|parcel|shipment)"
+        r"|where(?:'s|\s+is)\s+my\s+(?:order|package|parcel|shipment|delivery)"
         r"|order\s+(?:status|tracking|number)"
+        r"|(?:my\s+)?(?:order|package|parcel|shipment)(?:\s+from\s+(?:noon|amazon))?\s+"
+        r"(?:hasn't|has\s+not|didn't|did\s+not)\s+(?:arrived?|been\s+delivered)"
+        r"|(?:haven't|have\s+not|didn't|did\s+not)\s+receiv(?:e|ed)\s+my\s+"
+        r"(?:order|package|parcel|item)"
         r"|refund|return\s+(?:my\s+|an?\s+|the\s+)?(?:order|item|product)"
         r"|cancel\s+(?:my\s+|the\s+)?order"
         r"|damaged\s+(?:item|order|product)|defective\s+(?:item|order)"
         r"|wrong\s+(?:item|order)\s+(?:delivered|received)"
         r"|missing\s+item\s+from\s+(?:my\s+)?order"
         r"|delivery\s+(?:delay|delayed|late|issue|problem)|late\s+delivery"
+        r"|(?:order|package|parcel|shipment)\s+(?:is\s+)?(?:late|delayed|lost|missing|stuck)"
         r"|shipping\s+(?:complaint|issue|delay)"
         r"|(?:noon|amazon)\s+(?:support|customer\s+service|complaint)|seller\s+account)\b",
         re.IGNORECASE,
     ),
     re.compile(
         rf"{_AR_BOUNDARY_L}(?:تتبع\s+(?:ال)?طلب(?:ي)?|طلبي\s+(?:فين|وين)|حاله\s+(?:ال)?طلب"
-        r"|فين\s+شحنتي|متي\s+(?:يصل|يوصل)\s+(?:ال)?طلب"
+        r"|(?:فين|وين)\s+(?:ال)?(?:طلب|طلبي|اوردر|شحنه|شحنتي)"
+        r"|متي\s+(?:يصل|يوصل)\s+(?:ال)?طلب"
+        r"|(?:ال)?(?:طلب|طلبي|اوردر|الاوردر|شحنه|شحنتي)"
+        r"(?:\s+(?:من|في|علي)\s+(?:نون|امازون))?\s+(?:لسه\s+)?"
+        r"(?:ما\s*وصل(?:ش|نيش)?|موصلش|لم\s+يصل|اتاخرت?|تاخرت?|ضاع|مفقود)"
         r"|(?:عايز|عاوز|ابغي|ابي|اريد|محتاج)\s+"
         r"(?:ارجع|استرجع|استرجاع|استرد|استرداد|الغاء|الغي)\s+"
         r"(?:ال)?(?:طلب|اوردر|منتج|شحنه)"
@@ -90,21 +100,35 @@ STORE_SUPPORT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 OFF_TOPIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:weather|forecast|temperature\s+outside|politics|election|president"
-        r"|(?:write|draft)\s+(?:me\s+)?(?:an?\s+)?"
-        r"(?:python|code|poem|story|essay|article|script|homework)"
-        r"|solve\s+equation|tell\s+me\s+a\s+joke"
-        r"|recipe|how\s+to\s+cook|diagnose|medical\s+advice|legal\s+advice"
-        r"|financial\s+advice|investment\s+advice|homework|match\s+score)\b",
+        r"\b(?:what(?:'s|\s+is)\s+the\s+weather"
+        r"|weather\s+(?:forecast|today|tomorrow|outside|like|in\s+[a-z]+)"
+        r"|temperature\s+outside"
+        r"|forecast\s+(?:today|tomorrow|this\s+week|for\s+the\s+week)"
+        r"|(?:who\s+is\s+the\s+president|talk\s+about\s+politics|election\s+results?)"
+        r"|(?:write|draft|debug|fix|generate)\s+(?:me\s+)?(?:an?\s+|some\s+)?"
+        r"(?:python|java|javascript|c\+\+|sql|html|code|program|poem|story|essay|article|script|homework)"
+        r"|(?:do|help\s+(?:me\s+)?with)\s+(?:my\s+)?homework"
+        r"|(?:compare|difference\s+between)\s+"
+        r"(?:python|java|javascript|c\+\+|rust|golang|php|ruby)\s+(?:vs|versus|and|or)\s+"
+        r"(?:python|java|javascript|c\+\+|rust|golang|php|ruby)"
+        r"|(?:python|java|javascript|c\+\+)\s+(?:vs|versus)\s+(?:python|java|javascript|c\+\+)"
+        r"|solve\s+(?:this\s+|an?\s+)?equation|tell\s+me\s+a\s+joke"
+        r"|(?:give\s+me\s+a\s+|how\s+to\s+make\s+(?:a\s+)?|need\s+a\s+)recipe|how\s+to\s+cook"
+        r"|diagnos(?:e|is)|medical\s+advice|legal\s+advice"
+        r"|financial\s+advice|investment\s+advice|match\s+score)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        rf"{_AR_BOUNDARY_L}(?:الطقس|درجه\s+الحراره|حاله\s+الجو|السياسه|الانتخابات"
-        r"|اكتب(?:لي)?\s+(?:لي\s+)?(?:كود|بايثون|قصيده|شعر|قصه|مقال(?:ه)?)"
-        r"|مقال(?:ه)?\s+عن|احكي\s+نكته"
-        r"|وصفه\s+طبخ|طريقه\s+عمل\s+(?:الكيك|الاكل)"
-        r"|تشخيص\s+مرض|استشاره\s+(?:طبيه|قانونيه|ماليه|استثماريه)"
-        rf"|واجب\s+منزلي|نتيجه\s+المباراه){_AR_BOUNDARY_R}"
+        rf"{_AR_BOUNDARY_L}(?:(?:ما\s+(?:هو|هي)|ايه|كم|كيف)\s+(?:حاله\s+)?(?:الطقس|الجو|درجه\s+الحراره)"
+        r"|(?:الطقس|حاله\s+الجو|درجه\s+الحراره)\s+"
+        r"(?:اليوم|النهارده|غدا|بكره|في\s+(?:مصر|القاهره|السعوديه|الرياض|الامارات|دبي))"
+        r"|(?:الانتخابات\s+(?:الرئاسيه|البرلمانيه)|من\s+هو\s+رئيس)"
+        r"|اكتب(?:لي)?\s+(?:لي\s+)?(?:كود|برنامج|بايثون|قصيده|شعر|قصه|مقال(?:ه)?)"
+        r"|مقال(?:ه)?\s+عن|احكي(?:\s+لي)?\s+نكته|قول(?:\s+لي)?\s+نكته"
+        r"|(?:اعطني|اديني|عايز|ابغي)\s+وصفه\s+طبخ|طريقه\s+عمل\s+(?:الكيك|الاكل|البيتزا)"
+        r"|تشخيص\s+(?:ال)?مرض|استشاره\s+(?:طبيه|قانونيه|ماليه|استثماريه)"
+        r"|(?:قارن\s+بين|الفرق\s+بين)\s+(?:بايثون|جافا|جافاسكريبت)\s+و\s*(?:بايثون|جافا|جافاسكريبت)"
+        rf"|(?:حل|اعمل|ساعدني\s+في)\s+(?:ال)?واجب(?:\s+المنزلي)?|نتيجه\s+المباراه){_AR_BOUNDARY_R}"
     ),
 )
 
@@ -132,7 +156,10 @@ COUNTRY_PATTERNS: tuple[tuple[CountryCode, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:eg|egypt|cairo|alexandria|egp)\b"
             rf"|{_AR_BOUNDARY_L}(?:ب|ل|و|لل)?"
-            rf"(?:مصر|مصريه|مصري|القاهره|قاهره|الاسكندريه|اسكندريه|جنيه|ج\.م|جم){_AR_BOUNDARY_R}",
+            rf"(?:مصر|مصريه|مصري|القاهره|قاهره|الاسكندريه|اسكندريه|جنيه|ج\.م){_AR_BOUNDARY_R}"
+            rf"|{_AR_BOUNDARY_L}(?:تحت(?:\s+سعر)?|اقل\s+من|ارخص\s+من|بحد\s+اقصي|حد\s+اقصي"
+            r"|ميزانيه|ميزانيتي|في\s+حدود|مش\s+اكتر\s+من|لا\s+يتعدي|بسعر(?:\s+اقل\s+من)?|سعره?)"
+            rf"\s*\d[\d,]*(?:\.\d+)?\s*جم{_AR_BOUNDARY_R}",
             re.IGNORECASE,
         ),
     ),
@@ -153,7 +180,7 @@ BOTH_STORES_RE = re.compile(
 
 BUDGET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:تحت(?:\s+سعر)?|اقل\s+من|بحد\s+اقصي|حد\s+اقصي|ميزانيه|ميزانيتي"
+        r"(?:تحت(?:\s+سعر)?|اقل\s+من|ارخص\s+من|بحد\s+اقصي|حد\s+اقصي|ميزانيه|ميزانيتي"
         r"|في\s+حدود|مش\s+اكتر\s+من|لا\s+يتعدي|بسعر(?:\s+اقل\s+من)?)\s*"
         r"(\d[\d,]*(?:\.\d+)?)\s*(?:جنيه|ج\.م|جم|ريال|ر\.س|درهم|د\.ا|egp|sar|aed)?",
         re.IGNORECASE,
@@ -168,6 +195,32 @@ BUDGET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:بـ?\s*)?(\d[\d,]*(?:\.\d+)?)\s*(?:جنيه|ج\.م|ريال|درهم|\begp\b|\bsar\b|\baed\b)",
         re.IGNORECASE,
     ),
+)
+_LOWER_BOUND_PRICE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:from|over|above|starting(?:\s+(?:from|at))?|more\s+than|at\s+least|"
+    r"min(?:imum)?|greater\s+than|between)\s*(?:egp|sar|aed)?\s*$"
+    r"|(?:>=|>)\s*$"
+    rf"|{_AR_BOUNDARY_L}(?:من|فوق|اعلي\s+من|اكتر\s+من|اكثر\s+من|علي\s+الاقل|"
+    r"لا\s+يقل\s+عن|بدايه\s+من|ابتداء\s+من|بين)\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_LOWER_BOUND_PRICE_SUFFIX_RE = re.compile(
+    r"^\s*(?:\+|or\s+more\b|and\s+(?:up|above)\b|"
+    rf"(?:فاكثر|فما\s+فوق|وطالع){_AR_BOUNDARY_R})",
+    re.IGNORECASE,
+)
+LOWER_BOUND_PRICE_PHRASE_RE = re.compile(
+    r"(?:"
+    r"\b(?:from|over|above|starting(?:\s+(?:from|at))?|more\s+than|at\s+least|"
+    r"min(?:imum)?|greater\s+than)\s*(?:egp|sar|aed)?\s*"
+    r"|(?:>=|>)\s*"
+    rf"|{_AR_BOUNDARY_L}(?:من|فوق|اعلي\s+من|اكتر\s+من|اكثر\s+من|علي\s+الاقل|"
+    r"لا\s+يقل\s+عن|بدايه\s+من|ابتداء\s+من)\s*"
+    r")"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:جنيه|ج\.م|ريال|ر\.س|درهم|د\.ا|\begp\b|\bsar\b|\baed\b)",
+    re.IGNORECASE,
 )
 CLEAR_BUDGET_RE = re.compile(
     r"\b(?:unlimited\s+budget|any\s+price|no\s+budget)\b|(?:بدون\s+ميزانيه|اي\s+سعر)",
@@ -185,7 +238,14 @@ RATING_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"([0-5](?:\.\d+)?)\s*\+?",
         re.IGNORECASE,
     ),
-    re.compile(r"([0-5](?:\.\d+)?)\s*(?:\+|نجوم|نجمه|\bstars?\b)", re.IGNORECASE),
+    re.compile(
+        r"(?<![\dA-Za-z])([0-5](?:\.\d+)?)\s*\+?\s*(?:نجوم|نجمه|\bstars?\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![\dA-Za-z])([0-4]\.\d|5\.0)\s*\+",
+        re.IGNORECASE,
+    ),
 )
 
 ACCESSORY_RE = re.compile(
@@ -203,7 +263,7 @@ CLEAN_COUNTRY_STRIP_RE = re.compile(
     r"|aed|eg|egypt|cairo|alexandria|egp)\b"
     r"|(?<![\u0621-\u064A])(?:ب|ل|و|لل)?(?:السعوديه|سعوديه|سعودي|الرياض|رياض|جده"
     r"|الامارات|امارات|دبي|ابوظبي|مصر|مصريه|مصري|القاهره|قاهره|الاسكندريه|اسكندريه"
-    r"|جنيه|ج\.م|جم|ريال|ر\.س|درهم|د\.ا)(?![\u0621-\u064A])",
+    r"|جنيه|ج\.م|ريال|ر\.س|درهم|د\.ا)(?![\u0621-\u064A])",
     re.IGNORECASE,
 )
 CLEAN_STORE_STRIP_RE = re.compile(
@@ -211,7 +271,7 @@ CLEAN_STORE_STRIP_RE = re.compile(
     r"|(?<![\u0621-\u064A])(?:ب|ل|و)?(?:نون|امازون|المتجرين|الاثنين|الاتنين)(?![\u0621-\u064A])",
     re.IGNORECASE,
 )
-QUERY_CLEANUP_PUNCT_RE = re.compile(r"[\s,!؟?.;:()\[\]{}\"'`~]+")
+QUERY_CLEANUP_PUNCT_RE = re.compile(r"[\s,!؟?.;:()\[\]{}\"'`~،؛]+")
 
 _GREETING_EXACT_RE = re.compile(
     r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|greetings|how\s+are\s+you)"
@@ -233,10 +293,20 @@ _CHEAPER_MODIFIER_RE = re.compile(
     rf"|{_AR_BOUNDARY_L}(?:حاجه\s+ارخص|ارخص(?:\s+شويه)?|سعر\s+اقل|اوفر){_AR_BOUNDARY_R}",
     re.IGNORECASE,
 )
+_TIER0_NEGATION_RE = re.compile(
+    r"\b(?:not|except|without|exclude|excluding|other\s+than|anything\s+but|avoid)\b"
+    rf"|{_AR_BOUNDARY_L}(?:غير(?!\s+(?:ل|لي|الي))"
+    r"|مش|ما\s+عدا|عدا|بلاش|الا|مو|مب|دون|بدون(?!\s+ميزانيه))"
+    rf"{_AR_BOUNDARY_R}",
+    re.IGNORECASE,
+)
+_CHANGE_TO_AR_PREFIX_RE = re.compile(
+    rf"{_AR_BOUNDARY_L}غير(?=\s+(?:ل|لي|الي))",
+)
 _TIER0_REFINEMENT_FILLER_RE = re.compile(
     r"\b(?:switch\s+to|change\s+to|move\s+to|make\s+it|show\s+me|only|just"
     r"|in|from|on|to|the|for|it|please|pls|options|offers|results|price)\b"
-    rf"|{_AR_BOUNDARY_L}(?:بدل(?:\s+(?:ل|لي|الي))?|غير(?:\s+(?:ل|لي|الي))?"
+    rf"|{_AR_BOUNDARY_L}(?:بدل(?:\s+(?:ل|لي|الي))?|غير\s+(?:ل|لي|الي)"
     r"|حول(?:\s+(?:ل|لي|الي))?|خلي(?:ها|ه)?|هات|اعرض(?:\s+لي)?|وريني"
     r"|ابحث\s+في|في|من|علي|ل|الي|بس|فقط|لو\s+سمحت|من\s+فضلك"
     rf"|عروض|نتائج|سعر|شويه){_AR_BOUNDARY_R}",
@@ -290,9 +360,16 @@ def extract_budget(folded_text: str) -> tuple[Decimal | None, bool, str]:
         cleaned = CLEAR_BUDGET_RE.sub(" ", folded_text)
         return None, True, cleaned
 
-    for pattern in BUDGET_PATTERNS:
-        match = pattern.search(folded_text)
-        if match:
+    for idx, pattern in enumerate(BUDGET_PATTERNS):
+        for match in pattern.finditer(folded_text):
+            if idx == 2:
+                prefix = folded_text[: match.start()]
+                suffix = folded_text[match.end() :]
+                if (
+                    _LOWER_BOUND_PRICE_PREFIX_RE.search(prefix) is not None
+                    or _LOWER_BOUND_PRICE_SUFFIX_RE.search(suffix) is not None
+                ):
+                    continue
             raw_num = match.group(1).replace(",", "")
             try:
                 value = Decimal(raw_num).quantize(_CENTS, rounding=ROUND_HALF_UP)
@@ -448,6 +525,13 @@ def try_resolve_tier0(
     if prior_intent is None:
         return None
 
+    # Never guess on negations ("غير نون", "غير السعودية", "not noon") or lower-bound prices
+    # ("from 500 SAR", "من 500 ريال", "فوق 2000 جنيه"); escalate cleanly to Tier-1 LLM.
+    if _TIER0_NEGATION_RE.search(folded) is not None:
+        return None
+    if detected_budget is None and LOWER_BOUND_PRICE_PHRASE_RE.search(folded) is not None:
+        return None
+
     if any(pattern.search(folded) is not None for pattern in COMPARE_PATTERNS):
         compare_remainder = _COMPARE_STRIP_RE.sub(" ", folded_lower)
         compare_remainder = QUERY_CLEANUP_PUNCT_RE.sub(" ", compare_remainder).strip()
@@ -493,7 +577,8 @@ def try_resolve_tier0(
         return None
 
     # Strict escalation check: every non-filler token must be accounted for
-    leftover = CLEAN_COUNTRY_STRIP_RE.sub(" ", remainder.lower())
+    leftover = _CHANGE_TO_AR_PREFIX_RE.sub(" ", remainder.lower())
+    leftover = CLEAN_COUNTRY_STRIP_RE.sub(" ", leftover)
     leftover = CLEAN_STORE_STRIP_RE.sub(" ", leftover)
     leftover = _CHEAPER_MODIFIER_RE.sub(" ", leftover)
     leftover = _TIER0_REFINEMENT_FILLER_RE.sub(" ", leftover)

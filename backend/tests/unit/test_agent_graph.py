@@ -1326,3 +1326,148 @@ async def test_workflow_run_turn_streaming_equivalence_ordering_and_sink_isolati
     )
     assert res_sink_fail.status == TurnStatus.CLARIFY
     assert res_sink_fail.action == TurnAction.CLARIFY
+
+
+async def test_f43_f36_f32_f48_f64_workflow_outage_degradation_and_l2_isolation() -> None:
+    """F-43, F-36, F-32, F-48, F-64 — Skip Call #2 in llm outage, 0-offer DEGRADED, L2 isolation."""
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic import SecretStr
+
+    # 1. F-43: explain_mode="llm" skips Call #2 when Call #1 hit llm_provider_error:*
+    llm_outage = FakeLLMClient(
+        responses=[
+            LLMProviderError(provider="gemini", retriable=True, reason="503 outage"),
+            "Should NEVER be called by Call #2 even in explain_mode=llm",
+        ]
+    )
+    wf_llm_outage = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(explain_mode="llm"),
+        catalog_provider=_SpyCatalogProvider(cache_hit=False),
+        session_repository=InMemorySessionStore(),
+        llm_client=llm_outage,
+    )
+    res_llm_outage = await wf_llm_outage.run_turn(
+        message="Anker earbuds in Egypt",
+        session_id="f43-llm-mode",
+    )
+    assert llm_outage.call_count == 1
+    assert res_llm_outage.telemetry.llm_calls == 1
+    assert res_llm_outage.telemetry.used_template_summary is True
+    assert res_llm_outage.telemetry.degraded_reason == "llm_provider_error:gemini"
+    assert res_llm_outage.status == TurnStatus.OK
+    assert len(res_llm_outage.top_offers) == 3
+
+    # 2. F-36 Option A: llm_provider_error:* yielding 0 offers returns TurnStatus.DEGRADED
+    llm_zero_outage = FakeLLMClient(
+        responses=[LLMProviderError(provider="groq", retriable=True, reason="timeout")]
+    )
+    wf_zero_outage = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(explain_mode="template"),
+        catalog_provider=_SpyCatalogProvider(offers=[], cache_hit=False),
+        session_repository=InMemorySessionStore(),
+        llm_client=llm_zero_outage,
+    )
+    res_zero_outage = await wf_zero_outage.run_turn(
+        message="Anker earbuds in Egypt",
+        session_id="f36-zero-degraded",
+    )
+    assert res_zero_outage.status == TurnStatus.DEGRADED
+    assert res_zero_outage.top_offers == []
+    assert res_zero_outage.telemetry.degraded_reason == "llm_provider_error:groq"
+
+    # 3. F-32 + F-48 + F-64: L2 isolates seed vs live, template vs llm, and caps TTL to L1 age
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    aged_offer_ts = t0 - timedelta(seconds=450)
+    aged_offers = [
+        offer.model_copy(update={"fetched_at": aged_offer_ts}) for offer in _sample_offers(2)
+    ]
+
+    class _RecordingL2Cache(InMemoryTTLCache):
+        def __init__(self) -> None:
+            super().__init__()
+            self.writes: list[tuple[str, int]] = []
+
+        async def set(self, key: str, value: str, ttl_seconds: int) -> None:
+            self.writes.append((key, ttl_seconds))
+            await super().set(key, value, ttl_seconds)
+
+    shared_l2 = _RecordingL2Cache()
+    seed_catalog = _SpyCatalogProvider(
+        offers=aged_offers,
+        cache_hit=True,
+        source_mode=CatalogSourceMode.SEED,
+    )
+    wf_seed = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(
+            catalog_mode="seed",
+            explain_mode="template",
+            cache_ttl_seconds=600,
+            response_cache_enabled=True,
+        ),
+        catalog_provider=seed_catalog,
+        session_repository=InMemorySessionStore(),
+        llm_client=None,
+        response_cache=shared_l2,
+        utc_clock=lambda: t0,
+    )
+    seed_res = await wf_seed.run_turn(message="Anker earbuds in Egypt", session_id="l2-seed-1")
+    assert seed_res.status == TurnStatus.OK
+    assert len(shared_l2.writes) == 1
+    seed_key, seed_ttl = shared_l2.writes[0]
+    assert seed_key.startswith("l2:seed:template:")
+    # F-64: aged L1 hit (450s old under 600s TTL) caps L2 write TTL to 150s
+    assert seed_ttl == 150
+
+    # F-32: LIVE workflow sharing the same Redis/L2 cache MUST NOT hit the SEED entry
+    live_catalog = _SpyCatalogProvider(
+        offers=aged_offers,
+        cache_hit=False,
+        source_mode=CatalogSourceMode.LIVE,
+    )
+    wf_live = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(
+            catalog_mode="serper",
+            serper_api_key=SecretStr("serper-test-key"),
+            explain_mode="template",
+            cache_ttl_seconds=600,
+            response_cache_enabled=True,
+        ),
+        catalog_provider=live_catalog,
+        session_repository=InMemorySessionStore(),
+        llm_client=None,
+        response_cache=shared_l2,
+        utc_clock=lambda: t0,
+    )
+    live_res = await wf_live.run_turn(message="Anker earbuds in Egypt", session_id="l2-live-1")
+    assert live_res.telemetry.cache_layer == "miss"
+    assert live_catalog.calls == 1
+    assert shared_l2.writes[-1][0].startswith("l2:live:template:")
+
+    # F-48: explain_mode="llm" sharing the same L2 cache MUST NOT hit the template entry
+    llm_explain = FakeLLMClient(
+        responses=[
+            '{"action": "search", "query": "Anker earbuds", "country": "EG", "language": "en"}',
+            "Top choice is Anker Soundcore R50i at 1299.00 EGP.",
+        ]
+    )
+    wf_llm_mode = graph_module.ShoppingAssistantWorkflow(
+        settings=_make_settings(
+            catalog_mode="seed",
+            explain_mode="llm",
+            cache_ttl_seconds=600,
+            response_cache_enabled=True,
+        ),
+        catalog_provider=seed_catalog,
+        session_repository=InMemorySessionStore(),
+        llm_client=llm_explain,
+        response_cache=shared_l2,
+        utc_clock=lambda: t0,
+    )
+    llm_mode_res = await wf_llm_mode.run_turn(
+        message="Anker earbuds in Egypt",
+        session_id="l2-llm-mode-1",
+    )
+    assert llm_mode_res.telemetry.cache_layer != "l2"
+    assert llm_mode_res.telemetry.used_template_summary is False
+    assert llm_explain.call_count == 2

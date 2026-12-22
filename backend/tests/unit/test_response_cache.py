@@ -7,6 +7,7 @@ from commerce_ai.agent.response_cache import (
     CachedChatPayload,
     build_cached_chat_payload,
     build_l2_response_cache_key,
+    compute_remaining_l2_ttl_seconds,
     is_l2_cacheable,
     is_l2_payload_fresh,
     resolve_cache_layer,
@@ -212,8 +213,38 @@ def test_l2_response_cache_key_sensitivity_and_privacy() -> None:
             scoring_version="1",
             scoring_config=ScoringConfig(price_weight=0.70, rating_weight=0.30),
         ),
+        build_l2_response_cache_key(
+            intent=intent,
+            language="en",
+            catalog_version="1",
+            prompt_version="1",
+            scoring_version="1",
+            scoring_config=cfg,
+            source_mode=CatalogSourceMode.LIVE,
+        ),
+        build_l2_response_cache_key(
+            intent=intent,
+            language="en",
+            catalog_version="1",
+            prompt_version="1",
+            scoring_version="1",
+            scoring_config=cfg,
+            explain_mode="llm",
+        ),
+        build_l2_response_cache_key(
+            intent=intent,
+            language="en",
+            catalog_version="1",
+            prompt_version="1",
+            scoring_version="1",
+            scoring_config=cfg,
+            explain_mode="auto",
+        ),
     ]
     assert all(variant != base_key for variant in variants)
+    assert base_key.startswith("l2:seed:template:")
+    assert variants[-3].startswith("l2:live:template:")
+    assert variants[-2].startswith("l2:seed:llm:")
 
 
 def test_l2_cacheability_policy_freshness_and_cache_layer_resolution() -> None:
@@ -317,3 +348,63 @@ def test_l2_cacheability_policy_freshness_and_cache_layer_resolution() -> None:
         == "miss"
     )
     assert resolve_cache_layer(l2_hit=False, catalog_called=False, catalog_cache_hit=False) is None
+
+
+def test_f48_and_f64_ranking_result_timestamps_and_remaining_l2_ttl_cap() -> None:
+    """F-48 & F-64 — ranking_result preserves/stamps fetched_at and caps L2 TTL to L1 age."""
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    intent = _sample_intent()
+
+    # F-48: None fetched_at gets stamped on BOTH top_offers AND ranking_result.ranked_offers
+    none_ranked, none_res = _sample_ranked(None)
+    stamped_payload = build_cached_chat_payload(
+        reply="Summary",
+        active_intent=intent,
+        top_offers=none_ranked,
+        ranking_result=none_res,
+        catalog_source_mode=CatalogSourceMode.LIVE,
+        catalog_candidates_count=1,
+        degraded_fewer_than_k=True,
+        now_utc=t0,
+    )
+    assert stamped_payload.top_offers[0].offer.fetched_at == t0
+    assert stamped_payload.ranking_result.ranked_offers[0].offer.fetched_at == t0
+
+    # F-64: Aged L1 hit caps L2 write TTL to remaining freshness window
+    aged_ts = t0 - timedelta(seconds=450)
+    aged_ranked, aged_res = _sample_ranked(aged_ts)
+    aged_payload = build_cached_chat_payload(
+        reply="Summary",
+        active_intent=intent,
+        top_offers=aged_ranked,
+        ranking_result=aged_res,
+        catalog_source_mode=CatalogSourceMode.LIVE,
+        catalog_candidates_count=1,
+        degraded_fewer_than_k=True,
+        now_utc=t0,
+    )
+    assert aged_payload.ranking_result.ranked_offers[0].offer.fetched_at == aged_ts
+    assert (
+        compute_remaining_l2_ttl_seconds(
+            aged_payload,
+            effective_ttl_seconds=600,
+            now_utc=t0,
+        )
+        == 150
+    )
+    assert (
+        compute_remaining_l2_ttl_seconds(
+            aged_payload,
+            effective_ttl_seconds=400,
+            now_utc=t0,
+        )
+        == 0
+    )
+    assert (
+        compute_remaining_l2_ttl_seconds(
+            stamped_payload,
+            effective_ttl_seconds=600,
+            now_utc=t0,
+        )
+        == 600
+    )

@@ -736,3 +736,199 @@ async def test_prompt_static_prefix_ordering_and_cached_token_forwarding() -> No
     assert extracted.llm_usage is not None
     assert extracted.llm_usage.input_tokens == 400
     assert extracted.llm_usage.cached_input_tokens == 300
+
+
+async def test_f36_and_f37_rule_fallback_query_quality_scope_and_cross_currency() -> None:
+    """F-36 & F-37 — Rule fallback scope order, query cleaning, iPhone 15+, جم, currency merge."""
+    from commerce_ai.agent.intent import _parse_with_rules
+
+    prior_eg = SearchIntent(
+        query="Anker earbuds",
+        country=CountryCode.EG,
+        store=StoreFilter.BOTH,
+        max_budget=Decimal("2000.00"),
+        language="en",
+    )
+
+    # F-37: Direct _parse_with_rules evaluates STORE_SUPPORT & OFF_TOPIC BEFORE COMPARE_PATTERNS
+    cmp_oos = _parse_with_rules(
+        "compare Python vs Java",
+        default_country=CountryCode.EG,
+        store_override=None,
+        max_budget_override=None,
+        language_hint=None,
+        prior_intent=prior_eg,
+        degraded_reason="llm_provider_error:gemini",
+        llm_calls_used=1,
+    )
+    assert cmp_oos.action == TurnAction.OFF_TOPIC
+    assert cmp_oos.scope == IntentScope.OUT_OF_SCOPE
+
+    for oos_msg in (
+        "write code for Python 3+",
+        "write an essay about Egypt",
+        "اكتبلي مقال عن مصر",
+        "اكتبلي مقال عن أمازون",
+    ):
+        res_oos = _parse_with_rules(
+            oos_msg,
+            default_country=CountryCode.EG,
+            store_override=None,
+            max_budget_override=None,
+            language_hint=None,
+            prior_intent=prior_eg,
+            degraded_reason="llm_provider_error:gemini",
+            llm_calls_used=1,
+        )
+        assert res_oos.action == TurnAction.OFF_TOPIC, f"Expected OFF_TOPIC for {oos_msg!r}"
+        assert res_oos.scope == IntentScope.OUT_OF_SCOPE
+
+    for support_msg in (
+        "الأوردر اتأخر",
+        "طلبي ما وصل",
+        "طلبي من نون ما وصلش لحد دلوقتي",
+        "where is my package",
+    ):
+        res_sup = _parse_with_rules(
+            support_msg,
+            default_country=CountryCode.EG,
+            store_override=None,
+            max_budget_override=None,
+            language_hint=None,
+            prior_intent=prior_eg,
+            degraded_reason="llm_provider_error:gemini",
+            llm_calls_used=1,
+        )
+        assert res_sup.action == TurnAction.OFF_TOPIC, f"Expected STORE_SUPPORT for {support_msg!r}"
+        assert res_sup.scope == IntentScope.STORE_SUPPORT
+
+    # F-36: Underspecified conversational queries -> CLARIFY (never q="me" or punctuation)
+    for vague in ("help me buy something good", "أهلاً، أحتاج مساعدة في التسوق"):
+        res_clarify = await extract_turn_intent(
+            vague,
+            default_country=CountryCode.SA,
+            llm_client=None,
+        )
+        assert res_clarify.action == TurnAction.CLARIFY, f"Expected CLARIFY for {vague!r}"
+        assert res_clarify.intent is None
+
+    # F-36: Preserve iPhone 15+ and S24+ without bogus min_rating corruption
+    iphone_plus = await extract_turn_intent(
+        "iPhone 15+ in Egypt",
+        default_country=CountryCode.EG,
+        llm_client=None,
+    )
+    assert iphone_plus.action == TurnAction.SEARCH
+    assert iphone_plus.intent is not None
+    assert iphone_plus.intent.query == "iPhone 15+"
+    assert iphone_plus.intent.min_rating is None
+
+    s24_plus = await extract_turn_intent(
+        "Samsung Galaxy S24+ in UAE",
+        default_country=CountryCode.AE,
+        llm_client=None,
+    )
+    assert s24_plus.action == TurnAction.SEARCH
+    assert s24_plus.intent is not None
+    assert s24_plus.intent.query == "Samsung Galaxy S24+"
+    assert s24_plus.intent.min_rating is None
+
+    # F-36: "جم" as gram must NOT switch country to EG; currency context "تحت 2000 جم" does
+    coffee = await extract_turn_intent(
+        "قهوة عربية 500 جم",
+        default_country=CountryCode.SA,
+        llm_client=None,
+    )
+    assert coffee.action == TurnAction.SEARCH
+    assert coffee.intent is not None
+    assert coffee.intent.country == CountryCode.SA
+    assert "500 جم" in coffee.intent.query
+
+    eg_budget_gm = await extract_turn_intent(
+        "سماعة أنكر تحت 2000 جم",
+        default_country=CountryCode.SA,
+        llm_client=None,
+    )
+    assert eg_budget_gm.action == TurnAction.SEARCH
+    assert eg_budget_gm.intent is not None
+    assert eg_budget_gm.intent.country == CountryCode.EG
+    assert eg_budget_gm.intent.max_budget == Decimal("2000.00")
+
+    # F-36: Lower-bound "فوق 2000 جنيه" must NOT set max_budget=2000
+    above_budget = await extract_turn_intent(
+        "سماعة أنكر فوق 2000 جنيه",
+        default_country=CountryCode.EG,
+        llm_client=None,
+    )
+    assert above_budget.action == TurnAction.SEARCH
+    assert above_budget.intent is not None
+    assert above_budget.intent.max_budget is None
+    assert above_budget.intent.query == "سماعه انكر"
+
+    # F-36: Gulf/MSA flagship queries extract cleanly under rule fallback
+    gulf_anker = await extract_turn_intent(
+        "أبي سماعة بلوتوث أنكر في السعودية",
+        default_country=CountryCode.SA,
+        llm_client=None,
+    )
+    assert gulf_anker.intent is not None
+    assert gulf_anker.intent.query == "سماعه بلوتوث انكر"
+    assert gulf_anker.intent.country == CountryCode.SA
+
+    # F-36: Cross-currency max_budget cleared on country switch in BOTH rules & Tier-1 LLM merge
+    rule_switch = _parse_with_rules(
+        "Anker earbuds in Saudi",
+        default_country=CountryCode.EG,
+        store_override=None,
+        max_budget_override=None,
+        language_hint=None,
+        prior_intent=prior_eg,
+        degraded_reason="llm_provider_error:gemini",
+        llm_calls_used=1,
+    )
+    assert rule_switch.intent is not None
+    assert rule_switch.intent.country == CountryCode.SA
+    assert rule_switch.intent.max_budget is None
+
+    rule_refine_switch = _parse_with_rules(
+        "in Saudi",
+        default_country=CountryCode.EG,
+        store_override=None,
+        max_budget_override=None,
+        language_hint=None,
+        prior_intent=prior_eg,
+        degraded_reason="llm_provider_error:gemini",
+        llm_calls_used=1,
+    )
+    assert rule_refine_switch.intent is not None
+    assert rule_refine_switch.intent.country == CountryCode.SA
+    assert rule_refine_switch.intent.max_budget is None
+
+    llm_switch = FakeLLMClient(
+        responses=[
+            '{"scope": "shopping", "action": "search", "query": "Anker earbuds", '
+            '"country": "SA", "is_new_product": false, "language": "en"}',
+            '{"scope": "shopping", "action": "search", "query": "Anker earbuds", '
+            '"country": "SA", "max_budget": 300, "is_new_product": false, "language": "en"}',
+        ]
+    )
+    tier1_cleared = await extract_turn_intent(
+        "show me Anker earbuds in Saudi instead",
+        default_country=CountryCode.EG,
+        prior_intent=prior_eg,
+        llm_client=llm_switch,
+    )
+    assert tier1_cleared.tier_used == "tier1"
+    assert tier1_cleared.intent is not None
+    assert tier1_cleared.intent.country == CountryCode.SA
+    assert tier1_cleared.intent.max_budget is None
+
+    tier1_restated = await extract_turn_intent(
+        "show me Anker earbuds in Saudi under 300 SAR",
+        default_country=CountryCode.EG,
+        prior_intent=prior_eg,
+        llm_client=llm_switch,
+    )
+    assert tier1_restated.intent is not None
+    assert tier1_restated.intent.country == CountryCode.SA
+    assert tier1_restated.intent.max_budget == Decimal("300.00")

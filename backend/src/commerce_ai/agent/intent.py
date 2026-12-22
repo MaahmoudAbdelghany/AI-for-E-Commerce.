@@ -14,6 +14,7 @@ from commerce_ai.agent.tier0 import (
     CLEAN_COUNTRY_STRIP_RE,
     CLEAN_STORE_STRIP_RE,
     COMPARE_PATTERNS,
+    LOWER_BOUND_PRICE_PHRASE_RE,
     QUERY_CLEANUP_PUNCT_RE,
     apply_overrides,
     extract_budget,
@@ -46,14 +47,67 @@ from commerce_ai.domain.resilience import LLMIntentPayload as _LLMIntentPayload
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 
 _GENERIC_FILLER_RE = re.compile(
-    r"\b(?:hi|hello|hey|help|recommend|suggest|find|search|buy|looking\s+for|want\s+to\s+buy"
-    r"|show\s+me|please|best|cheapest|cheaper|good|something|product|item|products|items"
-    r"|only|from|in|on|switch\s+to|change\s+to|with|accessories|include)\b"
-    r"|(?<![\u0621-\u064A])(?:السلام\s+عليكم|مرحبا|اهلا|ازيك|مساعده|عايز|عاوز"
-    r"|ابحث(?:\s+لي)?(?:\s+عن)?|رشح(?:\s+لي)?|اقترح|هات|دور\s+علي|اشتري"
-    r"|حاج[هة]|منتج(?:ات)?|افضل|احسن|ارخص|كويس[هة]?|فقط|بس|من|في|علي"
-    r"|بدل(?:\s+ل)?|غير(?:\s+ل)?|مع|شامل|الاكسسوارات|لو\s+سمحت)(?![\u0621-\u064A])",
+    r"(?<![A-Za-z0-9-])(?:hi|hello|hey|help(?:\s+me)?|recommend|suggest|find|search(?:\s+for)?"
+    r"|buy|looking\s+for|want(?:\s+to\s+buy)?|need(?:\s+to\s+buy)?|would\s+like(?:\s+to\s+buy)?"
+    r"|show(?:\s+me)?|get(?:\s+me)?|give\s+me|can\s+you|could\s+you|please|pls"
+    r"|best|cheapest|cheaper|good|great|nice|something|anything|stuff|things?"
+    r"|products?|items?|shopping|shop|options|offers|deals"
+    r"|only|from|in|on|at|to|for|of|the|a|an|me|i|my"
+    r"|switch\s+to|change\s+to|with|accessories|include)(?![A-Za-z0-9-])"
+    r"|(?<![\u0621-\u064A])(?:السلام\s+عليكم|مرحبا|اهلا(?:\s+بك)?|ازيك"
+    r"|مساعده|ساعدني(?:\s+في)?|عايز(?:ه)?|عاوز(?:ه)?|ابي|ابغي|بغيت|ودي"
+    r"|اريد(?:\s+ان)?|محتاج(?:ه)?|احتاج"
+    r"|ابحث(?:\s+لي)?(?:\s+عن)?|رشح(?:\s+لي)?|رشحلي|اقترح(?:\s+لي)?|اقترحلي"
+    r"|هات(?:لي)?|جيب(?:لي)?|وريني|دور(?:\s+لي)?\s+علي|ادور\s+علي|اشتري|شراء|للشراء"
+    r"|التسوق|تسوق|حاج[هة]|حاجات|شيء|شي|اشياء|منتج(?:ات)?|عروض|خيار(?:ات)?"
+    r"|افضل|احسن|ارخص|كويس[هة]?|حلو[هة]?|ممتاز[هة]?|جيد[هة]?"
+    r"|فقط|بس|من|في|علي|عن|بدل(?:\s+(?:ل|لي|الي))?|غير\s+(?:ل|لي|الي)"
+    r"|مع|شامل|الاكسسوارات|لو\s+سمحت|من\s+فضلك|ممكن|يا)(?![\u0621-\u064A])",
     re.IGNORECASE,
+)
+_QUERY_STOPWORDS = frozenset(
+    {
+        "me",
+        "you",
+        "it",
+        "my",
+        "a",
+        "an",
+        "the",
+        "to",
+        "for",
+        "of",
+        "at",
+        "in",
+        "on",
+        "by",
+        "or",
+        "and",
+        "is",
+        "are",
+        "do",
+        "can",
+        "في",
+        "عن",
+        "من",
+        "علي",
+        "مع",
+        "يا",
+        "و",
+        "او",
+        "ان",
+        "ال",
+        "لي",
+        "لك",
+        "لنا",
+        "هذا",
+        "هذه",
+        "ده",
+        "دي",
+        "ايه",
+        "شو",
+        "وش",
+    }
 )
 
 _SYSTEM_PROMPT = (
@@ -118,13 +172,17 @@ def _strip_markdown_fences(raw: str) -> str:
 
 def _clean_product_query(raw_remainder: str, original_message: str) -> str:
     """Clean extracted query while preserving readable product casing from original text."""
-    working = raw_remainder
+    working = LOWER_BOUND_PRICE_PHRASE_RE.sub(" ", raw_remainder)
     working = CLEAN_COUNTRY_STRIP_RE.sub(" ", working)
     working = CLEAN_STORE_STRIP_RE.sub(" ", working)
     working = _GENERIC_FILLER_RE.sub(" ", working)
     working = QUERY_CLEANUP_PUNCT_RE.sub(" ", working).strip()
     if not working:
         return ""
+    tokens = [tok for tok in working.split() if tok.lower() not in _QUERY_STOPWORDS]
+    if not tokens:
+        return ""
+    working = " ".join(tokens)
     if working.isascii():
         orig_ascii = QUERY_CLEANUP_PUNCT_RE.sub(" ", original_message).strip()
         orig_words = orig_ascii.split()
@@ -159,7 +217,37 @@ def _parse_with_rules(
     language: Literal["ar", "en"] = language_hint or detect_message_language(message)
     folded = normalize_digits_and_arabic(message)
 
-    # 1. Compare turn
+    # 1. Store support check first (matches even when Noon/Amazon or compare keywords appear)
+    if is_store_support_message(folded):
+        return IntentExtractionResult(
+            action=TurnAction.OFF_TOPIC,
+            scope=IntentScope.STORE_SUPPORT,
+            tier_used="rule_fallback",
+            intent=None,
+            language=language,
+            used_rule_fallback=True,
+            llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
+            degraded_reason=degraded_reason,
+        )
+
+    # 2. Out-of-scope check BEFORE compare/search (never suppressed by country/store words)
+    if is_off_topic_message(folded):
+        return IntentExtractionResult(
+            action=TurnAction.OFF_TOPIC,
+            scope=IntentScope.OUT_OF_SCOPE,
+            tier_used="rule_fallback",
+            intent=None,
+            language=language,
+            used_rule_fallback=True,
+            llm_calls_used=llm_calls_used,
+            llm_usage=llm_usage,
+            failed_attempts_usage=failed_attempts_usage,
+            degraded_reason=degraded_reason,
+        )
+
+    # 3. Compare turn
     if any(pattern.search(folded) for pattern in COMPARE_PATTERNS):
         intent = apply_overrides(
             prior_intent,
@@ -180,22 +268,7 @@ def _parse_with_rules(
             degraded_reason=degraded_reason,
         )
 
-    # 2. Store support check (matches even when Noon/Amazon store keywords are present)
-    if is_store_support_message(folded):
-        return IntentExtractionResult(
-            action=TurnAction.OFF_TOPIC,
-            scope=IntentScope.STORE_SUPPORT,
-            tier_used="rule_fallback",
-            intent=None,
-            language=language,
-            used_rule_fallback=True,
-            llm_calls_used=llm_calls_used,
-            llm_usage=llm_usage,
-            failed_attempts_usage=failed_attempts_usage,
-            degraded_reason=degraded_reason,
-        )
-
-    # Extract structured constraints before checking out-of-scope / clarify
+    # Extract structured constraints
     detected_country = extract_country(folded)
     detected_store = extract_store(folded)
     detected_budget, budget_cleared, remainder = extract_budget(folded)
@@ -213,21 +286,6 @@ def _parse_with_rules(
         )
     )
 
-    # 3. Out-of-scope check (only when no product query or refinement signals exist)
-    if not has_refinement_constraint and is_off_topic_message(folded):
-        return IntentExtractionResult(
-            action=TurnAction.OFF_TOPIC,
-            scope=IntentScope.OUT_OF_SCOPE,
-            tier_used="rule_fallback",
-            intent=None,
-            language=language,
-            used_rule_fallback=True,
-            llm_calls_used=llm_calls_used,
-            llm_usage=llm_usage,
-            failed_attempts_usage=failed_attempts_usage,
-            degraded_reason=degraded_reason,
-        )
-
     # 4. Search vs Refinement vs Clarify
     if cleaned_query:
         is_same_topic = prior_intent is not None and _is_same_product_topic(
@@ -235,12 +293,16 @@ def _parse_with_rules(
         )
         if is_same_topic and prior_intent is not None:
             country = detected_country or prior_intent.country
+            country_changed = country != prior_intent.country
             store = detected_store or prior_intent.store
-            max_budget = (
-                None
-                if budget_cleared
-                else (detected_budget if detected_budget is not None else prior_intent.max_budget)
-            )
+            if budget_cleared:
+                max_budget = None
+            elif detected_budget is not None:
+                max_budget = detected_budget
+            elif country_changed:
+                max_budget = None
+            else:
+                max_budget = prior_intent.max_budget
             min_rating = detected_rating if detected_rating is not None else prior_intent.min_rating
             include_acc = has_accessory_term or prior_intent.include_accessories
             exclude_kw = prior_intent.exclude_keywords
@@ -285,14 +347,19 @@ def _parse_with_rules(
         )
 
     if prior_intent is not None and has_refinement_constraint:
-        max_budget = (
-            None
-            if budget_cleared
-            else (detected_budget if detected_budget is not None else prior_intent.max_budget)
-        )
+        country = detected_country or prior_intent.country
+        country_changed = country != prior_intent.country
+        if budget_cleared:
+            max_budget = None
+        elif detected_budget is not None:
+            max_budget = detected_budget
+        elif country_changed:
+            max_budget = None
+        else:
+            max_budget = prior_intent.max_budget
         intent = SearchIntent(
             query=prior_intent.query,
-            country=detected_country or prior_intent.country,
+            country=country,
             store=detected_store or prior_intent.store,
             max_budget=max_budget,
             min_rating=(
@@ -411,10 +478,15 @@ def _merge_llm_search_intent(
         include_accessories = bool(payload.include_accessories)
     else:
         country = payload.country or prior_intent.country
+        country_changed = country != prior_intent.country
         store = payload.store or prior_intent.store
-        max_budget = (
-            payload.max_budget if payload.max_budget is not None else prior_intent.max_budget
-        )
+        if payload.max_budget is not None:
+            max_budget = payload.max_budget
+        elif country_changed:
+            # Switching markets clears stale cross-currency max_budget unless restated.
+            max_budget = None
+        else:
+            max_budget = prior_intent.max_budget
         min_rating = (
             payload.min_rating if payload.min_rating is not None else prior_intent.min_rating
         )

@@ -78,8 +78,15 @@ def build_l2_response_cache_key(
     prompt_version: str,
     scoring_version: str,
     scoring_config: ScoringConfig,
+    source_mode: CatalogSourceMode | Literal["seed", "live"] = CatalogSourceMode.SEED,
+    explain_mode: Literal["auto", "llm", "template"] = "template",
 ) -> str:
-    """Build deterministic L2 response cache key over resolved intent, language, and versions."""
+    """Build deterministic L2 response cache key over resolved intent, modes, and versions."""
+    source_mode_val = (
+        (source_mode.value if isinstance(source_mode, CatalogSourceMode) else str(source_mode))
+        .strip()
+        .lower()
+    )
     payload = {
         "intent_cache_key": intent.catalog_cache_key(),
         "country": intent.country.value,
@@ -92,6 +99,8 @@ def build_l2_response_cache_key(
             {kw.strip().casefold() for kw in intent.exclude_keywords if kw.strip()}
         ),
         "include_accessories": intent.include_accessories,
+        "source_mode": source_mode_val,
+        "explain_mode": explain_mode,
         "catalog_version": catalog_version,
         "prompt_version": prompt_version,
         "scoring_version": scoring_version,
@@ -104,7 +113,10 @@ def build_l2_response_cache_key(
         separators=(",", ":"),
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-    return f"l2:{catalog_version}:{prompt_version}:{scoring_version}:{digest}"
+    return (
+        f"l2:{source_mode_val}:{explain_mode}:{catalog_version}:"
+        f"{prompt_version}:{scoring_version}:{digest}"
+    )
 
 
 def is_l2_cacheable(
@@ -156,17 +168,48 @@ def build_cached_chat_payload(
         )
         for item in top_offers
     ]
+    normalized_ranking_offers = [
+        item
+        if item.offer.fetched_at is not None
+        else item.model_copy(
+            update={"offer": item.offer.model_copy(update={"fetched_at": utc_now})}
+        )
+        for item in ranking_result.ranked_offers
+    ]
+    normalized_ranking_result = ranking_result.model_copy(
+        update={"ranked_offers": normalized_ranking_offers}
+    )
     return CachedChatPayload(
         reply=reply,
         action=TurnAction.SEARCH,
         active_intent=active_intent,
         top_offers=normalized_offers,
-        ranking_result=ranking_result,
+        ranking_result=normalized_ranking_result,
         catalog_source_mode=catalog_source_mode,
         catalog_candidates_count=catalog_candidates_count,
         degraded_fewer_than_k=degraded_fewer_than_k,
         cached_at=utc_now,
     )
+
+
+def compute_remaining_l2_ttl_seconds(
+    payload: CachedChatPayload,
+    *,
+    effective_ttl_seconds: int,
+    now_utc: datetime,
+) -> int:
+    """Cap L2 write TTL to remaining L1 freshness based on oldest offer fetched_at."""
+    if effective_ttl_seconds <= 0 or not payload.top_offers:
+        return 0
+    offer_timestamps = [item.offer.fetched_at for item in payload.top_offers]
+    if any(ts is None for ts in offer_timestamps):
+        return 0
+    oldest_offer_ts = min(ts for ts in offer_timestamps if ts is not None)
+    age_seconds = max(0.0, (now_utc.astimezone(UTC) - oldest_offer_ts).total_seconds())
+    remaining = effective_ttl_seconds - age_seconds
+    if remaining <= 0.0:
+        return 0
+    return min(effective_ttl_seconds, max(1, int(remaining)))
 
 
 def is_l2_payload_fresh(

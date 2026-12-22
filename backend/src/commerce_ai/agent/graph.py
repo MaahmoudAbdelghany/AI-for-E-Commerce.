@@ -4,6 +4,7 @@ import inspect
 import logging
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -20,6 +21,7 @@ from commerce_ai.agent.response_cache import (
     CacheLayer,
     build_cached_chat_payload,
     build_l2_response_cache_key,
+    compute_remaining_l2_ttl_seconds,
     is_l2_cacheable,
     is_l2_payload_fresh,
     resolve_cache_layer,
@@ -85,6 +87,37 @@ from commerce_ai.domain.telemetry import (
 )
 
 logger = logging.getLogger(__name__)
+_OBSERVED_PROVIDER_MODES: weakref.WeakKeyDictionary[Any, CatalogSourceMode] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _iter_catalog_provider_chain(provider: Any) -> list[Any]:
+    """Walk wrapper chain (_provider/_inner) without importing adapter classes (INV-02)."""
+    chain: list[Any] = []
+    seen: set[int] = set()
+    current = provider
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        chain.append(current)
+        next_inner = getattr(current, "_provider", None)
+        if next_inner is None:
+            next_inner = getattr(current, "_inner", None)
+        current = next_inner
+    return chain
+
+
+def _record_observed_provider_mode(provider: Any, mode: CatalogSourceMode) -> None:
+    chain = _iter_catalog_provider_chain(provider)
+    if not chain:
+        return
+    leaf = chain[-1]
+    try:
+        _OBSERVED_PROVIDER_MODES[leaf] = mode
+    except TypeError:
+        return
 
 
 def _scrub_log_text(
@@ -638,7 +671,42 @@ class ShoppingAssistantWorkflow:
     def _edge_after_route(self, state: _WorkflowState) -> str:
         return state["route_target"]
 
-    def _build_l2_key(self, intent: SearchIntent, language: Literal["ar", "en"]) -> str:
+    def _resolve_catalog_source_mode(self) -> CatalogSourceMode:
+        chain = _iter_catalog_provider_chain(self._catalog_provider)
+        for node in chain:
+            for attr in ("source_mode", "_source_mode"):
+                candidate = getattr(node, attr, None)
+                if isinstance(candidate, CatalogSourceMode):
+                    return candidate
+                if isinstance(candidate, str) and candidate in {
+                    CatalogSourceMode.SEED.value,
+                    CatalogSourceMode.LIVE.value,
+                }:
+                    return CatalogSourceMode(candidate)
+        if chain:
+            try:
+                observed = _OBSERVED_PROVIDER_MODES.get(chain[-1])
+            except TypeError:
+                observed = None
+            if observed is not None:
+                return observed
+        if self._settings.catalog_mode == "seed":
+            return CatalogSourceMode.SEED
+        if self._settings.catalog_mode == "serper":
+            return CatalogSourceMode.LIVE
+        api_key = self._settings.serper_api_key
+        if api_key is not None and bool(api_key.get_secret_value().strip()):
+            return CatalogSourceMode.LIVE
+        return CatalogSourceMode.SEED
+
+    def _build_l2_key(
+        self,
+        intent: SearchIntent,
+        language: Literal["ar", "en"],
+        *,
+        source_mode: CatalogSourceMode | None = None,
+    ) -> str:
+        effective_mode = source_mode or self._resolve_catalog_source_mode()
         return build_l2_response_cache_key(
             intent=intent,
             language=language,
@@ -646,6 +714,8 @@ class ShoppingAssistantWorkflow:
             prompt_version=PROMPT_VERSION,
             scoring_version=SCORING_VERSION,
             scoring_config=self._scoring_config,
+            source_mode=effective_mode,
+            explain_mode=self._settings.explain_mode,
         )
 
     async def _node_l2_lookup(self, state: _WorkflowState) -> dict[str, Any]:
@@ -654,11 +724,13 @@ class ShoppingAssistantWorkflow:
         if (
             self._response_cache is None
             or not self._settings.response_cache_enabled
+            or self._settings.explain_mode == "llm"
             or intent is None
         ):
             return {"l2_cache_hit": False, "cache_layer": None}
 
-        l2_key = self._build_l2_key(intent, language)
+        expected_source_mode = self._resolve_catalog_source_mode()
+        l2_key = self._build_l2_key(intent, language, source_mode=expected_source_mode)
         try:
             cached_raw = await self._response_cache.get(l2_key)
         except CacheStoreError as exc:
@@ -681,6 +753,9 @@ class ShoppingAssistantWorkflow:
                 "Corrupt/invalid L2 response cache entry bypassed cleanly: %s",
                 _scrub_log_text(str(exc), settings=self._settings),
             )
+            return {"l2_cache_hit": False, "cache_layer": None}
+
+        if payload.catalog_source_mode != expected_source_mode:
             return {"l2_cache_hit": False, "cache_layer": None}
 
         if not is_l2_payload_fresh(
@@ -836,6 +911,7 @@ class ShoppingAssistantWorkflow:
                 "degraded_reasons": reasons,
             }
 
+        _record_observed_provider_mode(self._catalog_provider, catalog_result.source_mode)
         return {
             "catalog_called": True,
             "catalog_cache_hit": catalog_result.cache_hit,
@@ -883,15 +959,15 @@ class ShoppingAssistantWorkflow:
             return False
         if state.get("llm_calls", 0) >= 2:
             return False
+        if any(
+            reason.startswith("llm_provider_error:") for reason in state.get("degraded_reasons", [])
+        ):
+            return False
         explain_mode = self._settings.explain_mode
         if explain_mode == "template":
             return False
         if explain_mode == "llm":
             return True
-        if any(
-            reason.startswith("llm_provider_error:") for reason in state.get("degraded_reasons", [])
-        ):
-            return False
         # "auto": Call #2 only on uncached searches or saved-offer comparisons.
         return state["action"] == TurnAction.COMPARE or not state.get("catalog_cache_hit", False)
 
@@ -1058,7 +1134,12 @@ class ShoppingAssistantWorkflow:
             assert active_intent is not None
             assert ranking_result is not None
             assert catalog_source_mode is not None
-            l2_key = self._build_l2_key(active_intent, language)
+            now_utc = self._now_utc()
+            l2_key = self._build_l2_key(
+                active_intent,
+                language,
+                source_mode=catalog_source_mode,
+            )
             cache_payload = build_cached_chat_payload(
                 reply=reply_text,
                 active_intent=active_intent,
@@ -1067,22 +1148,35 @@ class ShoppingAssistantWorkflow:
                 catalog_source_mode=catalog_source_mode,
                 catalog_candidates_count=int(state.get("catalog_candidates_count", 0)),
                 degraded_fewer_than_k=bool(state.get("degraded_fewer_than_k", False)),
-                now_utc=self._now_utc(),
+                now_utc=now_utc,
             )
-            try:
-                await self._response_cache.set(
-                    l2_key,
-                    cache_payload.model_dump_json(),
-                    self._settings.effective_cache_ttl_seconds,
-                )
-            except CacheStoreError as exc:
-                logger.warning(
-                    "L2 cache write failed; returning uncached turn cleanly: %s",
-                    _scrub_log_text(str(exc), settings=self._settings),
-                )
+            write_ttl = compute_remaining_l2_ttl_seconds(
+                cache_payload,
+                effective_ttl_seconds=self._settings.effective_cache_ttl_seconds,
+                now_utc=now_utc,
+            )
+            if write_ttl > 0:
+                try:
+                    await self._response_cache.set(
+                        l2_key,
+                        cache_payload.model_dump_json(),
+                        write_ttl,
+                    )
+                except CacheStoreError as exc:
+                    logger.warning(
+                        "L2 cache write failed; returning uncached turn cleanly: %s",
+                        _scrub_log_text(str(exc), settings=self._settings),
+                    )
+
+        has_llm_provider_error = any(reason.startswith("llm_provider_error:") for reason in reasons)
+        final_status = (
+            TurnStatus.DEGRADED
+            if (has_llm_provider_error and len(top_offers) == 0)
+            else TurnStatus.OK
+        )
 
         return {
-            "status": TurnStatus.OK,
+            "status": final_status,
             "reply": reply_text,
             "used_template_summary": True,
             "llm_calls": llm_calls,

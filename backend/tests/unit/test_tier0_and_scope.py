@@ -396,3 +396,105 @@ def test_tier0_strict_escalation_never_guesses_on_ambiguity() -> None:
         )
         is None
     )
+
+
+def test_f34_and_f37_tier0_negation_lower_bound_products_and_store_support() -> None:
+    """F-34 & F-37 — Tier-0 never inverts negations/min-prices, allows products, catches support."""
+    prior = _prior_intent(country=CountryCode.EG, max_budget=Decimal("2000.00"))
+    offers = _prior_offers()
+
+    # F-34a: Arabic/English negations must bypass Tier-0 (never invert to positive filters)
+    for negated in (
+        "غير نون",
+        "غير السعودية",
+        "غير أمازون",
+        "مش نون",
+        "بدون نون",
+        "not noon",
+        "except amazon",
+    ):
+        assert (
+            try_resolve_tier0(
+                negated,
+                default_country=CountryCode.EG,
+                prior_intent=prior,
+                prior_offers=offers,
+            )
+            is None
+        ), f"Negation {negated!r} must bypass Tier-0"
+
+    # Explicit change-to with preposition ('غير للسعودية') still works cleanly
+    explicit_switch = try_resolve_tier0(
+        "غير للسعودية",
+        default_country=CountryCode.EG,
+        prior_intent=prior,
+        prior_offers=offers,
+    )
+    assert explicit_switch is not None
+    assert explicit_switch.intent is not None
+    assert explicit_switch.intent.country == CountryCode.SA
+    assert explicit_switch.intent.max_budget is None
+
+    # F-34b: Minimum / lower-bound prices must NEVER become max_budget in Tier-0
+    for min_price in (
+        "from 500 SAR",
+        "from 20000 EGP",
+        "من 500 ريال",
+        "فوق 2000 جنيه",
+        "above 500 AED",
+        "over 1000 EGP",
+        "أكثر من 2000 جنيه",
+    ):
+        assert (
+            try_resolve_tier0(
+                min_price,
+                default_country=CountryCode.EG,
+                prior_intent=prior,
+                prior_offers=offers,
+            )
+            is None
+        ), f"Lower-bound price {min_price!r} must not become max_budget"
+
+    # F-34c: Real shopping products must NOT be hard-blocked by OFF_TOPIC_PATTERNS
+    for product_query in (
+        "digital weather station",
+        "جهاز قياس درجة الحرارة",
+        "air fryer recipe book",
+        "kids homework desk",
+    ):
+        assert (
+            try_resolve_tier0(
+                product_query,
+                default_country=CountryCode.EG,
+                prior_intent=None,
+            )
+            is None
+        ), f"Shopping product {product_query!r} was falsely blocked by Tier-0"
+
+    # Genuine off-topic queries (incl. essays mentioning countries & Python 3+) stay OFF_TOPIC
+    for oos_query in (
+        "What is the weather forecast today?",
+        "كم درجة الحرارة اليوم في القاهرة",
+        "compare Python vs Java",
+        "write code for Python 3+",
+        "write an essay about Egypt",
+        "اكتبلي مقال عن مصر",
+    ):
+        res = try_resolve_tier0(oos_query, default_country=CountryCode.EG, prior_intent=prior)
+        assert res is not None, f"Expected Tier-0 OFF_TOPIC for {oos_query!r}"
+        assert res.action == TurnAction.OFF_TOPIC
+        assert res.scope == IntentScope.OUT_OF_SCOPE
+
+    # F-37: Regional EG/Gulf/EN order/delivery phrases route to STORE_SUPPORT
+    for support_query in (
+        "الأوردر اتأخر",
+        "طلبي ما وصل",
+        "طلبي من نون ما وصلش",
+        "طلبي من نون ما وصلش لحد دلوقتي",
+        "طلبي ما وصل من أمازون",
+        "where is my package",
+    ):
+        res = try_resolve_tier0(support_query, default_country=CountryCode.EG, prior_intent=prior)
+        assert res is not None, f"Expected Tier-0 STORE_SUPPORT for {support_query!r}"
+        assert res.action == TurnAction.OFF_TOPIC
+        assert res.scope == IntentScope.STORE_SUPPORT
