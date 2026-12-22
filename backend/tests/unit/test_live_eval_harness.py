@@ -1077,6 +1077,9 @@ async def test_live_eval_unit_cost_gate_and_strict_missing_fallback_rejection(
     # 2. test_live_evals.py fails loudly (never silent skip) when LIVE_EVAL_OPT_IN=1 & keys absent.
     monkeypatch.setenv("LIVE_EVAL_OPT_IN", "1")
     monkeypatch.delenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_CASES", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_SUBSET", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_COST_USD", raising=False)
     monkeypatch.setenv("LIVE_EVAL_REPORT_DIR", str(tmp_path))
 
     monkeypatch.setattr(
@@ -1124,3 +1127,134 @@ async def test_live_eval_unit_cost_gate_and_strict_missing_fallback_rejection(
     await live_evals_module.test_live_golden_eval_subset()
     assert (tmp_path / "live-eval-report.json").exists()
     assert (tmp_path / "live-eval-report.md").exists()
+
+
+def test_f39_live_eval_max_cases_floor_and_cost_ceiling_helpers() -> None:
+    """#19 / F-39: enforce LIVE_EVAL_MAX_CASES floor (18 default, >=4 opt-in) & $2.00 cost cap."""
+    resolve_cases = live_evals_module.resolve_live_eval_max_cases
+    resolve_cost = live_evals_module.resolve_live_eval_max_cost_usd
+
+    full_floor = len(LIVE_EVAL_CASE_IDS)
+    assert full_floor == 18
+    assert resolve_cases(None) == full_floor
+    assert resolve_cases("") == full_floor
+    assert resolve_cases("18") == 18
+    assert resolve_cases("20") == 20
+    assert resolve_cases("25") == LIVE_EVAL_MAX_CASES_LIMIT
+
+    # Non-positive / invalid values are always rejected
+    for bad_raw in ("0", "-1", "-10", "abc", "1.5"):
+        with pytest.raises(ValueError):
+            resolve_cases(bad_raw, allow_subset=False)
+        with pytest.raises(ValueError):
+            resolve_cases(bad_raw, allow_subset=True)
+
+    # Without explicit LIVE_EVAL_ALLOW_SUBSET=1, anything below full curated set fails
+    for too_small in ("1", "3", "4", "10", "17"):
+        with pytest.raises(ValueError, match="LIVE_EVAL_ALLOW_SUBSET=1"):
+            resolve_cases(too_small, allow_subset=False)
+
+    # Even with LIVE_EVAL_ALLOW_SUBSET=1, values below 4 are rejected (no 1-case smoke test)
+    for below_subset_floor in ("1", "2", "3"):
+        with pytest.raises(ValueError, match=">= 4"):
+            resolve_cases(below_subset_floor, allow_subset=True)
+
+    assert resolve_cases("4", allow_subset=True) == 4
+    assert resolve_cases("10", allow_subset=True) == 10
+    assert resolve_cases("18", allow_subset=True) == 18
+    assert resolve_cases("25", allow_subset=True) == LIVE_EVAL_MAX_CASES_LIMIT
+
+    # Cost ceiling: defaults to $0.50, rejects <= 0 / invalid, clamps > $2.00 down to $2.00
+    assert resolve_cost(None) == Decimal("0.50")
+    assert resolve_cost("") == Decimal("0.50")
+    assert resolve_cost("0.75") == Decimal("0.75")
+    assert resolve_cost("2.00") == Decimal("2.00")
+    assert resolve_cost("2.01") == Decimal("2.00")
+    assert resolve_cost("500.00") == Decimal("2.00")
+    for bad_cost in ("0", "0.00", "-0.50", "invalid", "NaN", "Infinity"):
+        with pytest.raises(ValueError):
+            resolve_cost(bad_cost)
+
+
+@pytest.mark.asyncio
+async def test_f39_live_eval_entrypoint_enforces_cases_floor_and_cost_clamp(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """#19 / F-39: test_live_golden_eval_subset rejects misconfigured floor & clamps cost <= $2."""
+    scenario = _make_basic_search_scenario("eval-floor-check")
+    captured_calls: list[tuple[int, Decimal]] = []
+
+    async def _capturing_suite(
+        suite_settings: AppSettings,
+        *,
+        max_cases: int,
+        max_cost_usd: Decimal,
+    ) -> LiveEvalReport:
+        captured_calls.append((max_cases, max_cost_usd))
+        return await run_live_eval_suite(
+            suite_settings,
+            max_cases=max_cases,
+            max_cost_usd=max_cost_usd,
+            catalog_provider_override=_StubLiveCatalogProvider(),
+            scenarios=(scenario,),
+            llm_client_factories={
+                "gemini": lambda _s: _StubScriptedLiveLLM("gemini", "gemini-2.5-flash"),
+                "groq": lambda _s: _StubScriptedLiveLLM("groq", "llama-3.3-70b-versatile"),
+            },
+        )
+
+    monkeypatch.setenv("LIVE_EVAL_OPT_IN", "1")
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_SUBSET", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_CASES", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_COST_USD", raising=False)
+    monkeypatch.setenv("LIVE_EVAL_REPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        live_evals_module,
+        "AppSettings",
+        lambda: AppSettings(
+            _env_file=None,
+            serper_api_key=SecretStr("serper-dummy-key"),
+            gemini_api_key=SecretStr("AIzaSyDummyGeminiKey12345"),
+            groq_api_key=SecretStr("gsk_DummyGroqKey12345"),
+        ),
+    )
+    monkeypatch.setattr(live_evals_module, "run_live_eval_suite", _capturing_suite)
+
+    # 1. Misconfigured LIVE_EVAL_MAX_CASES=1 fails loud without calling run_live_eval_suite
+    monkeypatch.setenv("LIVE_EVAL_MAX_CASES", "1")
+    with pytest.raises(pytest.fail.Exception, match="LIVE_EVAL_MAX_CASES"):
+        await live_evals_module.test_live_golden_eval_subset()
+    assert captured_calls == []
+
+    # 2. LIVE_EVAL_MAX_CASES=0 fails loud
+    monkeypatch.setenv("LIVE_EVAL_MAX_CASES", "0")
+    with pytest.raises(pytest.fail.Exception, match="LIVE_EVAL_MAX_CASES"):
+        await live_evals_module.test_live_golden_eval_subset()
+    assert captured_calls == []
+
+    # 3. LIVE_EVAL_MAX_CASES=3 even with LIVE_EVAL_ALLOW_SUBSET=1 fails loud (< 4 floor)
+    monkeypatch.setenv("LIVE_EVAL_ALLOW_SUBSET", "1")
+    monkeypatch.setenv("LIVE_EVAL_MAX_CASES", "3")
+    with pytest.raises(pytest.fail.Exception, match=">= 4"):
+        await live_evals_module.test_live_golden_eval_subset()
+    assert captured_calls == []
+
+    # 4. LIVE_EVAL_MAX_CASES=4 with LIVE_EVAL_ALLOW_SUBSET=1 succeeds & clamps cost 500 -> 2.00
+    monkeypatch.setenv("LIVE_EVAL_MAX_CASES", "4")
+    monkeypatch.setenv("LIVE_EVAL_MAX_COST_USD", "500.00")
+    await live_evals_module.test_live_golden_eval_subset()
+    assert captured_calls == [(4, Decimal("2.00"))]
+
+    # 5. Default (unset LIVE_EVAL_MAX_CASES) passes full curated set (18) and $0.50 cap
+    monkeypatch.delenv("LIVE_EVAL_ALLOW_SUBSET", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_CASES", raising=False)
+    monkeypatch.delenv("LIVE_EVAL_MAX_COST_USD", raising=False)
+    await live_evals_module.test_live_golden_eval_subset()
+    assert captured_calls[-1] == (len(LIVE_EVAL_CASE_IDS), Decimal("0.50"))
+
+    # 6. Invalid LIVE_EVAL_MAX_COST_USD=0 fails loud
+    monkeypatch.setenv("LIVE_EVAL_MAX_COST_USD", "0")
+    with pytest.raises(pytest.fail.Exception, match="LIVE_EVAL_MAX_COST_USD"):
+        await live_evals_module.test_live_golden_eval_subset()

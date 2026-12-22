@@ -89,6 +89,12 @@ Parameters:
       - "false"
     Description: Enable sale-day 10-minute price freshness TTL via backend SALE_MODE env var (redeploy to change).
 
+  SerperCostPerCallUsd:
+    Type: Number
+    Default: 0.0010
+    MinValue: 0
+    Description: Per-credit Serper Shopping API cost in USD (Starter tier default 0.0010).
+
   DatabaseUrlSecretArn:
     Type: String
     AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
@@ -324,8 +330,12 @@ Resources:
                 Value: auto
               - Name: LLM_MODE
                 Value: auto
+              - Name: EXPLAIN_MODE
+                Value: template
               - Name: OBSERVABILITY_MODE
                 Value: auto
+              - Name: SERPER_COST_PER_CALL_USD
+                Value: !Sub "${SerperCostPerCallUsd}"
               - Name: RATE_LIMIT_RPM
                 Value: !Sub "${RateLimitRpm}"
               - Name: RATE_LIMIT_KEY_PREFIX

@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   CommerceAI Feature 6.2 CloudWatch Observability Stack (SNS Alerts, Logs Metric Filters,
-  7 Operational & Rollback Alarms, and 10-Widget Operations Dashboard). Contains zero IAM roles
+  10 Operational & Rollback Alarms, and 11-Widget Operations Dashboard). Contains zero IAM roles
   or secret material.
 
 Parameters:
@@ -237,8 +237,44 @@ Resources:
           DefaultValue: 0
           Unit: Count
 
+  SpendLedgerUnavailableFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "spend_ledger_unavailable" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: SpendLedgerUnavailableCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  SpendRecordFailedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "spend_record_failed" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: SpendRecordFailedCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  PricingFallbackUsedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BackendLogGroupName
+      FilterPattern: '{ $.event = "pricing_fallback_used" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref MetricNamespace
+          MetricName: PricingFallbackUsedCount
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
   # ---------------------------------------------------------------------------
-  # 5 Operational Alarms + 2 Dedicated Rollback-Trigger Alarms
+  # 8 Operational Alarms (incl. 3 Spend-Ledger & Pricing Alarms) + 2 Rollback Alarms
   # ---------------------------------------------------------------------------
   LatencyP95HighAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -374,6 +410,60 @@ Resources:
       OKActions:
         - !Ref AlertTopic
 
+  SpendLedgerUnavailableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-spend-ledger-unavailable"
+      AlarmDescription: "Spend ledger Redis outage or fail-closed fallback detected (>= 1 event in 5 minutes)."
+      Namespace: !Ref MetricNamespace
+      MetricName: SpendLedgerUnavailableCount
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  SpendRecordFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-spend-record-failed"
+      AlarmDescription: "Spend ledger write failure detected; fail-closed latch active pending flush (>= 1 event in 5 minutes)."
+      Namespace: !Ref MetricNamespace
+      MetricName: SpendRecordFailedCount
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  PricingFallbackUsedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-pricing-fallback-used"
+      AlarmDescription: "Unknown model fell back to conservative pricing rate card (>= 1 event in 5 minutes)."
+      Namespace: !Ref MetricNamespace
+      MetricName: PricingFallbackUsedCount
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
   RollbackTriggerLatencyAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -428,7 +518,7 @@ Resources:
           ReturnData: true
 
   # ---------------------------------------------------------------------------
-  # CloudWatch Operations Dashboard (10 Widgets per system-design.md §3.10)
+  # CloudWatch Operations Dashboard (11 Widgets: 10 §3.10 + Spend-Ledger Health)
   # ---------------------------------------------------------------------------
   OperationsDashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -635,6 +725,30 @@ Resources:
                   ["${MetricNamespace}", "FeedbackDownCount", {"id": "down", "label": "Thumbs Down"}],
                   [{"expression": "IF((FILL(up,0) + FILL(down,0)) > 0, 100 * FILL(up,0) / (FILL(up,0) + FILL(down,0)), 0)", "id": "pos_pct", "label": "Positive Feedback %"}]
                 ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 18,
+              "width": 24,
+              "height": 6,
+              "properties": {
+                "title": "11. Spend-Ledger & Pricing Health",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  ["${MetricNamespace}", "SpendLedgerUnavailableCount", {"label": "Spend Ledger Unavailable"}],
+                  ["${MetricNamespace}", "SpendRecordFailedCount", {"label": "Spend Record Failed"}],
+                  ["${MetricNamespace}", "PricingFallbackUsedCount", {"label": "Pricing Fallback Used"}]
+                ],
+                "annotations": {
+                  "horizontal": [
+                    {"label": "Alert Threshold (1)", "value": 1}
+                  ]
+                }
               }
             }
           ]

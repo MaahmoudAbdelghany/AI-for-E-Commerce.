@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
+from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -128,12 +132,44 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         for name, res in resources.items()
         if isinstance(res, dict) and res.get("Type") == "AWS::Logs::MetricFilter"
     }
-    assert len(metric_filters) >= 12
+    assert len(metric_filters) >= 17
 
     metric_names: set[str] = set()
     patterns_joined = " ".join(mf["FilterPattern"] for mf in metric_filters.values())
-    for expected_event in ("chat_turn_completed", "spend_recorded", "feedback_recorded"):
+    for expected_event in (
+        "chat_turn_completed",
+        "spend_recorded",
+        "feedback_recorded",
+        "spend_ledger_unavailable",
+        "spend_record_failed",
+        "pricing_fallback_used",
+    ):
         assert f'$.event = "{expected_event}"' in patterns_joined
+
+    expected_f09_filters = {
+        "SpendLedgerUnavailableFilter": (
+            '{ $.event = "spend_ledger_unavailable" }',
+            "SpendLedgerUnavailableCount",
+        ),
+        "SpendRecordFailedFilter": (
+            '{ $.event = "spend_record_failed" }',
+            "SpendRecordFailedCount",
+        ),
+        "PricingFallbackUsedFilter": (
+            '{ $.event = "pricing_fallback_used" }',
+            "PricingFallbackUsedCount",
+        ),
+    }
+    for filter_name, (expected_pattern, expected_metric_name) in expected_f09_filters.items():
+        assert filter_name in metric_filters, f"Missing F-09 MetricFilter: {filter_name}"
+        mf_props = metric_filters[filter_name]
+        assert mf_props["FilterPattern"] == expected_pattern
+        transforms = mf_props["MetricTransformations"]
+        assert len(transforms) == 1
+        assert transforms[0]["MetricName"] == expected_metric_name
+        assert transforms[0]["MetricValue"] == "1"
+        assert transforms[0]["DefaultValue"] == 0
+        assert transforms[0]["Unit"] == "Count"
 
     for mf_props in metric_filters.values():
         assert mf_props["LogGroupName"] == {"Fn::Ref": "BackendLogGroupName"}
@@ -156,11 +192,14 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         "SpendUsd",
         "FeedbackUpCount",
         "FeedbackDownCount",
+        "SpendLedgerUnavailableCount",
+        "SpendRecordFailedCount",
+        "PricingFallbackUsedCount",
     } <= metric_names
 
 
 def test_t1_13_dashboard_json_parses_and_contains_all_10_widgets() -> None:
-    """Verify DashboardBody is valid JSON pre-substitution and covers all 10 §3.10 widgets."""
+    """Verify DashboardBody is valid JSON pre-substitution and covers all 11 widgets (incl F-09)."""
     template = _load_cfn()
     dashboard = template["Resources"]["OperationsDashboard"]
     assert dashboard["Type"] == "AWS::CloudWatch::Dashboard"
@@ -168,7 +207,7 @@ def test_t1_13_dashboard_json_parses_and_contains_all_10_widgets() -> None:
     body_text = _unwrap_sub(dashboard["Properties"]["DashboardBody"])
     parsed_body = json.loads(body_text)
     widgets = parsed_body["widgets"]
-    assert len(widgets) == 10
+    assert len(widgets) == 11
 
     serialized = json.dumps(widgets)
     for expected_metric in (
@@ -186,12 +225,32 @@ def test_t1_13_dashboard_json_parses_and_contains_all_10_widgets() -> None:
         "CircuitBreakerOpenCount",
         "FeedbackUpCount",
         "FeedbackDownCount",
+        "SpendLedgerUnavailableCount",
+        "SpendRecordFailedCount",
+        "PricingFallbackUsedCount",
     ):
         assert expected_metric in serialized
 
+    health_widgets = [
+        w
+        for w in widgets
+        if all(
+            metric_name in json.dumps(w)
+            for metric_name in (
+                "SpendLedgerUnavailableCount",
+                "SpendRecordFailedCount",
+                "PricingFallbackUsedCount",
+            )
+        )
+    ]
+    assert len(health_widgets) == 1, "Expected dedicated Spend-Ledger & Pricing Health widget"
+    health_props = health_widgets[0]["properties"]
+    assert health_props["stat"] == "Sum"
+    assert health_props["period"] == 300
+
 
 def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
-    """Verify all 5 operational + 2 rollback alarms target SNS and guard low traffic."""
+    """Verify all 8 operational (incl. 3 F-09) + 2 rollback alarms target SNS with exact rules."""
     template = _load_cfn()
     resources = template["Resources"]
     assert resources["AlertTopic"]["Type"] == "AWS::SNS::Topic"
@@ -208,6 +267,9 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
         "CacheHitRatioLowAlarm",
         "DailySpendHighAlarm",
         "CircuitBreakerOpenAlarm",
+        "SpendLedgerUnavailableAlarm",
+        "SpendRecordFailedAlarm",
+        "PricingFallbackUsedAlarm",
         "RollbackTriggerLatencyAlarm",
         "RollbackTriggerDegradedAlarm",
     }
@@ -252,7 +314,24 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
     assert breaker["Period"] == 60
     assert breaker["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
 
-    # 6 & 7. Rollback triggers (> 4000ms P95, > 10% degraded)
+    # 6-8. F-09 Spend-ledger outage, record failure, and pricing fallback alarms (>= 1 in 300s)
+    f09_alarm_metrics = {
+        "SpendLedgerUnavailableAlarm": "SpendLedgerUnavailableCount",
+        "SpendRecordFailedAlarm": "SpendRecordFailedCount",
+        "PricingFallbackUsedAlarm": "PricingFallbackUsedCount",
+    }
+    for alarm_name, metric_name in f09_alarm_metrics.items():
+        alarm_props = alarms[alarm_name]
+        assert alarm_props["Namespace"] == {"Fn::Ref": "MetricNamespace"}, alarm_name
+        assert alarm_props["MetricName"] == metric_name, alarm_name
+        assert alarm_props["Statistic"] == "Sum", alarm_name
+        assert alarm_props["Period"] == 300, alarm_name
+        assert alarm_props["EvaluationPeriods"] == 1, alarm_name
+        assert alarm_props["ComparisonOperator"] == "GreaterThanOrEqualToThreshold", alarm_name
+        assert alarm_props["Threshold"] == 1, alarm_name
+        assert alarm_props["TreatMissingData"] == "notBreaching", alarm_name
+
+    # 9 & 10. Rollback triggers (> 4000ms P95, > 10% degraded)
     rb_lat = alarms["RollbackTriggerLatencyAlarm"]
     assert rb_lat["ExtendedStatistic"] == "p95"
     assert rb_lat["Threshold"] == 4000
@@ -286,7 +365,7 @@ def test_t1_15_and_t1_16_runbook_and_zero_boto3_in_backend() -> None:
 
 
 def test_t1_17_and_t3_11_live_eval_workflow_triggers_pins_and_secrets_safety() -> None:
-    """Verify weekly live-eval workflow triggers, SHA pins, permissions, and missing-secret exit."""
+    """Verify F-39 live-eval triggers, SHA pins, persist-credentials, parity, and fail-loud."""
     raw_text = LIVE_EVAL_WORKFLOW_PATH.read_text(encoding="utf-8")
     parsed = yaml.safe_load(raw_text)
     assert isinstance(parsed, dict)
@@ -304,6 +383,14 @@ def test_t1_17_and_t3_11_live_eval_workflow_triggers_pins_and_secrets_safety() -
         for entry in cron_entries
     )
 
+    dispatch_inputs = on_cfg["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["max_cases"]["default"] == "18"
+    assert dispatch_inputs["max_cost_usd"]["default"] == "0.50"
+    assert dispatch_inputs["allow_missing_fallback"]["type"] == "boolean"
+    assert dispatch_inputs["allow_missing_fallback"]["default"] is False
+    assert dispatch_inputs["allow_subset"]["type"] == "boolean"
+    assert dispatch_inputs["allow_subset"]["default"] is False
+
     assert parsed["permissions"] == {"contents": "read"}
     assert "concurrency" in parsed
 
@@ -317,13 +404,125 @@ def test_t1_17_and_t3_11_live_eval_workflow_triggers_pins_and_secrets_safety() -
     for ref in uses_refs:
         assert _SHA_PIN_RE.match(ref), f"GitHub Action must be pinned to a 40-char SHA: {ref}"
 
-    assert "::notice::" in raw_text
-    assert "configured=false" in raw_text
-    assert "LIVE_EVAL_OPT_IN" in raw_text
+    checkout_steps = [
+        step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1
+    assert checkout_steps[0].get("with", {}).get("persist-credentials") is False
+
+    secrets_step = next(step for step in steps if step.get("id") == "secrets_check")
+    assert secrets_step.get("working-directory") == "."
+    secrets_run = str(secrets_step.get("run", ""))
+    assert "::error::" in secrets_run
+    assert "exit 1" in secrets_run
+    assert "configured=false" not in secrets_run
+    assert 'EVENT_NAME}" = "workflow_dispatch"' in secrets_run
     for secret_name in ("SERPER_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"):
+        assert secret_name in secrets_run
         assert f"${{{{ secrets.{secret_name} }}}}" in raw_text
+
+    run_eval_step = next(
+        step
+        for step in steps
+        if "pytest tests/evals/test_live_evals.py" in str(step.get("run", ""))
+    )
+    run_env = run_eval_step.get("env", {})
+    assert run_env.get("LIVE_EVAL_OPT_IN") == "1"
+    assert run_env.get("EXPLAIN_MODE") == "template"
+    assert run_env.get("SERPER_COST_PER_CALL_USD") == "0.0010"
+    assert "LIVE_EVAL_ALLOW_MISSING_FALLBACK" in run_env
+    assert "LIVE_EVAL_ALLOW_SUBSET" in run_env
 
     # Prevent secret echo / shell interpolation of secrets
     for line in raw_text.splitlines():
         if "echo" in line and "secrets." in line:
             raise AssertionError(f"Secret reference must never be echoed: {line}")
+
+
+def _extract_workflow_python_heredocs() -> list[str]:
+    parsed = yaml.safe_load(LIVE_EVAL_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = parsed["jobs"]["weekly-live-evals"]["steps"]
+    run_eval_step = next(
+        step
+        for step in steps
+        if "pytest tests/evals/test_live_evals.py" in str(step.get("run", ""))
+    )
+    script = str(run_eval_step["run"])
+    return re.findall(r"<<'PY'\n(.*?)\nPY\b", script, flags=re.DOTALL)
+
+
+def _run_embedded_snippet(
+    code: str, monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]
+) -> tuple[str, str]:
+    for key, val in env.items():
+        if val is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, val)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    compiled = compile(code, "<live-evals.yml>", "exec")
+    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        exec(compiled, {"__name__": "__main__"})
+    return stdout_buf.getvalue().strip(), stderr_buf.getvalue().strip()
+
+
+def test_f39_live_eval_workflow_clamping_scripts_enforce_cost_and_case_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Execute the exact Python clamping blocks in live-evals.yml across boundary inputs."""
+    snippets = _extract_workflow_python_heredocs()
+    assert len(snippets) == 2, "Expected max_cases and max_cost_usd Python clamping blocks"
+    cases_code, cost_code = snippets
+
+    # max_cases clamping: default 18, floor 18 without opt-in, floor 4 with opt-in, cap 20
+    case_expectations: list[tuple[str | None, str, str]] = [
+        (None, "0", "18"),
+        ("", "0", "18"),
+        ("0", "0", "18"),
+        ("-5", "0", "18"),
+        ("abc", "0", "18"),
+        ("1", "0", "18"),
+        ("17", "0", "18"),
+        ("18", "0", "18"),
+        ("20", "0", "20"),
+        ("99", "0", "20"),
+        ("0", "1", "18"),
+        ("1", "1", "4"),
+        ("3", "1", "4"),
+        ("4", "1", "4"),
+        ("10", "1", "10"),
+        ("25", "1", "20"),
+    ]
+    for raw_cases, allow_subset, expected_cases in case_expectations:
+        out, _ = _run_embedded_snippet(
+            cases_code,
+            monkeypatch,
+            {"RAW_MAX_CASES": raw_cases, "LIVE_EVAL_ALLOW_SUBSET": allow_subset},
+        )
+        assert out == expected_cases, (
+            f"RAW_MAX_CASES={raw_cases!r}, allow_subset={allow_subset!r} -> {out!r}"
+        )
+
+    # max_cost_usd clamping: default 0.50, reject <=0 / non-finite / invalid -> 0.50, cap <= 2.00
+    cost_expectations: list[tuple[str | None, Decimal]] = [
+        (None, Decimal("0.50")),
+        ("", Decimal("0.50")),
+        ("0", Decimal("0.50")),
+        ("0.00", Decimal("0.50")),
+        ("-2.50", Decimal("0.50")),
+        ("invalid", Decimal("0.50")),
+        ("NaN", Decimal("0.50")),
+        ("Infinity", Decimal("0.50")),
+        ("0.50", Decimal("0.50")),
+        ("1.25", Decimal("1.25")),
+        ("2.00", Decimal("2.00")),
+        ("2.01", Decimal("2.00")),
+        ("500.00", Decimal("2.00")),
+        ("1e9", Decimal("2.00")),
+    ]
+    for raw_cost, expected_cost in cost_expectations:
+        out, _ = _run_embedded_snippet(cost_code, monkeypatch, {"RAW_MAX_COST_USD": raw_cost})
+        parsed_out = Decimal(out)
+        assert parsed_out == expected_cost, f"RAW_MAX_COST_USD={raw_cost!r} -> {out!r}"
+        assert Decimal("0") < parsed_out <= Decimal("2.00")

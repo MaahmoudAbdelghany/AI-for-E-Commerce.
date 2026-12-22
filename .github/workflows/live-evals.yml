@@ -6,15 +6,25 @@ name: Weekly Live Eval Gate
   workflow_dispatch:
     inputs:
       max_cases:
-        description: "Maximum curated scenarios to execute per provider pass (1-20)"
+        description: "Maximum curated scenarios per pass (18-20, or 4-20 with allow_subset=true)"
         required: false
         default: "18"
         type: string
       max_cost_usd:
-        description: "Hard cumulative USD spend cap across both live passes"
+        description: "Hard cumulative USD spend cap across both live passes (clamped <= 2.00)"
         required: false
         default: "0.50"
         type: string
+      allow_missing_fallback:
+        description: "Explicit manual opt-in to run Gemini-only when GROQ_API_KEY is unavailable"
+        required: false
+        default: false
+        type: boolean
+      allow_subset:
+        description: "Explicit manual opt-in to run a subset (<18, >=4 cases) via max_cases"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,27 +44,57 @@ jobs:
     steps:
       - name: Check live eval API secrets
         id: secrets_check
+        working-directory: .
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_MISSING_FALLBACK: ${{ inputs.allow_missing_fallback == true && '1' || '0' }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
-          if [ -z "${SERPER_API_KEY:-}" ] || { [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${GROQ_API_KEY:-}" ]; }; then
-            echo "::notice::Skipping weekly live evals cleanly: SERPER_API_KEY and at least one LLM secret (GEMINI_API_KEY or GROQ_API_KEY) are required."
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Weekly Live Eval Gate"
-              echo ""
-              echo "Skipped cleanly: live API secrets are not configured on this repository."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          set -euo pipefail
+          allow_fallback="0"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_MISSING_FALLBACK}" = "1" ]; then
+            allow_fallback="1"
           fi
+
+          missing=()
+          if [ -z "${SERPER_API_KEY:-}" ]; then
+            missing+=("SERPER_API_KEY")
+          fi
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            missing+=("GEMINI_API_KEY")
+          fi
+          if [ "${allow_fallback}" != "1" ] && [ -z "${GROQ_API_KEY:-}" ]; then
+            missing+=("GROQ_API_KEY")
+          fi
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            missing_csv="$(IFS=,; echo "${missing[*]}")"
+            echo "::error::Live eval gate failed: missing required secret(s) for ${EVENT_NAME}: ${missing_csv}."
+            {
+              echo "### Weekly Live Eval Gate — FAILED (Missing Required Secrets)"
+              echo ""
+              echo "- **Trigger**: \`${EVENT_NAME}\`"
+              echo "- **Missing required secrets**: \`${missing_csv}\`"
+              echo "- Scheduled runs require \`SERPER_API_KEY\`, \`GEMINI_API_KEY\`, and \`GROQ_API_KEY\` (a skip cannot pass the launch gate)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "${allow_fallback}" = "1" ] && [ -z "${GROQ_API_KEY:-}" ]; then
+            echo "::warning::GROQ_API_KEY is unset; running Gemini-only pass because allow_missing_fallback=true was explicitly selected on workflow_dispatch."
+          fi
+
           echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "allow_missing_fallback=${allow_fallback}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         if: steps.secrets_check.outputs.configured == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python 3.11
         if: steps.secrets_check.outputs.configured == 'true'
@@ -78,29 +118,107 @@ jobs:
           LIVE_EVAL_OPT_IN: "1"
           LLM_MODE: live
           CATALOG_MODE: serper
+          EXPLAIN_MODE: template
+          SERPER_COST_PER_CALL_USD: "0.0010"
           OBSERVABILITY_MODE: noop
           LOG_JSON: "true"
           LIVE_EVAL_REPORT_DIR: artifacts/live-evals
+          LIVE_EVAL_ALLOW_MISSING_FALLBACK: ${{ steps.secrets_check.outputs.allow_missing_fallback }}
+          LIVE_EVAL_ALLOW_SUBSET: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_subset == true && '1' || '0' }}
           RAW_MAX_CASES: ${{ inputs.max_cases }}
           RAW_MAX_COST_USD: ${{ inputs.max_cost_usd }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
-          raw_cases="${RAW_MAX_CASES:-18}"
-          if ! [[ "$raw_cases" =~ ^[0-9]+$ ]] || [ "$raw_cases" -lt 1 ]; then
-            clamped_cases=18
-          elif [ "$raw_cases" -gt 20 ]; then
-            clamped_cases=20
-          else
-            clamped_cases="$raw_cases"
-          fi
-          raw_cost="${RAW_MAX_COST_USD:-0.50}"
-          if ! [[ "$raw_cost" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-            clamped_cost="0.50"
-          else
-            clamped_cost="$raw_cost"
-          fi
+          set -euo pipefail
+          clamped_cases="$(uv run --no-sync python - <<'PY'
+          import os
+          import sys
+
+          allow_subset = os.getenv("LIVE_EVAL_ALLOW_SUBSET") == "1"
+          min_cases = 4 if allow_subset else 18
+          raw = (os.getenv("RAW_MAX_CASES") or "").strip()
+          if not raw:
+              clamped = 18
+          else:
+              try:
+                  clamped = int(raw)
+              except ValueError:
+                  print(
+                      f"::warning::Invalid max_cases={raw!r}; defaulting to 18.",
+                      file=sys.stderr,
+                  )
+                  clamped = 18
+              else:
+                  if clamped <= 0:
+                      print(
+                          f"::warning::Non-positive max_cases={clamped}; defaulting to 18.",
+                          file=sys.stderr,
+                      )
+                      clamped = 18
+                  elif clamped < min_cases:
+                      print(
+                          f"::warning::Clamping max_cases={clamped} up to minimum floor "
+                          f"{min_cases} (allow_subset={allow_subset}).",
+                          file=sys.stderr,
+                      )
+                      clamped = min_cases
+                  elif clamped > 20:
+                      print(
+                          f"::warning::Clamping max_cases={clamped} down to maximum 20.",
+                          file=sys.stderr,
+                      )
+                      clamped = 20
+          print(clamped)
+          PY
+          )"
+
+          clamped_cost="$(uv run --no-sync python - <<'PY'
+          from decimal import Decimal, InvalidOperation
+          import os
+          import sys
+
+          max_cost_ceiling = Decimal("2.00")
+          default_cost = Decimal("0.50")
+          raw = (os.getenv("RAW_MAX_COST_USD") or "").strip()
+          if not raw:
+              clamped = default_cost
+          else:
+              try:
+                  parsed = Decimal(raw)
+              except InvalidOperation:
+                  print(
+                      f"::warning::Invalid max_cost_usd={raw!r}; defaulting to 0.50.",
+                      file=sys.stderr,
+                  )
+                  clamped = default_cost
+              else:
+                  if not parsed.is_finite() or parsed <= Decimal("0"):
+                      print(
+                          f"::warning::Non-positive max_cost_usd={raw!r}; defaulting to 0.50.",
+                          file=sys.stderr,
+                      )
+                      clamped = default_cost
+                  elif parsed > max_cost_ceiling:
+                      print(
+                          f"::warning::Clamping max_cost_usd={parsed} down to hard ceiling "
+                          f"{max_cost_ceiling}.",
+                          file=sys.stderr,
+                      )
+                      clamped = max_cost_ceiling
+                  elif parsed < Decimal("0.0001"):
+                      print(
+                          f"::warning::Sub-cent max_cost_usd={raw!r}; defaulting to 0.50.",
+                          file=sys.stderr,
+                      )
+                      clamped = default_cost
+                  else:
+                      clamped = parsed
+          print(format(clamped, "f"))
+          PY
+          )"
+
           export LIVE_EVAL_MAX_CASES="$clamped_cases"
           export LIVE_EVAL_MAX_COST_USD="$clamped_cost"
           uv run --no-sync pytest tests/evals/test_live_evals.py -m live -v

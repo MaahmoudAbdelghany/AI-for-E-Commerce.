@@ -16,6 +16,7 @@ import copy
 import json
 import re
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -1586,3 +1587,105 @@ def test_t3_6_negative_autoscaling_bounds_and_sale_mode_checks_fail() -> None:
     ] = []
     with pytest.raises(AssertionError, match="SALE_MODE"):
         _assert_ecs_autoscaling_and_sale_mode(ecs_no_sale)
+
+
+# ---------------------------------------------------------------------------
+# F-57 — AWS CFN SerperCostPerCallUsd parameterization, EXPLAIN_MODE & .env.example
+# ---------------------------------------------------------------------------
+
+
+def _assert_serper_pricing_and_explain_mode(
+    template: dict[str, Any],
+    *,
+    template_name: str,
+    is_ecs: bool,
+) -> None:
+    params = template.get("Parameters", {})
+    assert isinstance(params, dict)
+    assert "SerperCostPerCallUsd" in params, (
+        f"{template_name}: missing SerperCostPerCallUsd parameter"
+    )
+    serper_param = params["SerperCostPerCallUsd"]
+    assert serper_param.get("Type") == "Number", (
+        f"{template_name}: SerperCostPerCallUsd Type must be Number"
+    )
+    assert Decimal(str(serper_param.get("Default"))) == Decimal("0.0010"), (
+        f"{template_name}: SerperCostPerCallUsd Default must be 0.0010 (Starter rate)"
+    )
+    assert serper_param.get("MinValue") == 0, (
+        f"{template_name}: SerperCostPerCallUsd MinValue must be 0"
+    )
+
+    resources = template.get("Resources", {})
+    if is_ecs:
+        env_vars = (
+            resources.get("BackendTaskDefinition", {})
+            .get("Properties", {})
+            .get("ContainerDefinitions", [{}])[0]
+            .get("Environment", [])
+        )
+    else:
+        env_vars = (
+            resources.get("BackendAppRunnerService", {})
+            .get("Properties", {})
+            .get("SourceConfiguration", {})
+            .get("ImageRepository", {})
+            .get("ImageConfiguration", {})
+            .get("RuntimeEnvironmentVariables", [])
+        )
+
+    assert any(
+        isinstance(item, dict)
+        and item.get("Name") == "SERPER_COST_PER_CALL_USD"
+        and item.get("Value") == {"Fn::Sub": "${SerperCostPerCallUsd}"}
+        for item in env_vars
+    ), (
+        f"{template_name}: backend container must wire SERPER_COST_PER_CALL_USD "
+        'via !Sub "${SerperCostPerCallUsd}"'
+    )
+    assert any(
+        isinstance(item, dict)
+        and item.get("Name") == "EXPLAIN_MODE"
+        and item.get("Value") == "template"
+        for item in env_vars
+    ), f"{template_name}: backend container must pin EXPLAIN_MODE=template"
+
+
+def test_f57_cfn_serper_cost_parameter_explain_mode_and_env_example() -> None:
+    """F-57: Both AWS CFN templates parameterize SerperCostPerCallUsd & pin EXPLAIN_MODE."""
+    ar_template = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
+    ecs_template = _load_cfn_yaml(ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml")
+
+    _assert_serper_pricing_and_explain_mode(
+        ar_template, template_name="cloudformation-apprunner.yaml", is_ecs=False
+    )
+    _assert_serper_pricing_and_explain_mode(
+        ecs_template, template_name="cloudformation-ecs-waf.yaml", is_ecs=True
+    )
+
+    # Negative checks proving drift or missing wiring fails validation
+    ar_stale = copy.deepcopy(ar_template)
+    ar_stale["Parameters"]["SerperCostPerCallUsd"]["Default"] = 0.0005
+    with pytest.raises(AssertionError, match="0.0010"):
+        _assert_serper_pricing_and_explain_mode(ar_stale, template_name="ar-stale", is_ecs=False)
+
+    ecs_bad_explain = copy.deepcopy(ecs_template)
+    ecs_env = ecs_bad_explain["Resources"]["BackendTaskDefinition"]["Properties"][
+        "ContainerDefinitions"
+    ][0]["Environment"]
+    for item in ecs_env:
+        if item.get("Name") == "EXPLAIN_MODE":
+            item["Value"] = "auto"
+    with pytest.raises(AssertionError, match="EXPLAIN_MODE"):
+        _assert_serper_pricing_and_explain_mode(
+            ecs_bad_explain, template_name="ecs-bad-explain", is_ecs=True
+        )
+
+    # Verify backend/.env.example updates (F-11 telemetry key, F-57 Starter cost & num_results)
+    env_example = BACKEND_ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+    lines = [line.strip() for line in env_example.splitlines()]
+    assert "SERPER_COST_PER_CALL_USD=0.0010" in lines
+    assert "SERPER_COST_PER_CALL_USD=0.0005" not in lines
+    assert "SERPER_NUM_RESULTS=20" in lines
+    hmac_lines = [line for line in lines if line.startswith("TELEMETRY_HMAC_KEY=")]
+    assert hmac_lines == ["TELEMETRY_HMAC_KEY="]

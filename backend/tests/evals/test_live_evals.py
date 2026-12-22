@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import os
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pytest
 
 from commerce_ai.config.settings import AppSettings
 from tests.evals.eval_runner import (
+    LIVE_EVAL_CASE_IDS,
     LIVE_EVAL_MAX_CASES_LIMIT,
     LIVE_EVAL_MAX_UNIT_COST_USD,
     assert_live_eval_report_passes,
     run_live_eval_suite,
     write_live_eval_report,
 )
+
+LIVE_EVAL_FULL_SET_FLOOR = len(LIVE_EVAL_CASE_IDS)
+LIVE_EVAL_SUBSET_MIN_CASES = 4
+LIVE_EVAL_DEFAULT_MAX_COST_USD = Decimal("0.50")
+LIVE_EVAL_MAX_COST_CEILING_USD = Decimal("2.00")
 
 
 def _has_secret(value: object) -> bool:
@@ -27,6 +33,61 @@ def _has_secret(value: object) -> bool:
     return bool(str(value).strip())
 
 
+def resolve_live_eval_max_cases(
+    raw_value: str | None,
+    *,
+    allow_subset: bool = False,
+) -> int:
+    """Resolve and validate LIVE_EVAL_MAX_CASES with full-set/subset floor enforcement (#19)."""
+    if raw_value is None or not raw_value.strip():
+        return LIVE_EVAL_FULL_SET_FLOOR
+    text = raw_value.strip()
+    try:
+        parsed = int(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"LIVE_EVAL_MAX_CASES must be a positive integer, got {raw_value!r}."
+        ) from exc
+
+    if parsed <= 0:
+        raise ValueError(f"LIVE_EVAL_MAX_CASES must be a positive integer (> 0), got {parsed}.")
+
+    if not allow_subset and parsed < LIVE_EVAL_FULL_SET_FLOOR:
+        raise ValueError(
+            f"LIVE_EVAL_MAX_CASES={parsed} is below the full curated gate floor "
+            f"({LIVE_EVAL_FULL_SET_FLOOR}); set LIVE_EVAL_ALLOW_SUBSET=1 to opt into "
+            f"a subset (>= {LIVE_EVAL_SUBSET_MIN_CASES} cases)."
+        )
+
+    if allow_subset and parsed < LIVE_EVAL_SUBSET_MIN_CASES:
+        raise ValueError(
+            f"LIVE_EVAL_MAX_CASES={parsed} is below the minimum subset floor "
+            f"(>= {LIVE_EVAL_SUBSET_MIN_CASES}) even with LIVE_EVAL_ALLOW_SUBSET=1."
+        )
+
+    return min(LIVE_EVAL_MAX_CASES_LIMIT, parsed)
+
+
+def resolve_live_eval_max_cost_usd(raw_value: str | None) -> Decimal:
+    """Resolve LIVE_EVAL_MAX_COST_USD and enforce hard ceiling <= $2.00 (F-39)."""
+    if raw_value is None or not raw_value.strip():
+        return LIVE_EVAL_DEFAULT_MAX_COST_USD
+    text = raw_value.strip()
+    try:
+        parsed = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(
+            f"LIVE_EVAL_MAX_COST_USD must be a finite positive decimal, got {raw_value!r}."
+        ) from exc
+
+    if not parsed.is_finite() or parsed <= Decimal("0"):
+        raise ValueError(
+            f"LIVE_EVAL_MAX_COST_USD must be a finite positive decimal (> 0), got {raw_value!r}."
+        )
+
+    return min(LIVE_EVAL_MAX_COST_CEILING_USD, parsed)
+
+
 @pytest.mark.live
 async def test_live_golden_eval_subset() -> None:
     """Execute sequential Gemini & Groq live passes against live Serper when explicitly opted in."""
@@ -34,6 +95,7 @@ async def test_live_golden_eval_subset() -> None:
         pytest.skip("Live evals skipped: set LIVE_EVAL_OPT_IN=1 to enable paid live API calls.")
 
     allow_missing_fallback = os.getenv("LIVE_EVAL_ALLOW_MISSING_FALLBACK") == "1"
+    allow_subset = os.getenv("LIVE_EVAL_ALLOW_SUBSET") == "1"
     settings = AppSettings()
     if not _has_secret(settings.serper_api_key):
         pytest.fail("Live eval gate failed: SERPER_API_KEY is required when LIVE_EVAL_OPT_IN=1.")
@@ -49,11 +111,15 @@ async def test_live_golden_eval_subset() -> None:
             "for fallback pass (set LIVE_EVAL_ALLOW_MISSING_FALLBACK=1 to opt out explicitly)."
         )
 
-    max_cases = max(
-        1,
-        min(LIVE_EVAL_MAX_CASES_LIMIT, int(os.getenv("LIVE_EVAL_MAX_CASES", "18"))),
-    )
-    max_cost_usd = Decimal(os.getenv("LIVE_EVAL_MAX_COST_USD", "0.50"))
+    try:
+        max_cases = resolve_live_eval_max_cases(
+            os.getenv("LIVE_EVAL_MAX_CASES"),
+            allow_subset=allow_subset,
+        )
+        max_cost_usd = resolve_live_eval_max_cost_usd(os.getenv("LIVE_EVAL_MAX_COST_USD"))
+    except ValueError as exc:
+        pytest.fail(f"Live eval gate failed: {exc}")
+
     report_dir = Path(os.getenv("LIVE_EVAL_REPORT_DIR", "artifacts/live-evals"))
 
     report = await run_live_eval_suite(
