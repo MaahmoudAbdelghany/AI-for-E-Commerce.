@@ -1,0 +1,107 @@
+================================================================================
+Stage 2 — Final L2 Offline Gates & Cross-Family Sign-Off Evidence Log
+================================================================================
+Timestamp (UTC): 2026-12-22 .. 2026-12-23
+Workspace:       d:\AI Projects\ai_for_e_commerce
+Branch:          launch-fix/v0.1.0-rc3
+Base SHA:        a4fb906 (post-Stage 1C baseline)
+HEAD SHA:        f8d3ce4
+Commit Range:    a4fb906..f8d3ce4 (32 commits; 165 files changed, +27,596 / -3,476)
+OS / Shell:      Windows (win32) / Windows PowerShell 5.1
+Profile Source:  spec/sdd-profile.md (Risk tier: Standard; Deferral cap: 10)
+Deferrals File:  spec/deferrals.md (3/10 active: F-25, F-83-SSE, F-84)
+Live API Calls:  NONE ($0.00 Stage 2 spend; cumulative wallet $0.010210 / $2.00)
+                 (@pytest.mark.live deselected by default via -m "not live")
+
+--------------------------------------------------------------------------------
+SUMMARY TABLE (14 Required Stage 2 Offline L2 Gates on HEAD f8d3ce4 — 14/14 PASS)
+--------------------------------------------------------------------------------
+| #  | Gate Command | Exit | Wall (s) | Reported Metric / Count | Verdict |
+|----|--------------|------|----------|-------------------------|---------|
+| 1  | uv lock --directory backend --check | 0 | 0.23 | Resolved 99 packages in 2ms | PASS |
+| 2  | uv run --directory backend --no-sync ruff check . | 0 | 0.14 | All checks passed! | PASS |
+| 3  | uv run --directory backend --no-sync ruff format --check . | 0 | 0.13 | 126 files already formatted | PASS |
+| 4  | uv run --directory backend --no-sync mypy src | 0 | 5.40 | Success: no issues found in 72 source files | PASS |
+| 5  | uv run --directory backend --no-sync pytest -q | 0 | 26.66 | 450 passed, 2 deselected in 26.66s (0 warnings; +82 tests over Stage 1A 368; INV-07 < 30s PASS on real workspace with .env) | PASS |
+| 6  | uv run --directory backend --no-sync pytest tests/evals -v | 0 | 1.03 | 3 passed, 1 deselected in 1.03s (54 golden scenarios) | PASS |
+| 7  | npm.cmd --prefix frontend audit --omit=dev | 0 | 1.63 | found 0 vulnerabilities | PASS |
+| 8  | npm.cmd --prefix frontend run lint | 0 | 18.12 | 0 errors, 0 warnings | PASS |
+| 9  | npm.cmd --prefix frontend run typecheck | 0 | 4.80 | tsc --noEmit PASS | PASS |
+| 10 | npm.cmd --prefix frontend test | 0 | 17.31 | 9 files, 67 passed (+11 tests over Stage 1A 56) | PASS |
+| 11 | npm.cmd --prefix frontend run build | 0 | 37.21 | Next.js 15.5.29 build PASS; frontend\.next\standalone\server.js exists (True) | PASS |
+| 12 | docker compose config --quiet | 0 | 0.36 | Valid Compose configuration | PASS |
+| 13 | uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py | 0 | 0.36 | Baseline 223,028B, Current 113,971B, Reduction 48.9% -> Skills PASS | PASS |
+| 14 | uv run --directory backend --no-sync python ../.agents/skills/sdd-conventions/scripts/check_skills_consistency.py --deferrals ../spec/deferrals.md --cap 10 | 0 | 0.21 | Deferrals PASS (3/10 active: F-25, F-83-SSE, F-84) | PASS |
+
+--------------------------------------------------------------------------------
+INV-07 & TEST COVERAGE DELTA (Stage 1A 9533820 -> Stage 2 f8d3ce4)
+--------------------------------------------------------------------------------
+- Backend offline pytest:   368 passed (28.58s warm, 1 warning) -> 450 passed (26.66s, 0 warnings)
+  * Net coverage delta:     +82 backend tests; LangGraph 1.3.6 eliminated legacy warning
+  * Timing delta:           -1.92s faster despite +82 tests (INV-07 < 30s PASS on real workspace with .env)
+- Backend golden evals:     39 scenarios (1 passed) -> 54 scenarios (3 passed, 1 deselected in 1.03s)
+- Frontend Vitest suite:    56 passed (9 files) -> 67 passed (9 files, 17.31s; +11 tests)
+- Production SCA gates:     frontend npm audit --omit=dev = 0 vulns; backend langgraph 1.3.6 /
+                            langgraph-checkpoint 4.4.2 / langgraph-sdk 0.4.17 clear 5/5 patchable CVEs
+                            (F-15 unpatched transitive orjson==3.13.0 verified 0 runtime calls via
+                            test_dependency_fitness.py + time-boxed Closed-Beta [A!] exception to 2027-01-31;
+                            meteorjson==3.13.0 provenance & 0-call fitness guard recorded in F-16.md)
+
+--------------------------------------------------------------------------------
+CROSS-FAMILY INDEPENDENT REVIEW & ARCHITECTURE DIFF (INV-01..INV-09 PASS)
+--------------------------------------------------------------------------------
+- Reviewers:
+  * Claude Opus 5.5 Medium (board #8..#61): Stage 2 baseline cross-family audit (#8), Wave 1A
+    resilience/evals/ranking reviews (#19, #21, #23), Wave 1B serper/guardrails/config/routes/integration
+    reviews (#30, #33, #40), Wave 2 frontend/deps/telemetry-evals reviews (#45, #48, #50, #58), and
+    Wave 3 CI/docs/deferrals & AWS CFN/Docker reviews (#56, #58, #61).
+  * Switched on 5-hour third-party HTTP 429 quota limit to Gemini Carbon High (board #64..#74):
+    final Wave 2 backend security/quota/Redis review & Wave 3 AWS CFN signing-key isolation re-review
+    (#65), final Stage 2 integration review catching F-51 cold lazy-init recovery timeout (#69),
+    full Stage 2 Architecture Diff sign-off (#71), and F-64 .env lock-TTL auto-scale approval (#74).
+- Architecture Diff Sign-Off (a4fb906..f8d3ce4, 32 commits, 165 files):
+  * INV-01 (Secrets & Redaction):      PASS (0 real secrets; isolated BetaAccessSigningSecretArn vs SessionSigningSecretArn + CFN Rules)
+  * INV-02 (Hexagonal Ports/Adapters): PASS (0 vendor/adapter imports in domain/agent; 12/12 AST tests + orjson/meteorjson/langgraph_sdk guards)
+  * INV-03 (Deterministic Ranking):    PASS (bundled-accessory preservation & regional accessory filters deterministic in domain/ranking.py)
+  * INV-04 (<= 2 LLM Calls & <=$0.002):PASS (Groq gpt-oss-20b 0.85s -> Gemini 2.5 Flash-Lite 0.75s, num=10 $0.0010, F-103 manifest fitness test, F-104 disconnect metering)
+  * INV-05 & INV-09 (Grounding/PII):   PASS (/search PII+OOS guard pre-quota/cache, currency-gated Amazon/Noon & ibp=oshop allowlist, F-13 title & F-100 image CDN guards, F-85 HMAC IP/session keys + IPv6 /64)
+  * INV-06 (Sanctioned Acquisition):   PASS (0 scraping/headless-browser packages)
+  * INV-07 (Offline < 30s Suite):      PASS (450 passed in 26.66s; conftest shim guards + @pytest.mark.no_graph_proxy real langgraph 1.3.6 canary)
+  * INV-08 (Graceful Degradation):     PASS (/livez vs non-crash-loop /readyz, lease-scoped CBs, non-tripping bad JSON failover, isolated single-flight budget & finally lock release, Redis runtime memory fallback, async Langfuse, UI degraded banners)
+  * Sensitive Areas (sdd-profile.md):  PASS (all 6 Sensitive Areas + spec/deferrals.md audited against human approvals A1-A4)
+
+--------------------------------------------------------------------------------
+EXACT STAGE 2 COMMIT LOG (a4fb906..f8d3ce4 — 32 COMMITS, OLDEST TO NEWEST)
+--------------------------------------------------------------------------------
+ 1. 36a472c docs(launch-review): add Stage 2 5-lens audit reports and Tier-2 [A!] decision cards
+ 2. 0f79029 fix(ranking): fix bundled-accessory false positives and regional accessory leaks (F-33)
+ 3. 78605e3 fix(evals): fix billable-credit cost gate, provider-agnostic passes, full offer grounding, and INV-07 headroom (F-47, F-101, F-102)
+ 4. 1ba998e fix(resilience): fix circuit-breaker races, JSON failover, and PG pool resilience (F-51, F-52)
+ 5. e11192f fix(catalog): fix single-flight budget/lock release and L1 cache read locking (F-53, F-54, F-64)
+ 6. c29700a fix(resilience): meter abandoned single-flight spend, unify intent schema, and keep bad JSON non-tripping
+ 7. 2041d9e fix(config): set Groq-primary/Flash-Lite routing, 3s timeout budget, num=10, and explicit prod mode validators (F-45, F-57, F-64, F-68, F-92, F-97, F-103)
+ 8. c994054 fix(api): guard /api/v1/search PII/OOS/deadline, split /livez and /readyz, and harden FastAPI boundary (F-03, F-22, F-44, F-53, F-56, F-75, F-82)
+ 9. d372bbc fix(catalog): fix Serper num=10, recall, currency/rating parsing, image/title sanitization, and breaker leases (F-13, F-30, F-57, F-95, F-100)
+10. 10306cc fix(catalog): fix L1 mode isolation, seed hashing, retry backoff, and warm_cache credit/sale-day controls (F-32, F-59, F-61)
+11. 33f3f43 fix(guardrails): harden regional PII/IBAN, dialect injections, clarify/template safety, and Never-Say rules (F-12, F-13, F-14, F-23, F-31)
+12. 5d2c554 fix(agent): fix Tier-0 negation/budget, rule fallback, cross-currency merge, and L2 cache isolation (F-32, F-34, F-36, F-37, F-43, F-48)
+13. c034d91 test(wave1b): sync stale default expectations for Groq-primary routing, F-68 prod modes, and app_release
+14. 5d3cb3c fix(agent): resolve inner catalog source_mode before cache wrapper for L2 hits and fix singleflight test race (F-32)
+15. 0707a9a fix(frontend-deps): pin patched postcss override and resolve dev advisories (F-17, F-29)
+16. 43569e4 fix(frontend-proxy): harden XFF parsing, CSP/HSTS headers, beta invite gate, static /api/health, and SSE retry safety (F-07, F-10, F-21, F-55, F-75, F-82, F-98)
+17. 84edc17 fix(frontend-ui): add bilingual §5A legal/beta disclosures, localStorage TTL/clear-all, Direct Search feedback, and degraded banners (F-36, F-61, F-85, F-86, F-87, F-88, F-89, F-98)
+18. 86ffcfd fix(frontend-proxy): enforce server-side beta cookie expiry, keyed fingerprint, invite entropy, and per-IP unlock throttle (F-98, F-85)
+19. 2e88cdd fix(observability): make Langfuse async off hot path and emit full stage/reasoning/tier/breaker telemetry (F-46, F-49, F-63, F-67, F-73, F-77, F-78, F-79, F-80, F-81, F-83)
+20. 08fc0c2 fix(evals): expand stratified golden evals/seeds, fix Locust closed-beta harness, and reclaim INV-07 pytest headroom (F-40, F-41, F-60)
+21. 32f4c96 fix(ci): harden ci.yml, add ECR release workflow, SCA checks, live-evals num=10/alerting, and .gitignore secrets (F-28, F-29, F-57, F-69, F-74, F-103)
+22. a9615e5 docs(ops): update RUNBOOK, README, CHANGELOG, .env.example, specs, and approved deferral register (F-18, F-42, F-45, F-69, F-70, F-71, F-72, F-73, F-81, F-83, F-90, F-91)
+23. e11853c fix(ci-docs): scope release OIDC to release environment and remove F-58 from deferrals (CONV §6, F-69)
+24. 43aef6f fix(security): hash IP/session quota keys with HMAC + IPv6 /64, add backend beta gate, dual-key tokens, and feedback/SSE safety (F-20, F-21, F-24, F-61, F-85, F-89, F-98, F-99, F-104)
+25. f52caf6 fix(redis): add Redis circuit breakers, runtime memory cache fallback, shared pool, separate feedback store, and O(1) quota prune (F-50, F-56, F-64, F-73)
+26. 5bb4e30 fix(deps): upgrade langgraph to 1.x, add orjson/graph fitness canaries, and guard conftest shims (F-15, F-16)
+27. 713413c fix(infra): add bootstrap ECR stack, fix App Runner VPC/WAF/secrets, explicit prod modes, routing pinning, and ECS/Docker hardening (F-02, F-19, F-24, F-26, F-27, F-32, F-56, F-57, F-65, F-68, F-70, F-71, F-75, F-76, F-81, F-82, F-83, F-98, F-103)
+28. 121490b fix(observability-cfn): fix env/log-group alignment, 5xx/SSE/breaker/tier/cache-split alarms, dashboard math, and manifest fitness tests (F-62, F-63, F-66, F-67, F-73, F-77, F-78, F-80, F-81, F-103)
+29. 1b8bc39 fix(infra): isolate frontend BetaAccessSigningSecretArn from backend SessionSigningSecretArn and add CFN beta Rules assertions (F-98, F-02)
+30. 198d679 fix(integration): wire Stage 2 telemetry kwargs, direct search log, meteorjson guard, and cross-wave test sync (F-24, F-46, F-80)
+31. 353184c fix(session): budget cold lazy-init recovery with init timeout while keeping steady-state 0.25s cap (F-51)
+32. f8d3ce4 fix(config): auto-scale default distributed_lock_ttl_ms when serper_timeout_seconds is raised
