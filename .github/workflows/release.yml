@@ -1,0 +1,245 @@
+name: Release Container Images to AWS ECR
+
+"on":
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        description: "Target AWS ECR region (defaults to vars.AWS_REGION or me-central-1)"
+        required: false
+        default: ""
+        type: string
+      project_name:
+        description: "Shared bootstrap ECR repository prefix (commerce-ai -> commerce-ai-backend / commerce-ai-frontend)"
+        required: false
+        default: "commerce-ai"
+        type: string
+      release_tag:
+        description: "Optional immutable semver tag in addition to commit SHA (never 'latest')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-ecr-images:
+    name: Build & Publish Immutable linux/amd64 Images to Shared ECR
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate release configuration and immutable tags
+        id: cfg
+        shell: bash
+        env:
+          INPUT_REGION: ${{ inputs.aws_region }}
+          VAR_REGION: ${{ vars.AWS_REGION }}
+          INPUT_PROJECT: ${{ inputs.project_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          ROLE_ARN_VALUE: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN || vars.AWS_ECR_PUSH_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          aws_region="${INPUT_REGION:-${VAR_REGION:-me-central-1}}"
+          project_name="${INPUT_PROJECT:-commerce-ai}"
+          role_arn="${ROLE_ARN_VALUE:-}"
+
+          if [ -z "${role_arn}" ]; then
+            echo "::error::Missing AWS_ECR_PUSH_ROLE_ARN secret or repository variable (GitHub OIDC IAM role ARN)."
+            exit 1
+          fi
+          if ! [[ "${role_arn}" =~ ^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@/_-]+$ ]]; then
+            echo "::error::Invalid AWS_ECR_PUSH_ROLE_ARN format."
+            exit 1
+          fi
+          if ! [[ "${aws_region}" =~ ^[a-z]{2}-[a-z-]+-[0-9]$ ]]; then
+            echo "::error::Invalid AWS region: ${aws_region}"
+            exit 1
+          fi
+          if ! [[ "${project_name}" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Invalid project_name: ${project_name}"
+            exit 1
+          fi
+
+          release_tag=""
+          if [ "${REF_TYPE}" = "tag" ]; then
+            release_tag="${REF_NAME}"
+          elif [ -n "${INPUT_RELEASE_TAG}" ]; then
+            release_tag="${INPUT_RELEASE_TAG}"
+          fi
+
+          if [ -n "${release_tag}" ]; then
+            lower_tag="$(echo "${release_tag}" | tr '[:upper:]' '[:lower:]')"
+            if [ "${lower_tag}" = "latest" ] || ! [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::release_tag must be an immutable semver tag (e.g. v0.1.0-rc3) and never 'latest'."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "aws_region=${aws_region}"
+            echo "project_name=${project_name}"
+            echo "sha_tag=${GITHUB_SHA}"
+            echo "release_tag=${release_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN || vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ steps.cfg.outputs.aws_region }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
+
+      - name: Compute immutable ECR image tags
+        id: tags
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project_name }}
+          SHA_TAG: ${{ steps.cfg.outputs.sha_tag }}
+          RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          be_repo="${ECR_REGISTRY}/${PROJECT_NAME}-backend"
+          fe_repo="${ECR_REGISTRY}/${PROJECT_NAME}-frontend"
+
+          be_tags="${be_repo}:${SHA_TAG}"
+          fe_tags="${fe_repo}:${SHA_TAG}"
+          if [ -n "${RELEASE_TAG}" ]; then
+            be_tags="${be_tags}"$'\n'"${be_repo}:${RELEASE_TAG}"
+            fe_tags="${fe_tags}"$'\n'"${fe_repo}:${RELEASE_TAG}"
+          fi
+
+          {
+            echo "backend_repo=${be_repo}"
+            echo "frontend_repo=${fe_repo}"
+            echo "backend_tags<<EOF"
+            echo "${be_tags}"
+            echo "EOF"
+            echo "frontend_tags<<EOF"
+            echo "${fe_tags}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build and push backend image (linux/amd64)
+        id: build-backend
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: infra/docker/backend.Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.backend_tags }}
+          cache-from: type=gha,scope=commerce-ai-backend
+          cache-to: type=gha,mode=max,scope=commerce-ai-backend
+
+      - name: Build and push frontend image (linux/amd64)
+        id: build-frontend
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: infra/docker/frontend.Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.frontend_tags }}
+          cache-from: type=gha,scope=commerce-ai-frontend
+          cache-to: type=gha,mode=max,scope=commerce-ai-frontend
+
+      - name: Record immutable @sha256 image digests for staging-to-production promotion
+        shell: bash
+        env:
+          AWS_REGION: ${{ steps.cfg.outputs.aws_region }}
+          BACKEND_REPO: ${{ steps.tags.outputs.backend_repo }}
+          FRONTEND_REPO: ${{ steps.tags.outputs.frontend_repo }}
+          BACKEND_DIGEST: ${{ steps.build-backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ steps.build-frontend.outputs.digest }}
+          SHA_TAG: ${{ steps.cfg.outputs.sha_tag }}
+          RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          for digest in "${BACKEND_DIGEST}" "${FRONTEND_DIGEST}"; do
+            if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Expected immutable sha256 digest, got: ${digest}"
+              exit 1
+            fi
+          done
+
+          backend_uri="${BACKEND_REPO}@${BACKEND_DIGEST}"
+          frontend_uri="${FRONTEND_REPO}@${FRONTEND_DIGEST}"
+
+          mkdir -p artifacts/release
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = {
+              "git_sha": os.environ["SHA_TAG"],
+              "release_tag": os.environ["RELEASE_TAG"] or None,
+              "aws_region": os.environ["AWS_REGION"],
+              "backend_image_uri": f"{os.environ['BACKEND_REPO']}@{os.environ['BACKEND_DIGEST']}",
+              "frontend_image_uri": f"{os.environ['FRONTEND_REPO']}@{os.environ['FRONTEND_DIGEST']}",
+              "backend_digest": os.environ["BACKEND_DIGEST"],
+              "frontend_digest": os.environ["FRONTEND_DIGEST"],
+          }
+          Path("artifacts/release/image-digests.json").write_text(
+              json.dumps(payload, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          Path("artifacts/release/image-digests.txt").write_text(
+              f"BackendImageUri={payload['backend_image_uri']}\n"
+              f"FrontendImageUri={payload['frontend_image_uri']}\n",
+              encoding="utf-8",
+          )
+          PY
+
+          {
+            echo "### Published Immutable ECR Image Digests (Build-Once Promotion)"
+            echo ""
+            echo "- **AWS Region**: \`${AWS_REGION}\`"
+            echo "- **Commit SHA**: \`${SHA_TAG}\`"
+            if [ -n "${RELEASE_TAG}" ]; then
+              echo "- **Release Tag**: \`${RELEASE_TAG}\`"
+            fi
+            echo ""
+            echo "| Component | Immutable Digest URI |"
+            echo "|:---|:---|"
+            echo "| Backend | \`${backend_uri}\` |"
+            echo "| Frontend | \`${frontend_uri}\` |"
+            echo ""
+            echo "Promote these exact \`@sha256:\` URIs across staging and production CloudFormation deploys (never mutable tags)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload immutable image digests artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ecr-release-digests
+          path: |
+            artifacts/release/image-digests.json
+            artifacts/release/image-digests.txt
+          retention-days: 90

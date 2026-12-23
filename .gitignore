@@ -2,6 +2,15 @@
 .env
 .env.*
 !.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Private keys, certificates & local cloud credentials (F-29 / INV-01)
+*.pem
+*.key
+*.p12
+*.pfx
+.aws/
 
 # Python
 __pycache__/

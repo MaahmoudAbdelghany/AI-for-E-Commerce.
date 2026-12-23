@@ -16,7 +16,7 @@ name: Weekly Live Eval Gate
         default: "0.50"
         type: string
       allow_missing_fallback:
-        description: "Explicit manual opt-in to run Gemini-only when GROQ_API_KEY is unavailable"
+        description: "Explicit manual opt-in to run primary-only when secondary provider key is unavailable"
         required: false
         default: false
         type: boolean
@@ -35,7 +35,7 @@ concurrency:
 
 jobs:
   weekly-live-evals:
-    name: Sequential Gemini & Groq Live Eval Gate
+    name: Sequential Groq & Gemini Live Eval Gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -119,6 +119,12 @@ jobs:
           LLM_MODE: live
           CATALOG_MODE: serper
           EXPLAIN_MODE: template
+          LLM_PRIMARY_MODEL: "groq/openai/gpt-oss-20b"
+          LLM_FALLBACK_MODEL: "gemini/gemini-2.5-flash-lite"
+          LLM_TIMEOUT_SECONDS: "0.85"
+          LLM_FALLBACK_TIMEOUT_SECONDS: "0.75"
+          SERPER_TIMEOUT_SECONDS: "2.2"
+          SERPER_NUM_RESULTS: "10"
           SERPER_COST_PER_CALL_USD: "0.0010"
           OBSERVABILITY_MODE: noop
           LOG_JSON: "true"
@@ -241,3 +247,75 @@ jobs:
             backend/artifacts/live-evals/live-eval-report.md
           if-no-files-found: ignore
           retention-days: 30
+
+  notify-scheduled-failure:
+    name: Notify Scheduled Live Eval Failure
+    needs: weekly-live-evals
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update labeled GitHub Issue for scheduled failure
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const labelName = 'live-eval-failure';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = 'Weekly Live Eval Gate failed (scheduled Monday run)';
+            const body = [
+              'The scheduled Monday **Weekly Live Eval Gate** failed.',
+              '',
+              `- **Workflow run**: ${runUrl}`,
+              `- **Ref**: \`${context.ref}\``,
+              `- **Commit**: \`${context.sha}\``,
+              '',
+              'Inspect the workflow step summary and uploaded `weekly-live-eval-report` artifact for provider pass rates, grounding/safety checks, latency, or missing secret errors.',
+            ].join('\n');
+
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+              });
+            } catch (err) {
+              if (err && err.status === 404) {
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: labelName,
+                  color: 'd93f0b',
+                  description: 'Scheduled weekly live evaluation gate failure',
+                });
+              } else {
+                throw err;
+              }
+            }
+
+            const openIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: labelName,
+              per_page: 10,
+            });
+
+            if (openIssues.data.length > 0) {
+              const existing = openIssues.data[0];
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: [labelName],
+              });
+            }
