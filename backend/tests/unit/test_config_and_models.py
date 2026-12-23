@@ -1878,6 +1878,12 @@ def test_w1b_f68_f45_f64_f24_f98_f63_settings_validators_and_redaction(
     with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
         AppSettings(
             _env_file=None,
+            serper_timeout_seconds=2.2,
+            distributed_lock_ttl_ms=2000,
+        )
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(
+            _env_file=None,
             serper_timeout_seconds=4.0,
             distributed_lock_ttl_ms=3500,
         )
@@ -2004,3 +2010,60 @@ async def test_f01_create_app_single_instantiation_in_lifespan_and_non_lifespan_
     p1._indexed[CountryCode.EG][0].tokens.add("mutated_token_only_p1")
     assert p2._datasets[CountryCode.EG].items[0].offer.title == orig_title
     assert "mutated_token_only_p1" not in p2._indexed[CountryCode.EG][0].tokens
+
+
+def test_f64_distributed_lock_ttl_autoscale_and_explicit_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-64 — Auto-scale default distributed_lock_ttl_ms when unset; reject explicit under-TTL."""
+    monkeypatch.delenv("SERPER_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("DISTRIBUTED_LOCK_TTL_MS", raising=False)
+
+    # 1. Unset distributed_lock_ttl_ms auto-scales safely above raised serper_timeout_seconds.
+    scaled = AppSettings(_env_file=None, serper_timeout_seconds=4.0)
+    assert 4000 <= scaled.distributed_lock_ttl_ms <= 10000
+    assert scaled.distributed_lock_ttl_ms == 5000
+    assert scaled.safe_summary()["distributed_lock_ttl_ms"] == 5000
+
+    # 2. Auto-scaling respects the upper le=10000 bound cleanly.
+    clamped_near_max = AppSettings(_env_file=None, serper_timeout_seconds=9.5)
+    assert clamped_near_max.distributed_lock_ttl_ms == 10000
+    clamped_at_max = AppSettings(_env_file=None, serper_timeout_seconds=10.0)
+    assert clamped_at_max.distributed_lock_ttl_ms == 10000
+
+    # 3. Timeout exceeding the max lock TTL bound still fails F-64 loudly.
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(_env_file=None, serper_timeout_seconds=10.5)
+
+    # 4. Explicit unsafe distributed_lock_ttl_ms kwargs still raise ValidationError.
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(_env_file=None, serper_timeout_seconds=4.0, distributed_lock_ttl_ms=3500)
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(_env_file=None, serper_timeout_seconds=2.2, distributed_lock_ttl_ms=2000)
+
+    # 5. Real developer .env / env-var workflow: SERPER_TIMEOUT_SECONDS raised without lock TTL.
+    dev_env = tmp_path / ".env"
+    dev_env.write_text("SERPER_TIMEOUT_SECONDS=4.0\n", encoding="utf-8")
+    from_env_file = AppSettings(_env_file=dev_env)
+    assert from_env_file.serper_timeout_seconds == 4.0
+    assert 4000 <= from_env_file.distributed_lock_ttl_ms <= 10000
+    assert from_env_file.distributed_lock_ttl_ms == 5000
+
+    # Explicit DISTRIBUTED_LOCK_TTL_MS in .env (even matching the default 3500) is still rejected.
+    unsafe_env = tmp_path / ".env.unsafe"
+    unsafe_env.write_text(
+        "SERPER_TIMEOUT_SECONDS=4.0\nDISTRIBUTED_LOCK_TTL_MS=3500\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(_env_file=unsafe_env)
+
+    # Same via process environment variables.
+    monkeypatch.setenv("SERPER_TIMEOUT_SECONDS", "4.0")
+    from_proc_env = AppSettings(_env_file=None)
+    assert from_proc_env.distributed_lock_ttl_ms == 5000
+
+    monkeypatch.setenv("DISTRIBUTED_LOCK_TTL_MS", "3500")
+    with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
+        AppSettings(_env_file=None)

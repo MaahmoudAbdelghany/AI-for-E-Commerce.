@@ -83,6 +83,7 @@ API_KEY_PREFIX_RE = re.compile(
 _CATALOG_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 MIN_EXACT_SECRET_LENGTH = 8
 _MIN_REDIS_USER_TOKEN_LENGTH = 16
+_DISTRIBUTED_LOCK_TTL_MAX_MS = 10000
 _ENV_SECRET_KEYS = (
     "SERPER_API_KEY",
     "GEMINI_API_KEY",
@@ -477,7 +478,7 @@ class AppSettings(BaseSettings):
     feedback_binding_ttl_seconds: int = Field(default=86400, gt=0)
     feedback_key_prefix: str = "commerce_ai:feedback"
     distributed_lock_enabled: bool = True
-    distributed_lock_ttl_ms: int = Field(default=3500, ge=500, le=10000)
+    distributed_lock_ttl_ms: int = Field(default=3500, ge=500, le=_DISTRIBUTED_LOCK_TTL_MAX_MS)
     distributed_lock_poll_interval_ms: int = Field(default=50, ge=10, le=500)
     distributed_lock_operation_timeout_seconds: float = Field(
         default=0.25, gt=0.0, le=1.0, allow_inf_nan=False
@@ -651,6 +652,14 @@ class AppSettings(BaseSettings):
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> Self:
         min_lock_ttl_ms = int(self.serper_timeout_seconds * 1000)
+        if (
+            self.distributed_lock_ttl_ms < min_lock_ttl_ms
+            and "distributed_lock_ttl_ms" not in self.model_fields_set
+        ):
+            self.distributed_lock_ttl_ms = min(
+                _DISTRIBUTED_LOCK_TTL_MAX_MS,
+                max(min_lock_ttl_ms, min_lock_ttl_ms + 1000),
+            )
         if self.distributed_lock_ttl_ms < min_lock_ttl_ms:
             raise ValueError(
                 "distributed_lock_ttl_ms must be >= int(serper_timeout_seconds * 1000) "
