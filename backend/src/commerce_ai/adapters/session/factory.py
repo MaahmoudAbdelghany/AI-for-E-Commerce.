@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 SessionBackendName = Literal["sqlite", "postgresql", "memory"]
 _T = TypeVar("_T")
+_LAZY_INIT_BUDGET_CAP_SECONDS = 0.75
 
 
 def _detect_backend_name(database_url: str) -> SessionBackendName | None:
@@ -180,10 +181,6 @@ class ResilientSessionRepository:
         on_data_error_log: str | None = None,
     ) -> tuple[bool, _T | None]:
         """Execute a bounded primary operation; return (handled_by_primary, value)."""
-        timeout_seconds = self._resolve_timeout(self._operation_timeout_seconds)
-        if timeout_seconds is None:
-            return False, None
-
         can_try, is_probe = self._try_acquire_primary_slot()
         if not can_try or self._primary is None:
             return False, None
@@ -197,6 +194,19 @@ class ResilientSessionRepository:
             return await call_fn(primary)
 
         try:
+            if self._needs_primary_init:
+                init_cap = (
+                    self._init_timeout_seconds
+                    if get_current_deadline_budget() is None
+                    else min(self._init_timeout_seconds, _LAZY_INIT_BUDGET_CAP_SECONDS)
+                )
+                timeout_seconds = self._resolve_timeout(init_cap)
+            else:
+                timeout_seconds = self._resolve_timeout(self._operation_timeout_seconds)
+
+            if timeout_seconds is None:
+                return False, None
+
             value = await asyncio.wait_for(_run_with_lazy_init(), timeout=timeout_seconds)
             self._mark_recovered()
             return True, value

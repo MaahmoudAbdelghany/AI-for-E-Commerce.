@@ -852,3 +852,110 @@ async def test_f51_pg_pool_sizing_deadline_bound_single_probe_structured_log_and
         assert delete_statements == 1
     finally:
         await delete_repo.close()
+
+
+async def test_f51_lazy_init_recovery_uses_init_timeout_while_steady_state_enforces_op_timeout(
+    tmp_path: Path,
+) -> None:
+    """F-51 — Cold lazy-init recovery uses init timeout; steady-state enforces op timeout."""
+    from commerce_ai.domain.resilience import (
+        DeadlineBudget,
+        bind_deadline_budget,
+        reset_deadline_budget,
+    )
+
+    clock = _FakeClock(initial=5000.0)
+    primary = SQLAlchemySessionRepository(
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'lazy_init_budget.db').as_posix()}"
+    )
+    fallback = InMemorySessionStore()
+    await fallback.save_session(_make_session_state("s-cold"))
+
+    orig_init = primary.initialize
+    orig_get = primary.get_session
+    init_calls = 0
+
+    async def _boot_fail_then_slow_init() -> None:
+        nonlocal init_calls
+        init_calls += 1
+        if init_calls == 1:
+            raise SessionStoreError("transient boot outage")
+        await asyncio.sleep(0.08)  # > operation_timeout (0.05s), < init_timeout (0.50s)
+        await orig_init()
+
+    primary.initialize = _boot_fail_then_slow_init  # type: ignore[method-assign]
+
+    repo = ResilientSessionRepository(
+        primary=primary,
+        fallback=fallback,
+        primary_backend="sqlite",
+        recovery_cooldown_seconds=30.0,
+        operation_timeout_seconds=0.05,
+        init_timeout_seconds=0.50,
+        clock=clock,
+    )
+
+    try:
+        # 1. Boot init fails -> degraded with _needs_primary_init=True.
+        await repo.initialize()
+        assert repo.is_degraded is True
+        assert repo._needs_primary_init is True
+        assert init_calls == 1
+
+        # 2. Past cooldown with an exhausted DeadlineBudget: skips cleanly & releases probe flag.
+        clock.advance(31.0)
+        exhausted = DeadlineBudget(0.1, clock=clock)
+        clock.advance(0.2)
+        tok_ex = bind_deadline_budget(exhausted)
+        try:
+            fb_state = await repo.get_session("s-cold")
+        finally:
+            reset_deadline_budget(tok_ex)
+        assert fb_state is not None
+        assert repo.is_degraded is True
+        assert repo._needs_primary_init is True
+        assert repo._probe_in_flight is False
+        assert init_calls == 1
+
+        # 3. Past cooldown with a tight DeadlineBudget (0.02s): clamps lazy-init, degrades
+        #    cleanly, preserves _needs_primary_init=True, and releases _probe_in_flight.
+        tight_budget = DeadlineBudget(0.02)
+        tok_tight = bind_deadline_budget(tight_budget)
+        try:
+            tight_fb = await repo.get_session("s-cold")
+        finally:
+            reset_deadline_budget(tok_tight)
+        assert tight_fb is not None
+        assert init_calls == 2
+        assert repo.is_degraded is True
+        assert repo._needs_primary_init is True
+        assert repo._probe_in_flight is False
+
+        # 4. After cooldown with ample DeadlineBudget: lazy-init recovery gets min(init, 0.75s)
+        #    and succeeds even though initialize() takes 0.08s > operation_timeout_seconds (0.05s).
+        clock.advance(31.0)
+        req_budget = DeadlineBudget(2.0)
+        tok_req = bind_deadline_budget(req_budget)
+        try:
+            recovered = await repo.get_session("s-cold")
+        finally:
+            reset_deadline_budget(tok_req)
+        assert recovered is not None
+        assert init_calls == 3
+        assert repo.is_degraded is False
+        assert repo._needs_primary_init is False
+        assert repo._probe_in_flight is False
+        assert repo.backend_name == "sqlite"
+
+        # 5. Steady-state after _needs_primary_init=False still enforces operation_timeout (0.05s).
+        async def _slow_steady_get(session_id: str) -> SessionState | None:
+            await asyncio.sleep(0.09)
+            return await orig_get(session_id)
+
+        primary.get_session = _slow_steady_get  # type: ignore[method-assign]
+        steady_fb = await repo.get_session("s-cold")
+        assert steady_fb is not None
+        assert repo.is_degraded is True
+        assert repo.backend_name == "memory"
+    finally:
+        await repo.close()
