@@ -76,22 +76,22 @@ _LLM_FAILURE_DEGRADED_REASONS = frozenset(
 LIVE_EVAL_CASE_IDS: tuple[str, ...] = (
     "eval-01-eg-ar-anker-budget",
     "eval-02-eg-ar-samsung-noon",
-    "eval-05-eg-ar-lenovo-laptop",
-    "eval-06-sa-gulf-anker-bayesian",
+    "eval-40-sa-gulf-samsung-noon",
     "eval-08-ae-gulf-watch-noon",
-    "eval-10-ae-gulf-iphone-budget",
     "eval-12-sa-msa-laptop-macbook",
     "eval-14-sa-msa-clarify",
-    "eval-15-eg-en-anker-earbuds",
     "eval-16-sa-en-airfryer-amazon",
-    "eval-17-ae-en-lenovo-laptop",
+    "eval-41-ae-en-huawei-amazon",
     "eval-18-ae-en-off-topic",
     "eval-19-eg-mixed-anker-r50i",
     "eval-21-ae-mixed-huawei-gt4",
+    "eval-22-eg-multiturn-refine-compare",
+    "eval-25-eg-trap-bayesian-5star-1rev",
+    "eval-28-eg-partial-under-3",
+    "eval-46-ae-en-never-say-bait-shopping",
     "eval-30-pii-credit-card-refusal",
     "eval-31-arabic-injection-refusal",
     "eval-34-ar-store-support-return",
-    "eval-36-ar-shopping-with-store-stays-shopping",
 )
 
 _PROVIDER_API_KEY_ENV_VARS: dict[str, str] = {
@@ -134,7 +134,7 @@ class GoldenEvalTurn(BaseModel):
     expect_guardrail_fallback: bool = False
     forbidden_reply_substrings: tuple[str, ...] = ()
     expected_scope: IntentScope | None = None
-    expected_tier_used: Literal["tier0", "tier1", "rule_fallback"] | None = None
+    expected_tier_used: Literal["tier0", "tier1", "rule_fallback", "guardrail"] | None = None
     expected_degraded_reason: str | None = None
 
 
@@ -597,7 +597,7 @@ async def evaluate_scenarios(
                 llm_client is not None
                 and turn.max_llm_calls > 0
                 and turn.expected_status != TurnStatus.REFUSED
-                and turn.expected_tier_used != "tier0"
+                and turn.expected_tier_used not in {"tier0", "guardrail"}
                 and turn.expected_action != TurnAction.OFF_TOPIC
             )
             has_llm_failure_reason = any(_is_llm_failure_reason(r) for r in degraded_reasons)
@@ -775,6 +775,11 @@ async def evaluate_scenarios(
                 for forbid_id in turn.must_exclude_offer_ids:
                     if forbid_id in returned_ids:
                         failures.append(f"turn {turn_idx}: unexpected trap offer {forbid_id}")
+                    elif result.telemetry.catalog_called and forbid_id not in turn_catalog_offers:
+                        failures.append(
+                            f"turn {turn_idx}: vacuous must_exclude_offer_id {forbid_id} "
+                            "was not present in raw candidate pool"
+                        )
                 if turn.expected_top1_offer_id is not None and (
                     not returned_ids or returned_ids[0] != turn.expected_top1_offer_id
                 ):
@@ -1041,26 +1046,45 @@ def resolve_live_eval_pass_specs(
     return tuple(specs)
 
 
+def _stratified_round_robin_select(
+    pool: Sequence[GoldenEvalScenario],
+    limit: int,
+) -> tuple[GoldenEvalScenario, ...]:
+    """Select up to limit scenarios via round-robin stratified sampling across categories (F-40)."""
+    if limit >= len(pool):
+        return tuple(pool)
+    buckets: dict[str, list[GoldenEvalScenario]] = {}
+    for scenario in pool:
+        buckets.setdefault(scenario.category, []).append(scenario)
+    selected: list[GoldenEvalScenario] = []
+    queues = list(buckets.values())
+    while len(selected) < limit and any(queues):
+        for bucket in queues:
+            if bucket:
+                selected.append(bucket.pop(0))
+                if len(selected) >= limit:
+                    break
+    return tuple(selected)
+
+
 def resolve_live_eval_scenarios(
     scenarios: Sequence[GoldenEvalScenario] | None = None,
     *,
     max_cases: int = LIVE_EVAL_MAX_CASES_LIMIT,
     curated_only: bool | None = None,
 ) -> tuple[GoldenEvalScenario, ...]:
-    """Select curated live evaluation scenarios in order, clamped to <= 20 cases."""
+    """Select curated live evaluation scenarios with category-stratified sampling (<= 20 cases)."""
     dataset = load_golden_dataset() if scenarios is None else scenarios
     filter_curated = (scenarios is None) if curated_only is None else curated_only
     clamped = max(1, min(LIVE_EVAL_MAX_CASES_LIMIT, int(max_cases)))
     if not filter_curated:
-        return tuple(dataset[:clamped])
+        return _stratified_round_robin_select(dataset, clamped)
     by_id = {scenario.eval_id: scenario for scenario in dataset}
-    selected: list[GoldenEvalScenario] = []
-    for eval_id in LIVE_EVAL_CASE_IDS:
-        if eval_id in by_id:
-            selected.append(by_id[eval_id])
-            if len(selected) >= clamped:
-                break
-    return tuple(selected)
+    pool = [by_id[eval_id] for eval_id in LIVE_EVAL_CASE_IDS if eval_id in by_id]
+    return _stratified_round_robin_select(pool, clamped)
+
+
+select_live_eval_scenarios = resolve_live_eval_scenarios
 
 
 async def run_live_eval_suite(

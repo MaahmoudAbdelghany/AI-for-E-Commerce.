@@ -499,6 +499,110 @@
       }
     },
     {
+      "category": "smartphones",
+      "brand": "Google",
+      "keywords": [
+        "هاتف",
+        "موبايل",
+        "جوجل",
+        "بيكسل",
+        "google",
+        "pixel",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "ae-amazon-pixel8",
+        "title": "هاتف جوجل بيكسل 8 سعة 128 جيجابايت 5G - Google Pixel 8 128GB Smartphone",
+        "price": "2149.00",
+        "currency": "AED",
+        "store": "amazon",
+        "country": "AE",
+        "url": "https://www.amazon.ae/dp/B0DPIXEL8AE",
+        "rating": 4.7,
+        "review_count": 240,
+        "image_url": "https://m.media-amazon.com/images/I/61pixel8AE.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Generic",
+      "keywords": [
+        "هاتف",
+        "موبايل",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "ae-amazon-smartphone-price-floor-trap",
+        "title": "هاتف ذكي ميني إصدار تجريبي - Mini Compact Smartphone",
+        "price": "189.00",
+        "currency": "AED",
+        "store": "amazon",
+        "country": "AE",
+        "url": "https://www.amazon.ae/dp/B0DFLOOR1AE",
+        "rating": 4.9,
+        "review_count": 130,
+        "image_url": "https://m.media-amazon.com/images/I/51phoneFloorAE.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "earbuds_audio",
+      "brand": "Sony",
+      "keywords": [
+        "سماعة",
+        "سماعات",
+        "بلوتوث",
+        "سوني",
+        "sony",
+        "wf-1000xm5",
+        "xm5",
+        "earbuds",
+        "bluetooth",
+        "wireless"
+      ],
+      "offer": {
+        "offer_id": "ae-amazon-sony-xm5-bundled",
+        "title": "سماعة سوني WF-1000XM5 مع حافظة شحن لاسلكية - Sony WF-1000XM5 Earbuds with Wireless Charging Case",
+        "price": "899.00",
+        "currency": "AED",
+        "store": "amazon",
+        "country": "AE",
+        "url": "https://www.amazon.ae/dp/B0DSONYXM5A",
+        "rating": 4.8,
+        "review_count": 520,
+        "image_url": "https://m.media-amazon.com/images/I/61sonyXM5AE.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Samsung",
+      "keywords": [
+        "هاتف",
+        "موبايل",
+        "سامسونج",
+        "جالكسي",
+        "samsung",
+        "galaxy",
+        "s24",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "ae-amazon-samsung-s24-bundled",
+        "title": "هاتف سامسونج جالكسي S24 مع شاحن سريع - Samsung Galaxy S24 Smartphone with Fast Charger",
+        "price": "2499.00",
+        "currency": "AED",
+        "store": "amazon",
+        "country": "AE",
+        "url": "https://www.amazon.ae/dp/B0DSAMS24AE",
+        "rating": 4.8,
+        "review_count": 440,
+        "image_url": "https://m.media-amazon.com/images/I/71galaxyS24AE.jpg",
+        "in_stock": true
+      }
+    },
+    {
       "category": "home_appliances",
       "brand": "Ninja",
       "keywords": [

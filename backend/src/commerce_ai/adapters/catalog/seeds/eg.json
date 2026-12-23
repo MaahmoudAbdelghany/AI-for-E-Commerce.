@@ -318,6 +318,7 @@
       "category": "smartphones",
       "brand": "Apple",
       "keywords": [
+        "موبايل",
         "آيفون",
         "ايفون",
         "15",
@@ -522,6 +523,110 @@
         "rating": 4.7,
         "review_count": 520,
         "image_url": "https://m.media-amazon.com/images/I/61philipsAF.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Google",
+      "keywords": [
+        "موبايل",
+        "هاتف",
+        "جوجل",
+        "بيكسل",
+        "google",
+        "pixel",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "eg-amazon-pixel8",
+        "title": "هاتف جوجل بيكسل 8 سعة 128 جيجابايت 5G - Google Pixel 8 128GB Smartphone",
+        "price": "27999.00",
+        "currency": "EGP",
+        "store": "amazon",
+        "country": "EG",
+        "url": "https://www.amazon.eg/dp/B0DPIXEL8EG",
+        "rating": 4.7,
+        "review_count": 215,
+        "image_url": "https://m.media-amazon.com/images/I/61pixel8EG.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Generic",
+      "keywords": [
+        "موبايل",
+        "هاتف",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "eg-amazon-smartphone-price-floor-trap",
+        "title": "هاتف ذكي ميني إصدار تجريبي - Mini Compact Smartphone",
+        "price": "1999.00",
+        "currency": "EGP",
+        "store": "amazon",
+        "country": "EG",
+        "url": "https://www.amazon.eg/dp/B0DFLOOR1EG",
+        "rating": 4.9,
+        "review_count": 140,
+        "image_url": "https://m.media-amazon.com/images/I/51phoneFloorEG.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "earbuds_audio",
+      "brand": "Samsung",
+      "keywords": [
+        "سماعة",
+        "سماعات",
+        "بلوتوث",
+        "سامسونج",
+        "بودز",
+        "samsung",
+        "galaxy",
+        "buds",
+        "earbuds",
+        "bluetooth"
+      ],
+      "offer": {
+        "offer_id": "eg-amazon-galaxy-buds3-bundled",
+        "title": "سماعة سامسونج جالكسي بودز 3 مع حافظة شحن لاسلكية - Samsung Galaxy Buds3 Earbuds with Wireless Charging Case",
+        "price": "5499.00",
+        "currency": "EGP",
+        "store": "amazon",
+        "country": "EG",
+        "url": "https://www.amazon.eg/dp/B0DBUDS3EG1",
+        "rating": 4.7,
+        "review_count": 260,
+        "image_url": "https://m.media-amazon.com/images/I/61buds3EG.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Samsung",
+      "keywords": [
+        "موبايل",
+        "هاتف",
+        "سامسونج",
+        "جالكسي",
+        "samsung",
+        "galaxy",
+        "s24",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "eg-noon-samsung-s24-bundled",
+        "title": "هاتف سامسونج جالكسي S24 مع شاحن سريع - Samsung Galaxy S24 Smartphone with Fast Charger",
+        "price": "31999.00",
+        "currency": "EGP",
+        "store": "noon",
+        "country": "EG",
+        "url": "https://www.noon.com/egypt-ar/samsung-galaxy-s24-fast-charger/N70020003A/p/",
+        "rating": 4.8,
+        "review_count": 340,
+        "image_url": "https://f.nooncdn.com/p/pnsku/N70020003A/45/_/galaxy-s24-eg.jpg",
         "in_stock": true
       }
     },

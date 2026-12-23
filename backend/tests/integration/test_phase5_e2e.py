@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import logging
 import re
-import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -35,6 +33,7 @@ from commerce_ai.adapters.quota import (
     RedisDailyQuotaStore,
     RedisSpendLedger,
 )
+from commerce_ai.adapters.session.memory import InMemorySessionStore
 from commerce_ai.adapters.session.sqlalchemy_repo import SQLAlchemySessionRepository
 from commerce_ai.agent.templates import (
     render_off_topic_message,
@@ -604,7 +603,11 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
     assert default_settings.daily_session_quota == 150
     assert default_settings.daily_ip_quota == 500
 
-    app_defaults = create_app(default_settings, llm_client=None)
+    app_defaults = create_app(
+        default_settings,
+        llm_client=None,
+        session_repository=InMemorySessionStore(max_turns=10),
+    )
     async with (
         app_defaults.router.lifespan_context(app_defaults),
         httpx.AsyncClient(
@@ -785,6 +788,7 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         outage_settings,
         catalog_provider=cached_catalog,
         llm_client=llm_client,
+        session_repository=InMemorySessionStore(max_turns=10),
         daily_quota_store=quota_store,
         spend_ledger=spend_ledger,
         circuit_breakers=breakers,
@@ -953,6 +957,7 @@ async def test_phase5_pi1_s4_spend_cap_handoff_tier0_and_cache_only() -> None:
         settings,
         catalog_provider=cached_catalog,
         llm_client=llm_client,
+        session_repository=InMemorySessionStore(max_turns=10),
         spend_ledger=spend_ledger,
         circuit_breakers=breakers,
         telemetry_tracer=tracer,
@@ -1173,7 +1178,12 @@ async def test_phase5_pi1_s5_signed_session_scope_and_never_say_guardrails() -> 
 
     llm = FakeLLMClient(responses=scripted_responses)
     tracer = _RecordingTracer()
-    app = create_app(settings, llm_client=llm, telemetry_tracer=tracer)
+    app = create_app(
+        settings,
+        llm_client=llm,
+        session_repository=InMemorySessionStore(max_turns=10),
+        telemetry_tracer=tracer,
+    )
 
     async with (
         app.router.lifespan_context(app),
@@ -1398,10 +1408,21 @@ async def test_phase5_pi1_s6a_signed_session_error_rate_and_consecutive_breakers
         http_client=shared_http,
         circuit_breakers=breakers,
     )
+    # Inject zero-wait retry sleep so 8 retries don't burn ~1s of wall time (INV-07)
+    # without perturbing _ManualClock's exact integer timestamps for 30s cooldown math.
+    inner_serper = getattr(catalog_provider, "_provider", None)
+    if inner_serper is not None and hasattr(inner_serper, "_sleep"):
+
+        async def _noop_retry_sleep(_delay: float) -> None:
+            return None
+
+        inner_serper._sleep = _noop_retry_sleep
+
     app = create_app(
         settings,
         catalog_provider=catalog_provider,
         llm_client=llm_client,
+        session_repository=InMemorySessionStore(max_turns=10),
         circuit_breakers=breakers,
     )
 
@@ -1556,6 +1577,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
     mode: dict[str, str] = {"scenario": "retry_succeeds"}
     calls = {"gemini": 0, "groq": 0, "serper": 0}
     observed_timeouts: dict[str, list[float]] = {"gemini": [], "groq": [], "serper": []}
+    clock = _ManualClock(start=3000.0)
 
     async def _slow_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -1565,29 +1587,30 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         if "generativelanguage.googleapis.com" in url:
             calls["gemini"] += 1
             observed_timeouts["gemini"].append(read_timeout)
-            # Always hang past 0.22s cap so execute_bounded_llm_call aborts at cap with 0 retries
-            await asyncio.sleep(2.0)
-            return httpx.Response(503)
+            # Advance deterministic manual clock by exact stage timeout & raise ReadTimeout
+            # so 0 retries + exact DeadlineBudget consumption are proved in <5ms wall time (INV-07).
+            clock.advance(read_timeout)
+            raise httpx.ReadTimeout(f"simulated gemini timeout after {read_timeout:.3f}s")
 
         if "api.groq.com" in url:
             calls["groq"] += 1
             observed_timeouts["groq"].append(read_timeout)
             if scenario == "retry_succeeds":
-                await asyncio.sleep(0.01)
+                clock.advance(0.01)
                 return httpx.Response(503, json={"error": "groq fast 503"})
-            await asyncio.sleep(2.0)
-            return httpx.Response(503)
+            clock.advance(read_timeout)
+            raise httpx.ReadTimeout(f"simulated groq timeout after {read_timeout:.3f}s")
 
         if "google.serper.dev" in url:
             calls["serper"] += 1
             observed_timeouts["serper"].append(read_timeout)
             if scenario == "retry_succeeds":
                 if calls["serper"] == 1:
-                    await asyncio.sleep(0.01)
+                    clock.advance(0.01)
                     return httpx.Response(503, json={"message": "transient serper 503"})
                 return _serper_eg_offers_response()
-            await asyncio.sleep(2.0)
-            return httpx.Response(503)
+            clock.advance(read_timeout)
+            raise httpx.ReadTimeout(f"simulated serper timeout after {read_timeout:.3f}s")
 
         raise AssertionError(f"Unexpected URL: {url}")
 
@@ -1606,7 +1629,7 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         serper_timeout_seconds=0.22,
         serper_max_retries=1,
     )
-    breakers = CircuitBreakerRegistry.from_settings(settings)
+    breakers = CircuitBreakerRegistry.from_settings(settings, clock=clock)
     llm_client = create_llm_client(settings, http_client=shared_http, circuit_breakers=breakers)
     catalog_provider = create_catalog_provider(
         settings,
@@ -1614,10 +1637,23 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
         http_client=shared_http,
         circuit_breakers=breakers,
     )
+    if hasattr(catalog_provider, "_clock"):
+        catalog_provider._clock = clock
+    if hasattr(catalog_provider, "_fetch_budget_seconds"):
+        catalog_provider._fetch_budget_seconds = 0.27
+    inner_serper = getattr(catalog_provider, "_provider", None)
+    if inner_serper is not None and hasattr(inner_serper, "_sleep"):
+
+        async def _advance_s6b_sleep(delay: float) -> None:
+            clock.advance(delay)
+
+        inner_serper._sleep = _advance_s6b_sleep
+
     app = create_app(
         settings,
         catalog_provider=catalog_provider,
         llm_client=llm_client,
+        session_repository=InMemorySessionStore(max_turns=10),
         circuit_breakers=breakers,
     )
 
@@ -1626,14 +1662,16 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             app.router.lifespan_context(app),
             httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
         ):
+            app.state.workflow._clock = clock
+
             # Subcase A: Slow Gemini (0.22s timeout, 0 retries) -> Groq fail (0.16s cap, 0 retries)
-            # -> Serper fails once then succeeds on <=1 in-budget retry within 0.60s deadline
-            t0 = time.perf_counter()
+            # -> Serper fails once then succeeds on <=1 in-budget retry within 0.65s deadline
+            t0 = clock()
             res_a = await client.post(
                 "/api/v1/chat",
                 json={"message": "سماعة أنكر", "country": "EG"},
             )
-            elapsed_a = time.perf_counter() - t0
+            elapsed_a = clock() - t0
             assert res_a.status_code == 200
             tok = res_a.headers["X-Session-Token"]
             body_a = ChatResponse.model_validate(res_a.json())
@@ -1642,9 +1680,9 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert body_a.telemetry.used_rule_intent_fallback is True
             assert body_a.telemetry.used_template_summary is True
             assert calls == {"gemini": 1, "groq": 1, "serper": 2}
-            assert observed_timeouts["gemini"][0] == pytest.approx(0.22, abs=0.07)
-            assert observed_timeouts["groq"][0] == pytest.approx(0.16, abs=0.07)
-            assert elapsed_a < 0.85
+            assert observed_timeouts["gemini"][0] == pytest.approx(0.22, abs=0.01)
+            assert observed_timeouts["groq"][0] == pytest.approx(0.16, abs=0.01)
+            assert elapsed_a < 0.65
 
             # Follow-up Tier-0 "أرخص" on the signed session hits cache at 0 upstream HTTP calls
             follow = await client.post(
@@ -1658,22 +1696,22 @@ async def test_phase5_pi1_s6b_signed_session_slow_providers_retries_and_3s_deadl
             assert follow_body.telemetry.catalog_cache_hit is True
             assert calls == {"gemini": 1, "groq": 1, "serper": 2}
 
-            # Subcase B: All 3 providers hang indefinitely -> bounded near 0.60s turn deadline,
-            # 0 LLM retries, and Serper retry skipped when remaining budget < 0.15s
+            # Subcase B: All 3 providers hang indefinitely -> bounded near 0.65s turn deadline,
+            # 0 LLM retries, and Serper retry skipped when remaining budget < min_viable
             mode["scenario"] = "all_hang"
-            t1 = time.perf_counter()
+            t1 = clock()
             res_b = await client.post(
                 "/api/v1/chat",
                 json={"message": "iPhone 15", "country": "EG", "language": "en"},
                 headers={"X-Session-Token": tok},
             )
-            elapsed_b = time.perf_counter() - t1
+            elapsed_b = clock() - t1
             assert res_b.status_code == 200
             body_b = ChatResponse.model_validate(res_b.json())
             assert body_b.status == TurnStatus.DEGRADED
             assert body_b.top_offers == []
             assert calls == {"gemini": 2, "groq": 2, "serper": 3}  # 1 Serper attempt, retry skipped
             assert observed_timeouts["serper"][-1] <= 0.28
-            assert 0.45 <= elapsed_b <= 1.35
+            assert 0.45 <= elapsed_b <= 0.65
     finally:
         await shared_http.aclose()

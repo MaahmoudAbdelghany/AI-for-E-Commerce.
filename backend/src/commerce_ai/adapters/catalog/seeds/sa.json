@@ -499,6 +499,110 @@
       }
     },
     {
+      "category": "smartphones",
+      "brand": "Google",
+      "keywords": [
+        "جوال",
+        "هاتف",
+        "جوجل",
+        "بيكسل",
+        "google",
+        "pixel",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "sa-noon-pixel8",
+        "title": "جوال جوجل بيكسل 8 سعة 128 جيجابايت 5G - Google Pixel 8 128GB Smartphone",
+        "price": "2299.00",
+        "currency": "SAR",
+        "store": "noon",
+        "country": "SA",
+        "url": "https://www.noon.com/saudi-ar/google-pixel-8-128gb/N80020004A/p/",
+        "rating": 4.7,
+        "review_count": 230,
+        "image_url": "https://f.nooncdn.com/p/pnsku/N80020004A/45/_/pixel8-sa.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Generic",
+      "keywords": [
+        "جوال",
+        "هاتف",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "sa-amazon-smartphone-price-floor-trap",
+        "title": "جوال ذكي ميني إصدار تجريبي - Mini Compact Smartphone",
+        "price": "199.00",
+        "currency": "SAR",
+        "store": "amazon",
+        "country": "SA",
+        "url": "https://www.amazon.sa/dp/B0DFLOOR1SA",
+        "rating": 4.9,
+        "review_count": 135,
+        "image_url": "https://m.media-amazon.com/images/I/51phoneFloorSA.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "smartphones",
+      "brand": "Samsung",
+      "keywords": [
+        "جوال",
+        "هاتف",
+        "سامسونج",
+        "جالكسي",
+        "samsung",
+        "galaxy",
+        "s24",
+        "smartphone"
+      ],
+      "offer": {
+        "offer_id": "sa-noon-samsung-s24-bundled",
+        "title": "جوال سامسونج جالكسي S24 مع شاحن سريع - Samsung Galaxy S24 Smartphone with Fast Charger",
+        "price": "2699.00",
+        "currency": "SAR",
+        "store": "noon",
+        "country": "SA",
+        "url": "https://www.noon.com/saudi-ar/samsung-galaxy-s24-fast-charger/N80020003A/p/",
+        "rating": 4.8,
+        "review_count": 410,
+        "image_url": "https://f.nooncdn.com/p/pnsku/N80020003A/45/_/galaxy-s24-sa.jpg",
+        "in_stock": true
+      }
+    },
+    {
+      "category": "earbuds_audio",
+      "brand": "Samsung",
+      "keywords": [
+        "سماعة",
+        "سماعات",
+        "بلوتوث",
+        "سامسونج",
+        "بودز",
+        "samsung",
+        "galaxy",
+        "buds",
+        "earbuds",
+        "bluetooth"
+      ],
+      "offer": {
+        "offer_id": "sa-noon-galaxy-buds3-bundled",
+        "title": "سماعة سامسونج جالكسي بودز 3 مع حافظة شحن لاسلكية - Samsung Galaxy Buds3 Earbuds with Wireless Charging Case",
+        "price": "449.00",
+        "currency": "SAR",
+        "store": "noon",
+        "country": "SA",
+        "url": "https://www.noon.com/saudi-ar/samsung-galaxy-buds3-wireless-case/N80010005A/p/",
+        "rating": 4.7,
+        "review_count": 310,
+        "image_url": "https://f.nooncdn.com/p/pnsku/N80010005A/45/_/buds3-sa.jpg",
+        "in_stock": true
+      }
+    },
+    {
       "category": "home_appliances",
       "brand": "Ninja",
       "keywords": [
