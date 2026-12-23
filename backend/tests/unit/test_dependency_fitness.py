@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.metadata
 import json
 import sys
@@ -59,44 +60,50 @@ def _make_api_settings() -> AppSettings:
 async def test_f15_zero_runtime_orjson_calls_across_api_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F-15 — Fail on orjson.loads/dumps; prove 0 calls on /chat, /chat/stream, and /search."""
-    orjson_mod: Any | None
-    try:
-        import orjson as orjson_mod  # type: ignore[import-not-found]
-    except ImportError:
-        orjson_mod = None
+    """F-15 & #48 — Fail on orjson/meteorjson calls; prove 0 calls on all API paths."""
+    for pkg_name in ("orjson", "meteorjson"):
+        try:
+            json_mod: Any = importlib.import_module(pkg_name)
+        except ImportError:
+            continue
 
-    if orjson_mod is not None:
-        orig_dumps = orjson_mod.dumps
-        orig_loads = orjson_mod.loads
+        orig_dumps = getattr(json_mod, "dumps", None)
+        orig_loads = getattr(json_mod, "loads", None)
 
-        def _forbid_orjson_dumps(*_args: object, **_kwargs: object) -> bytes:
-            raise AssertionError("F-15 violation: orjson.dumps must never run on API request paths")
+        def _make_forbid(module_name: str, fn_name: str) -> Any:
+            def _forbid(*_args: object, **_kwargs: object) -> Any:
+                raise AssertionError(
+                    f"F-15 violation: {module_name}.{fn_name} must never run on API request paths"
+                )
 
-        def _forbid_orjson_loads(*_args: object, **_kwargs: object) -> Any:
-            raise AssertionError("F-15 violation: orjson.loads must never run on API request paths")
+            return _forbid
 
-        monkeypatch.setattr(orjson_mod, "dumps", _forbid_orjson_dumps)
-        monkeypatch.setattr(orjson_mod, "loads", _forbid_orjson_loads)
+        forbid_dumps = _make_forbid(pkg_name, "dumps")
+        forbid_loads = _make_forbid(pkg_name, "loads")
 
-        # Also patch any loaded transitive modules (e.g. langsmith._internal._orjson) that
-        # imported dumps/loads by value so no indirect call path can bypass the guard.
+        if orig_dumps is not None:
+            monkeypatch.setattr(json_mod, "dumps", forbid_dumps)
+        if orig_loads is not None:
+            monkeypatch.setattr(json_mod, "loads", forbid_loads)
+
+        # Also patch any loaded transitive modules (e.g. langsmith._internal._orjson,
+        # langgraph_sdk) that imported dumps/loads by value so no indirect call path bypasses.
         for mod in list(sys.modules.values()):
-            if mod is None or mod is orjson_mod:
+            if mod is None or mod is json_mod:
                 continue
             try:
                 mod_dict = vars(mod)
             except TypeError:
                 continue
             for attr_name, attr_val in list(mod_dict.items()):
-                if attr_val is orig_dumps:
+                if orig_dumps is not None and attr_val is orig_dumps:
                     try:
-                        monkeypatch.setattr(mod, attr_name, _forbid_orjson_dumps)
+                        monkeypatch.setattr(mod, attr_name, forbid_dumps)
                     except (AttributeError, TypeError):
                         continue
-                elif attr_val is orig_loads:
+                elif orig_loads is not None and attr_val is orig_loads:
                     try:
-                        monkeypatch.setattr(mod, attr_name, _forbid_orjson_loads)
+                        monkeypatch.setattr(mod, attr_name, forbid_loads)
                     except (AttributeError, TypeError):
                         continue
 
@@ -180,6 +187,7 @@ def test_f16_no_langgraph_sdk_or_checkpointer_imports_in_src() -> None:
         "langgraph.checkpoint",
         "langgraph.store",
         "orjson",
+        "meteorjson",
     )
     py_files = sorted(BACKEND_SRC_DIR.rglob("*.py"))
     assert len(py_files) > 0

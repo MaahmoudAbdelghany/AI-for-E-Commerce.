@@ -1684,4 +1684,5 @@ class ShoppingAssistantWorkflow:
             tokens_reasoning=tokens_reasoning,
             llm_provider=llm_provider,
             llm_model=llm_model,
+            stage_latencies_ms=stage_latencies_ms,
         )

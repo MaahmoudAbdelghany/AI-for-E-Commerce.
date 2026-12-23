@@ -589,6 +589,7 @@ class ChatTurnResult(BaseModel):
     tokens_reasoning: int = Field(default=0, ge=0)
     llm_provider: str = "none"
     llm_model: str | None = None
+    stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
 
     @field_validator("session_id")
     @classmethod

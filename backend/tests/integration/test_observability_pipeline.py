@@ -831,3 +831,156 @@ async def test_f49_slow_langfuse_never_stalls_chat_hot_path() -> None:
     assert wf_ms < 200.0
     custom_release.set()
     await asyncio.wait_for(custom_finished.wait(), timeout=1.0)
+
+
+async def test_stage2_routes_wire_full_turn_and_direct_search_structured_logs() -> None:
+    """F-46/F-80 — REST /chat, SSE /chat/stream, and /search forward full structured telemetry."""
+    from commerce_ai.adapters.quota.memory import InMemorySpendLedger
+
+    settings = _make_settings(
+        app_env="staging",
+        app_release="0.1.0-rc3",
+        catalog_version="v2026.12",
+        explain_mode="template",
+        observability_mode="noop",
+        session_signing_secret=SecretStr("staging-stage2-integration-secret-32-bytes!"),
+    )
+    llm = FakeLLMClient(
+        responses=[
+            LLMResponse(
+                content=(
+                    '{"action": "search", "query": "Anker earbuds", '
+                    '"country": "EG", "store": "both", "language": "en"}'
+                ),
+                provider="groq",
+                model="openai/gpt-oss-20b",
+                input_tokens=320,
+                cached_input_tokens=80,
+                output_tokens=64,
+                reasoning_tokens=16,
+                latency_ms=19.5,
+            ),
+            LLMResponse(
+                content=(
+                    '{"action": "search", "query": "Anker earbuds", '
+                    '"country": "EG", "store": "both", "language": "en"}'
+                ),
+                provider="groq",
+                model="openai/gpt-oss-20b",
+                input_tokens=300,
+                cached_input_tokens=120,
+                output_tokens=50,
+                reasoning_tokens=10,
+                latency_ms=15.0,
+            ),
+        ]
+    )
+
+    app = create_app(settings, llm_client=llm, spend_ledger=InMemorySpendLedger())
+    log_stream = io.StringIO()
+    configure_logging(settings, stream=log_stream)
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            chat_res = await client.post(
+                "/api/v1/chat",
+                json={"message": "Anker earbuds in Egypt", "country": "EG", "language": "en"},
+                headers={"X-Request-ID": "req-s2-chat-1"},
+            )
+            assert chat_res.status_code == 200
+            token = chat_res.headers["X-Session-Token"]
+
+            # Second identical turn hits L2 cache over SSE stream.
+            async with client.stream(
+                "POST",
+                "/api/v1/chat/stream",
+                json={"message": "Anker earbuds in Egypt", "country": "EG", "language": "en"},
+                headers={"X-Request-ID": "req-s2-stream-1", "X-Session-Token": token},
+            ) as stream_res:
+                assert stream_res.status_code == 200
+                await stream_res.aread()
+
+            search_res = await client.post(
+                "/api/v1/search",
+                json={"query": "Anker earbuds", "country": "AE", "language": "en"},
+                headers={"X-Request-ID": "req-s2-search-1"},
+            )
+            assert search_res.status_code == 200
+
+        events = [
+            json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+        ]
+        chat_evt = next(
+            e
+            for e in events
+            if e.get("event") == "chat_turn_completed" and e.get("request_id") == "req-s2-chat-1"
+        )
+        assert chat_evt["endpoint"] == "chat"
+        assert chat_evt["action"] == "search"
+        assert chat_evt["top_offers_count"] == 3
+        assert chat_evt["llm_model"] == "openai/gpt-oss-20b"
+        assert chat_evt["cached_input_tokens"] == 80
+        assert chat_evt["reasoning_tokens"] == 16
+        assert chat_evt["cache_hit_type"] == "none"
+        assert chat_evt["cache_hit"] is False
+        assert chat_evt["scoring_version"] == "1"
+        assert chat_evt["catalog_version"] == "v2026.12"
+        assert chat_evt["app_env"] == "staging"
+        assert chat_evt["release"] == "0.1.0-rc3"
+        assert set(chat_evt["stage_latencies_ms"].keys()) >= {
+            "session_load",
+            "intent_llm",
+            "l2_lookup",
+            "catalog",
+            "ranking",
+            "explain",
+            "session_save",
+        }
+
+        stream_evt = next(
+            e
+            for e in events
+            if e.get("event") == "chat_turn_completed" and e.get("request_id") == "req-s2-stream-1"
+        )
+        assert stream_evt["endpoint"] == "chat_stream"
+        assert stream_evt["action"] == "search"
+        assert stream_evt["top_offers_count"] == 3
+        assert stream_evt["cache_layer"] == "l2"
+        assert stream_evt["cache_hit"] is True
+        assert stream_evt["cache_hit_type"] == "l2"
+        assert stream_evt["cached_input_tokens"] == 120
+        assert stream_evt["reasoning_tokens"] == 10
+        assert "l2_lookup" in stream_evt["stage_latencies_ms"]
+        assert stream_evt["app_env"] == "staging"
+        assert stream_evt["release"] == "0.1.0-rc3"
+
+        search_evt = next(
+            e
+            for e in events
+            if e.get("event") == "direct_search_completed"
+            and e.get("request_id") == "req-s2-search-1"
+        )
+        assert search_evt["endpoint"] == "search"
+        assert search_evt["country"] == "AE"
+        assert search_evt["store"] == "both"
+        assert search_evt["language"] == "en"
+        assert search_evt["source_mode"] == "seed"
+        assert search_evt["cache_hit"] is False
+        assert search_evt["cache_hit_type"] == "none"
+        assert search_evt["returned_offers_count"] == 3
+        assert search_evt["top_offers_count"] == 3
+        assert set(search_evt["stage_latencies_ms"].keys()) == {"catalog", "ranking"}
+        assert search_evt["scoring_version"] == "1"
+        assert search_evt["catalog_version"] == "v2026.12"
+        assert search_evt["breaker_open"] is False
+        assert search_evt["app_env"] == "staging"
+        assert search_evt["release"] == "0.1.0-rc3"
+        assert "Anker earbuds" not in json.dumps(search_evt)
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]

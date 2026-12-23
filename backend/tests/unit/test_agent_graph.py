@@ -1255,10 +1255,17 @@ async def test_workflow_run_turn_streaming_equivalence_ordering_and_sink_isolati
         session_id="s-eq-1",
         event_sink=_sync_sink,
     )
+    assert set(res_stream.stage_latencies_ms.keys()) == set(res_rest.stage_latencies_ms.keys())
     assert res_stream.model_copy(
-        update={"telemetry": res_stream.telemetry.model_copy(update={"latency_ms": 0.0})}
+        update={
+            "telemetry": res_stream.telemetry.model_copy(update={"latency_ms": 0.0}),
+            "stage_latencies_ms": {},
+        }
     ) == res_rest.model_copy(
-        update={"telemetry": res_rest.telemetry.model_copy(update={"latency_ms": 0.0})}
+        update={
+            "telemetry": res_rest.telemetry.model_copy(update={"latency_ms": 0.0}),
+            "stage_latencies_ms": {},
+        }
     )
     assert [e.event for e in recorded_events] == ["intent", "offers", "summary"]
     assert timeline.index("event:intent") < timeline.index("catalog_called")
@@ -1282,13 +1289,20 @@ async def test_workflow_run_turn_streaming_equivalence_ordering_and_sink_isolati
             session_id=f"{sid}-sink",
             event_sink=_async_sink,
         )
+        assert set(res_with_sink.stage_latencies_ms.keys()) == set(
+            res_plain.stage_latencies_ms.keys()
+        )
         assert res_with_sink.model_copy(
             update={
                 "session_id": res_plain.session_id,
                 "telemetry": res_with_sink.telemetry.model_copy(update={"latency_ms": 0.0}),
+                "stage_latencies_ms": {},
             }
         ) == res_plain.model_copy(
-            update={"telemetry": res_plain.telemetry.model_copy(update={"latency_ms": 0.0})}
+            update={
+                "telemetry": res_plain.telemetry.model_copy(update={"latency_ms": 0.0}),
+                "stage_latencies_ms": {},
+            }
         )
         assert [e.event for e in evts] == ["intent", "offers", "summary"]
         return evts

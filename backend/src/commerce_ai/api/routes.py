@@ -66,6 +66,7 @@ from commerce_ai.api.sse import (
 )
 from commerce_ai.api.turn_logging import (
     emit_chat_turn_completed_log,
+    emit_direct_search_completed_log,
     emit_feedback_recorded_log,
     emit_spend_recorded_log,
 )
@@ -259,6 +260,13 @@ def _get_optional_feedback_store_safe(request: Request) -> CacheStore | None:
     return get_optional_feedback_store(request)
 
 
+def _get_optional_circuit_breakers_safe(request: Request) -> CircuitBreakerRegistry | None:
+    """Safely resolve circuit breakers even when synthetic test Request omits app in scope."""
+    if request.scope.get("app") is None:
+        return None
+    return get_optional_circuit_breakers(request)
+
+
 def _current_utc_day_key() -> str:
     return datetime.now(UTC).strftime("%Y%m%d")
 
@@ -402,6 +410,9 @@ async def _safe_record_spend(
     request_id: str,
     source: Literal["chat", "chat_stream", "search"],
     settings: AppSettings,
+    llm_model: str | None = None,
+    cached_input_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> None:
     """Record positive USD spend shielded against cancellation with a short timeout (F-104)."""
     if amount_usd <= Decimal("0"):
@@ -416,6 +427,14 @@ async def _safe_record_spend(
             request_id=request_id,
             cost_usd=amount_usd,
             source=source,
+            llm_model=llm_model,
+            cached_input_tokens=cached_input_tokens,
+            reasoning_tokens=reasoning_tokens,
+            scoring_version=SCORING_VERSION,
+            catalog_version=settings.catalog_version,
+            settings=settings,
+            app_env=settings.app_env,
+            release=settings.app_release,
         )
 
     write_task = asyncio.create_task(_write_spend())
@@ -461,12 +480,29 @@ async def _record_error_spend_from_exception(
                 catalog_cache_hit=False,
                 serper_cost_per_call_usd=settings.serper_cost_per_call_usd,
             )
+            distinct_models = list(
+                dict.fromkeys(
+                    (usage.model if "/" in usage.model else f"{usage.provider}/{usage.model}")
+                    for usage in usages
+                    if usage.model
+                )
+            )
+            error_llm_model = (
+                distinct_models[0]
+                if len(distinct_models) == 1
+                else "+".join(distinct_models)
+                if distinct_models
+                else None
+            )
             await _safe_record_spend(
                 spend_ledger=spend_ledger,
                 amount_usd=cost.total_cost_usd,
                 request_id=request_id,
                 source=source,
                 settings=settings,
+                llm_model=error_llm_model,
+                cached_input_tokens=sum(usage.cached_input_tokens for usage in usages),
+                reasoning_tokens=sum(usage.reasoning_tokens for usage in usages),
             )
     elif isinstance(exc, CatalogProviderError) and exc.billable_credits > 0:
         cost = calculate_search_cost(
@@ -508,6 +544,9 @@ async def _record_turn_spend(
         request_id=request_id,
         source=source,
         settings=settings,
+        llm_model=turn_result.llm_model,
+        cached_input_tokens=turn_result.tokens_cached_in,
+        reasoning_tokens=turn_result.tokens_reasoning,
     )
     return turn_cost
 
@@ -546,29 +585,44 @@ async def _finalize_chat_turn(
         if turn_result.active_intent is not None
         else default_country.value
     )
+    cache_layer = turn_result.telemetry.cache_layer
+    resolved_cache_hit_type: Literal["l1", "l2", "none"] = (
+        "l1" if cache_layer == "l1" else "l2" if cache_layer == "l2" else "none"
+    )
     emit_chat_turn_completed_log(
         endpoint=endpoint,
-        cache_layer=turn_result.telemetry.cache_layer,
+        cache_layer=cache_layer,
+        cache_hit_type=resolved_cache_hit_type,
         prompt_version=PROMPT_VERSION,
         scoring_version=SCORING_VERSION,
         catalog_version=settings.catalog_version,
         latency_ms=turn_result.telemetry.latency_ms,
+        stage_latencies_ms=turn_result.stage_latencies_ms,
         request_id=request_id,
         session_hash=hash_session_id(session_id, settings=settings),
+        settings=settings,
         tier=resolved_tier,
+        used_rule_intent_fallback=turn_result.telemetry.used_rule_intent_fallback,
         llm_fallback_used=turn_result.llm_fallback_used,
         status=turn_result.status.value,
+        action=turn_result.action.value,
         degraded_reason=turn_result.telemetry.degraded_reason,
         scope=turn_result.scope.value if turn_result.scope is not None else None,
+        top_offers_count=len(turn_result.top_offers),
         cost_usd=turn_cost.total_cost_usd,
         llm_cost_usd=turn_cost.llm_total_cost_usd,
         catalog_cost_usd=turn_cost.catalog_search_cost_usd,
         llm_calls=turn_result.telemetry.llm_calls,
         tokens_in=turn_result.tokens_in,
+        cached_input_tokens=turn_result.tokens_cached_in,
         tokens_out=turn_result.tokens_out,
+        reasoning_tokens=turn_result.tokens_reasoning,
         llm_provider=turn_result.llm_provider,
+        llm_model=turn_result.llm_model,
         breaker_states=breaker_states,
         country=resolved_country,
+        app_env=settings.app_env,
+        release=settings.app_release,
     )
 
 
@@ -910,6 +964,7 @@ async def direct_search(
                 spend_cap_mode = spend_check.spend_cap_active
 
         search_cost: CostBreakdown
+        catalog_started = time.perf_counter()
         if spend_cap_mode:
             cached_result = (
                 await catalog_provider.get_cached_offers(intent)
@@ -1009,11 +1064,18 @@ async def direct_search(
                     request_id=request_id,
                 )
 
+        catalog_ms = round(max(0.0, (time.perf_counter() - catalog_started) * 1000.0), 3)
+        ranking_started = time.perf_counter()
         ranking_result = rank_top_offers(
             catalog_result.offers,
             intent,
             config=settings.scoring,
         )
+        ranking_ms = round(max(0.0, (time.perf_counter() - ranking_started) * 1000.0), 3)
+        search_stage_latencies_ms = {
+            "catalog": catalog_ms,
+            "ranking": ranking_ms,
+        }
         latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
 
         # F-89: Bind Direct Search request_id to authenticated session for thumbs feedback parity.
@@ -1029,6 +1091,12 @@ async def direct_search(
                     settings=settings,
                 )
 
+        circuit_breakers = _get_optional_circuit_breakers_safe(request)
+        breaker_states: dict[str, str] = (
+            {str(name): str(state) for name, state in circuit_breakers.snapshot().items()}
+            if circuit_breakers is not None
+            else {}
+        )
         search_trace = SearchTraceRecord(
             request_id=request_id,
             intent=intent,
@@ -1039,6 +1107,12 @@ async def direct_search(
             filtered_accessories_count=ranking_result.filtered_accessories_count,
             filtered_outliers_count=ranking_result.filtered_outliers_count,
             degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
+            scoring_version=SCORING_VERSION,
+            catalog_version=settings.catalog_version,
+            breaker_states=breaker_states,
+            stage_latencies_ms=search_stage_latencies_ms,
+            app_env=settings.app_env,
+            app_release=settings.app_release,
             latency_ms=latency_ms,
             cost=search_cost,
         )
@@ -1049,6 +1123,28 @@ async def direct_search(
                 "Telemetry tracer failed cleanly during direct search: %s",
                 scrub_error_text(f"{type(exc).__name__}: {exc}", settings=settings),
             )
+        emit_direct_search_completed_log(
+            request_id=request_id,
+            country=intent.country.value,
+            store=intent.store.value,
+            language=intent.language,
+            source_mode=catalog_result.source_mode.value,
+            cache_hit=catalog_result.cache_hit,
+            total_candidates=ranking_result.total_candidates,
+            returned_offers_count=len(ranking_result.ranked_offers),
+            filtered_accessories_count=ranking_result.filtered_accessories_count,
+            filtered_outliers_count=ranking_result.filtered_outliers_count,
+            degraded_fewer_than_k=ranking_result.degraded_fewer_than_k,
+            latency_ms=latency_ms,
+            cost_usd=search_cost.total_cost_usd,
+            scoring_version=SCORING_VERSION,
+            catalog_version=settings.catalog_version,
+            stage_latencies_ms=search_stage_latencies_ms,
+            breaker_states=breaker_states,
+            settings=settings,
+            app_env=settings.app_env,
+            release=settings.app_release,
+        )
         response.headers["Cache-Control"] = "no-store"
         return SearchResponse(
             intent=intent,
@@ -1164,6 +1260,9 @@ async def submit_feedback(
         request_id=payload.request_id,
         session_hash=session_hash,
         rating=payload.rating.value,
+        settings=settings,
+        app_env=settings.app_env,
+        release=settings.app_release,
     )
     return FeedbackResponse(
         request_id=payload.request_id,

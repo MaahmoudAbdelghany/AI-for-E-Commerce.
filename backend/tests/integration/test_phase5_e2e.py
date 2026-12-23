@@ -649,7 +649,7 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         assert last_ok_chat.status_code == 200
 
         # Request #151 on same session hits 150/session/day -> 429 + Retry-After + Arabic msg
-        # (Note: ip_quota checked first in route increments IP count to 151)
+        # (F-24: session quota is checked before IP quota, so IP count remains 150)
         sess_429 = await client.post(
             "/api/v1/chat",
             json={"message": "مرحبا"},
@@ -661,8 +661,8 @@ async def test_phase5_pi1_s3_daily_quotas_429_and_redis_fail_open_vs_spend_fail_
         assert err_sess.error_code == "daily_session_quota_exceeded"
         assert "للحد اليومي" in err_sess.message
 
-        # Advance IP quota through counts 152..499, then verify exact #500 allowed via /search
-        for expected_ip_count in range(152, 500):
+        # Advance IP quota through counts 151..499, then verify exact #500 allowed via /search
+        for expected_ip_count in range(151, 500):
             ip_inc = await app_defaults.state.daily_quota_store.check_and_increment(
                 "ip",
                 "198.51.100.30",

@@ -363,16 +363,16 @@ def test_app_settings_defaults_and_env_loading(
     assert loaded.catalog_version == "1"
     assert loaded.response_cache_enabled is True
     assert loaded.distributed_lock_enabled is True
-    assert loaded.distributed_lock_ttl_ms == 3000
+    assert loaded.distributed_lock_ttl_ms == 3500
     assert loaded.distributed_lock_poll_interval_ms == 50
     assert loaded.distributed_lock_operation_timeout_seconds == 0.25
     assert loaded.distributed_lock_redis_cooldown_seconds == 30.0
     assert loaded.distributed_lock_key_prefix == "commerce_ai:lock:catalog"
-    assert loaded.serper_timeout_seconds == 1.0
+    assert loaded.serper_timeout_seconds == 2.2
     assert loaded.serper_max_retries == 1
     assert loaded.explain_mode == "template"
-    assert loaded.llm_timeout_seconds == 1.2
-    assert loaded.llm_fallback_timeout_seconds == 0.8
+    assert loaded.llm_timeout_seconds == 0.85
+    assert loaded.llm_fallback_timeout_seconds == 0.75
     assert loaded.request_deadline_seconds == 3.0
     assert loaded.redis_url is None
     assert loaded.serper_api_key is not None
@@ -1458,7 +1458,7 @@ def test_distributed_lock_settings_bounds_and_domain_exports(
     env_example = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
     for expected_line in (
         "DISTRIBUTED_LOCK_ENABLED=true",
-        "DISTRIBUTED_LOCK_TTL_MS=3000",
+        "DISTRIBUTED_LOCK_TTL_MS=3500",
         "DISTRIBUTED_LOCK_POLL_INTERVAL_MS=50",
         "DISTRIBUTED_LOCK_OPERATION_TIMEOUT_SECONDS=0.25",
         "DISTRIBUTED_LOCK_REDIS_COOLDOWN_SECONDS=30.0",
