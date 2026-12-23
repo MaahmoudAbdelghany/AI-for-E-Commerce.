@@ -1309,7 +1309,7 @@ def test_t1_8_aws_ecs_fargate_cloudformation_and_waf() -> None:
         "FrontendTaskExecutionRole must have ZERO inline secretsmanager permissions"
     )
     fe_beta_policy = resources["FrontendBetaSecretsPolicy"]
-    assert fe_beta_policy["Condition"] == "HasBetaInviteCodesSecret"
+    assert fe_beta_policy["Condition"] == "HasFrontendBetaSecrets"
     fe_beta_text = " ".join(_iter_value_strings(fe_beta_policy))
     for forbidden_backend_secret in (
         "DatabaseUrlSecretArn",
@@ -1319,6 +1319,8 @@ def test_t1_8_aws_ecs_fargate_cloudformation_and_waf() -> None:
         "GroqApiKeySecretArn",
         "LangfusePublicKeySecretArn",
         "LangfuseSecretKeySecretArn",
+        "SessionSigningSecretArn",
+        "SessionSigningPreviousSecretArn",
         "TelemetryHmacKeySecretArn",
     ):
         assert forbidden_backend_secret not in fe_beta_text
@@ -2101,6 +2103,132 @@ def test_f02_f27_secrets_arn_patterns_kms_and_iam_coverage() -> None:
             "TELEMETRY_HMAC_KEY",
             "BETA_INVITE_CODES",
         } <= secret_names
+
+
+def _assert_frontend_never_receives_session_signing_secret(
+    template: dict[str, Any],
+    *,
+    template_name: str,
+    is_ecs: bool,
+) -> None:
+    """Assert zero frontend resources/IAM/containers reference backend SessionSigningSecretArn."""
+    resources = template["Resources"]
+    frontend_resource_ids = (
+        ("FrontendTaskExecutionRole", "FrontendBetaSecretsPolicy", "FrontendTaskDefinition")
+        if is_ecs
+        else (
+            "AppRunnerFrontendInstanceRole",
+            "AppRunnerFrontendBetaSecretsPolicy",
+            "FrontendAppRunnerService",
+        )
+    )
+    for rid in frontend_resource_ids:
+        res_text = " ".join(_iter_value_strings(resources[rid]))
+        assert "SessionSigningSecretArn" not in res_text, (
+            f"{template_name}:{rid} must NEVER reference backend SessionSigningSecretArn (F-98)"
+        )
+        assert "SessionSigningPreviousSecretArn" not in res_text, (
+            f"{template_name}:{rid} must NEVER reference SessionSigningPreviousSecretArn (F-98)"
+        )
+        assert "SESSION_SIGNING_SECRET" not in res_text, (
+            f"{template_name}:{rid} must NEVER expose SESSION_SIGNING_SECRET to frontend"
+        )
+
+    policy_id = "FrontendBetaSecretsPolicy" if is_ecs else "AppRunnerFrontendBetaSecretsPolicy"
+    policy_res = resources[policy_id]
+    assert policy_res.get("Condition") == "HasFrontendBetaSecrets"
+    policy_stmts = list(
+        _unwrap_conditional_items(
+            policy_res["Properties"]["PolicyDocument"].get("Statement", []) or []
+        )
+    )
+    secrets_stmt = next(
+        s for s in policy_stmts if "secretsmanager:GetSecretValue" in _as_list(s.get("Action"))
+    )
+    assert secrets_stmt["Resource"] == [
+        {"Ref": "BetaInviteCodesSecretArn"},
+        {"Ref": "BetaAccessSigningSecretArn"},
+    ], f"{template_name}:{policy_id} must allow ONLY BetaInviteCodes + BetaAccessSigning ARNs"
+
+
+def test_f98_frontend_signing_key_isolation_and_cfn_rules() -> None:
+    """#58: Dedicated BetaAccessSigningSecretArn isolated from backend SessionSigningSecretArn."""
+    valid_secret_arn = (
+        "arn:aws:secretsmanager:eu-central-1:123456789012:secret:commerce-ai/prod/beta-sign-Ab12Cd"
+    )
+    for cfn_path, is_ecs in (
+        (APP_RUNNER_DIR / "cloudformation-apprunner.yaml", False),
+        (ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml", True),
+    ):
+        tmpl = _load_cfn_yaml(cfn_path)
+        params = tmpl["Parameters"]
+        assert "BetaAccessSigningSecretArn" in params, f"{cfn_path.name} missing param"
+        assert params["BetaAccessSigningSecretArn"]["Default"] == ""
+        pat = re.compile(params["BetaAccessSigningSecretArn"]["AllowedPattern"])
+        assert pat.fullmatch("") and pat.fullmatch(valid_secret_arn)
+        assert pat.fullmatch(valid_secret_arn + "*") is None
+        assert pat.fullmatch(valid_secret_arn + "?") is None
+
+        # Verify CFN Rules assertion enforcing non-empty distinct beta secrets when enabled
+        rules = tmpl.get("Rules", {})
+        beta_rule = rules.get("BetaAccessRequiresDedicatedSecrets")
+        assert isinstance(beta_rule, dict), f"{cfn_path.name} missing CFN Rules beta gate check"
+        assert beta_rule.get("RuleCondition") == {
+            "Fn::Equals": [{"Ref": "BetaAccessEnabled"}, "true"]
+        }
+        assertions = beta_rule.get("Assertions", [])
+        assert len(assertions) >= 3
+        assert_exprs = [a.get("Assert") for a in assertions if isinstance(a, dict)]
+        assert {
+            "Fn::Not": [{"Fn::Equals": [{"Ref": "BetaInviteCodesSecretArn"}, ""]}]
+        } in assert_exprs
+        assert {
+            "Fn::Not": [{"Fn::Equals": [{"Ref": "BetaAccessSigningSecretArn"}, ""]}]
+        } in assert_exprs
+        assert {
+            "Fn::Not": [
+                {
+                    "Fn::Equals": [
+                        {"Ref": "BetaAccessSigningSecretArn"},
+                        {"Ref": "SessionSigningSecretArn"},
+                    ]
+                }
+            ]
+        } in assert_exprs
+
+        _assert_frontend_never_receives_session_signing_secret(
+            tmpl, template_name=cfn_path.name, is_ecs=is_ecs
+        )
+
+        # Negative check: leaking SessionSigningSecretArn into frontend policy must fail audit
+        mutated = copy.deepcopy(tmpl)
+        policy_id = "FrontendBetaSecretsPolicy" if is_ecs else "AppRunnerFrontendBetaSecretsPolicy"
+        mutated["Resources"][policy_id]["Properties"]["PolicyDocument"]["Statement"][0]["Resource"][
+            1
+        ] = {"Ref": "SessionSigningSecretArn"}
+        with pytest.raises(AssertionError, match="SessionSigningSecretArn"):
+            _assert_frontend_never_receives_session_signing_secret(
+                mutated, template_name="mutated", is_ecs=is_ecs
+            )
+
+    # Declarative frontend manifests and docker-compose.yml must never reuse session signing key
+    ar_fe = _load_plain_yaml(APP_RUNNER_DIR / "apprunner-frontend.yaml")
+    ar_fe_secrets = ar_fe["service"]["runtimeEnvironmentSecrets"]
+    assert "beta-access-signing-secret" in ar_fe_secrets["BETA_ACCESS_SIGNING_SECRET"]
+    assert "session-signing-secret" not in json.dumps(ar_fe)
+
+    ecs_fe = _load_json(ECS_FARGATE_DIR / "task-definition-frontend.json")
+    ecs_fe_secrets = {
+        s["name"]: s["valueFrom"] for s in ecs_fe["containerDefinitions"][0]["secrets"]
+    }
+    assert "beta-access-signing-secret" in ecs_fe_secrets["BETA_ACCESS_SIGNING_SECRET"]
+    assert "session-signing-secret" not in json.dumps(ecs_fe)
+
+    compose = _load_plain_yaml(COMPOSE_PATH)
+    fe_compose_env = _parse_compose_env(compose["services"]["frontend"]["environment"])
+    assert "BETA_ACCESS_SIGNING_SECRET" in fe_compose_env
+    assert "SESSION_SIGNING_SECRET" not in fe_compose_env
+    assert "SESSION_SIGNING_SECRET" not in fe_compose_env["BETA_ACCESS_SIGNING_SECRET"]
 
 
 def test_f19_negative_apprunner_frontend_sg_db_egress_fails() -> None:

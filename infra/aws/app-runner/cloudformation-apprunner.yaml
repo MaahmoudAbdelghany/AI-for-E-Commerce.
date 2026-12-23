@@ -292,13 +292,41 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
-    Description: Optional AWS Secrets Manager ARN storing comma-separated BETA_INVITE_CODES for closed-beta invite gate (F-98).
+    Description: Optional AWS Secrets Manager ARN storing comma-separated BETA_INVITE_CODES for closed-beta invite gate (required when BetaAccessEnabled=true, F-98).
+
+  BetaAccessSigningSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: Dedicated AWS Secrets Manager ARN storing >=32-byte BETA_ACCESS_SIGNING_SECRET for frontend BFF beta cookie signing (distinct from backend SessionSigningSecretArn; required when BetaAccessEnabled=true, F-98).
 
   SecretsKmsKeyArn:
     Type: String
     Default: ""
     AllowedPattern: "^$|^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[^*?]+$"
     Description: Optional customer-managed KMS key ARN if Secrets Manager secrets use a CMK (grants kms:Decrypt via Secrets Manager, F-02).
+
+Rules:
+  BetaAccessRequiresDedicatedSecrets:
+    RuleCondition: !Equals
+      - !Ref BetaAccessEnabled
+      - "true"
+    Assertions:
+      - Assert: !Not
+          - !Equals
+            - !Ref BetaInviteCodesSecretArn
+            - ""
+        AssertDescription: "BetaInviteCodesSecretArn must be provided when BetaAccessEnabled is true."
+      - Assert: !Not
+          - !Equals
+            - !Ref BetaAccessSigningSecretArn
+            - ""
+        AssertDescription: "BetaAccessSigningSecretArn must be provided when BetaAccessEnabled is true."
+      - Assert: !Not
+          - !Equals
+            - !Ref BetaAccessSigningSecretArn
+            - !Ref SessionSigningSecretArn
+        AssertDescription: "BetaAccessSigningSecretArn must be distinct from SessionSigningSecretArn to preserve frontend/backend signing-key isolation."
 
 Conditions:
   HasBackendEcrRepoArn: !Not
@@ -321,6 +349,13 @@ Conditions:
     - !Equals
       - !Ref BetaInviteCodesSecretArn
       - ""
+  HasBetaAccessSigningSecret: !Not
+    - !Equals
+      - !Ref BetaAccessSigningSecretArn
+      - ""
+  HasFrontendBetaSecrets: !And
+    - Condition: HasBetaInviteCodesSecret
+    - Condition: HasBetaAccessSigningSecret
   HasSecretsKmsKey: !Not
     - !Equals
       - !Ref SecretsKmsKeyArn
@@ -435,7 +470,7 @@ Resources:
 
   AppRunnerFrontendBetaSecretsPolicy:
     Type: AWS::IAM::Policy
-    Condition: HasBetaInviteCodesSecret
+    Condition: HasFrontendBetaSecrets
     Properties:
       PolicyName: ScopedFrontendBetaGateSecretsRead
       Roles:
@@ -449,7 +484,7 @@ Resources:
               - secretsmanager:GetSecretValue
             Resource:
               - !Ref BetaInviteCodesSecretArn
-              - !Ref SessionSigningSecretArn
+              - !Ref BetaAccessSigningSecretArn
           - !If
             - HasSecretsKmsKey
             - Sid: DecryptBetaSecretsKmsKey
@@ -748,11 +783,11 @@ Resources:
               - Name: BETA_ACCESS_ENABLED
                 Value: !Ref BetaAccessEnabled
             RuntimeEnvironmentSecrets: !If
-              - HasBetaInviteCodesSecret
+              - HasFrontendBetaSecrets
               - - Name: BETA_INVITE_CODES
                   Value: !Ref BetaInviteCodesSecretArn
                 - Name: BETA_ACCESS_SIGNING_SECRET
-                  Value: !Ref SessionSigningSecretArn
+                  Value: !Ref BetaAccessSigningSecretArn
               - !Ref AWS::NoValue
       InstanceConfiguration:
         Cpu: "1 vCPU"

@@ -51,4 +51,4 @@ service:
     BETA_ACCESS_ENABLED: "true"
   runtimeEnvironmentSecrets:
     BETA_INVITE_CODES: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-invite-codes"
-    BETA_ACCESS_SIGNING_SECRET: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
+    BETA_ACCESS_SIGNING_SECRET: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-access-signing-secret"

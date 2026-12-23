@@ -122,6 +122,7 @@ services:
       TRUST_PROXY_HEADERS: "false"
       BETA_ACCESS_ENABLED: ${BETA_ACCESS_ENABLED:-false}
       BETA_INVITE_CODES: ${BETA_INVITE_CODES:-}
+      # Dedicated frontend beta-cookie signing key; NEVER reuse backend SESSION_SIGNING_SECRET.
       BETA_ACCESS_SIGNING_SECRET: ${BETA_ACCESS_SIGNING_SECRET:-}
     healthcheck:
       test:

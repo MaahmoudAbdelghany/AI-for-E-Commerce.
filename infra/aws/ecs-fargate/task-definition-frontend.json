@@ -73,7 +73,7 @@
         },
         {
           "name": "BETA_ACCESS_SIGNING_SECRET",
-          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-access-signing-secret"
         }
       ],
       "healthCheck": {
