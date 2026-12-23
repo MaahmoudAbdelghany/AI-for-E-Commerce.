@@ -1,7 +1,7 @@
 # Project Roadmap — AI for E-Commerce
 
 > **Living Document**: Managed through Spec-Driven Development (`sdd-phase`, `sdd-feature-spec`, and `sdd-replan`).
-> Strategy: Ship a lean, low-cost, production-grade **MVP** across 6 focused phases (Phases 1–4 core product + Phases 5–6 security, cost, streaming, and operations hardening, plus `v0.1.0-rc3` closed-beta launch-review hardening and 4 controlled GA deferrals in [`spec/deferrals.md`](deferrals.md)) before expanding into B2B connectors and messaging channels.
+> Strategy: Ship a lean, low-cost, production-grade **MVP** across 6 focused phases (Phases 1–4 core product + Phases 5–6 security, cost, streaming, and operations hardening, plus `v0.1.0-rc3` closed-beta launch-review hardening and 3 controlled GA deferrals in [`spec/deferrals.md`](deferrals.md)) before expanding into B2B connectors and messaging channels.
 
 ---
 

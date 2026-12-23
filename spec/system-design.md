@@ -3,7 +3,7 @@
 > **Status**: v1.2 (derived from `/grill-me` design interview 2026-11-22; updated with Phases 5–6 implementation and `v0.1.0-rc3` launch-review hardening 2026-12-22)
 > **Framework**: *AI System Design* companion guide (Codebasics) — Requirements & Estimation → 11 Building Blocks → Complete Architecture → Pre-Launch Checklist.
 > **Complements**: [`mission.md`](mission.md) (what/why), [`tech.md`](tech.md) (stack & invariants), [`architecture.md`](architecture.md) (current HLD & ADRs), [`roadmap.md`](roadmap.md), [`deferrals.md`](deferrals.md).
-> **Scope rule**: Gaps `G1`–`G11` are implemented across **Phase 5** and **Phase 6** and hardened under the `v0.1.0-rc3` Closed-Beta launch review; `G12` remains in the Post-MVP Expansion Horizon, and 4 non-floor GA Minors are tracked in [`spec/deferrals.md`](deferrals.md) (`4/10`).
+> **Scope rule**: Gaps `G1`–`G11` are implemented across **Phase 5** and **Phase 6** and hardened under the `v0.1.0-rc3` Closed-Beta launch review; `G12` remains in the Post-MVP Expansion Horizon, and 3 non-floor GA Minors are tracked in [`spec/deferrals.md`](deferrals.md) (`3/10`; `F-58` GA pre-LLM L2 ordering is scoped as `N/A — Closed Beta §0; GA launch gate`).
 
 ---
 
@@ -298,7 +298,7 @@ Message: *"عايز سماعة بلوتوث أنكر من نون مصر بأرخ
 | 3 | Every user authenticated; identity enforced in tools | ✅ | Signed anonymous sessions (`X-Session-Token` + `HttpOnly` cookie, `DELETE /api/v1/session`, `TELEMETRY_HMAC_KEY`) + Closed-Beta invite gate (`BETA_ACCESS_ENABLED`) |
 | 4 | Per-user rate limits & quotas | ✅ | WAF `/api/`, 60 RPM + 150/session/d + 500/IP/d (keyed-HMAC IP/session keys) + fail-closed `$5/day` spend cap |
 | 5 | Input/output guardrails + signed-off "never say" list | ⚠️ | Scope, regional PII/IBAN, dialect injections, `/search` guardrails & Never-Say Policy v1.0 implemented; **Pending Project Owner named sign-off `[H]`** (`F-42`) |
-| 6 | Cache policy (what, threshold, expiry, invalidation) | ✅ | L1/L2 mode-isolated & version-keyed caches + prompt prefix layout (pre-LLM L2 GA optimization deferred in `spec/deferrals.md` as `F-58`) |
+| 6 | Cache policy (what, threshold, expiry, invalidation) | ✅ | L1/L2 mode-isolated & version-keyed caches + prompt prefix layout (pre-LLM L2 GA optimization scoped as `N/A — Closed Beta §0; GA launch gate` per `F-58`) |
 | 7 | Freshness target per data source | ✅ | `1800s` normal / `600s` `SALE_MODE` TTL + localized "last updated" timestamps on cards |
 | 8 | Escalation rules | ✅ | Explicitly N/A (`D9`, read-only advisor) |
 | 9 | Router → cheapest sufficient approach | ✅ | Tier-0 deterministic router -> Tier-1 `groq/openai/gpt-oss-20b` -> `gemini/gemini-2.5-flash-lite` + `EXPLAIN_MODE=template` default |

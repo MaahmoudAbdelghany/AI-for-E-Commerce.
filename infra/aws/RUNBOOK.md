@@ -214,10 +214,11 @@ echo "FrontendImageUri=${ECR_REGISTRY}/commerce-ai-frontend@${FRONTEND_DIGEST}"
 
 The offline CI workflow (`.github/workflows/ci.yml`) runs with `permissions: contents: read`, zero cloud credentials, `timeout-minutes` on every job, `persist-credentials: false`, SCA audits (`pip-audit`, `npm audit --omit=dev`), `cfn-lint`, and offline container boot smoke probes (`/livez`, `/readyz`, `/api/livez`).
 
-Automated image publishing lives in **`.github/workflows/release.yml`** (triggered manually via `workflow_dispatch` or on `v*.*.*` git tags), authenticating via **GitHub OIDC** (`permissions: { id-token: write, contents: read }`, `persist-credentials: false`, `timeout-minutes: 25`) and recording immutable `@sha256:` digests in the job summary and `ecr-release-digests` artifact:
+Automated image publishing lives in **`.github/workflows/release.yml`** (triggered manually via `workflow_dispatch` on `main` or on `v*.*.*` git tags), running inside the protected GitHub **`release`** environment (`environment: release`, with top-level `permissions: { contents: read }`, job-scoped `id-token: write`, `if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')`, `persist-credentials: false`, `timeout-minutes: 25`) and recording immutable `@sha256:` digests in the job summary and `ecr-release-digests` artifact:
 
-1. Create the GitHub OIDC identity provider in IAM (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`).
-2. Create IAM role `commerce-ai-github-ecr-push` trusting your repository's `main` branch and `v*.*.*` tags:
+1. In GitHub repository **Settings -> Environments**, create a **`release`** environment with **Required reviewers** enabled and **Deployment branches and tags** restricted to `main` and `v*.*.*` tags.
+2. Create the GitHub OIDC identity provider in IAM (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`).
+3. Create IAM role `commerce-ai-github-ecr-push` with an exact `StringEquals` trust policy scoped strictly to `repo:<GITHUB_ORG>/<GITHUB_REPO>:environment:release`:
    ```json
    {
      "Version": "2012-10-17",
@@ -230,21 +231,16 @@ Automated image publishing lives in **`.github/workflows/release.yml`** (trigger
          "Action": "sts:AssumeRoleWithWebIdentity",
          "Condition": {
            "StringEquals": {
-             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
-           },
-           "StringLike": {
-             "token.actions.githubusercontent.com:sub": [
-               "repo:<GITHUB_ORG>/<GITHUB_REPO>:ref:refs/heads/main",
-               "repo:<GITHUB_ORG>/<GITHUB_REPO>:ref:refs/tags/v*"
-             ]
+             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+             "token.actions.githubusercontent.com:sub": "repo:<GITHUB_ORG>/<GITHUB_REPO>:environment:release"
            }
          }
        }
      ]
    }
    ```
-3. Attach a least-privilege ECR push policy granting `ecr:GetAuthorizationToken` plus repository-scoped `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`, and `ecr:DescribeImages` on `arn:aws:ecr:<REGION>:<ACCOUNT_ID>:repository/commerce-ai-backend` and `.../commerce-ai-frontend` only.
-4. Configure repository variable (or secret) `AWS_ECR_PUSH_ROLE_ARN` and optional variable `AWS_REGION` in GitHub Actions settings.
+4. Attach a least-privilege ECR push policy granting `ecr:GetAuthorizationToken` plus repository-scoped `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`, and `ecr:DescribeImages` on `arn:aws:ecr:<REGION>:<ACCOUNT_ID>:repository/commerce-ai-backend` and `.../commerce-ai-frontend` only.
+5. Configure environment/repository secret or variable `AWS_ECR_PUSH_ROLE_ARN` and optional variable `AWS_REGION` in the `release` environment settings.
 
 ### 3.4 Staging vs Production Isolation Checklist (`F-73`)
 

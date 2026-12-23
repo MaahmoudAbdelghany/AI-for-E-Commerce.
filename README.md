@@ -10,7 +10,7 @@ Instead of relying on an LLM to do price math or sift through noisy listings, th
 
 - **Implementation:** Roadmap **Phases 1–6 (15 features)** are implemented and merged on `main` (see [`spec/roadmap.md`](spec/roadmap.md) and [`CHANGELOG.md`](CHANGELOG.md)).
 - **Release Stage:** Release candidate **`v0.1.0-rc3`** is an **invite-only closed-beta** candidate (`EG` / `SA` / `AE`, `<= 200` invited testers, `$5.00/day` default spend cap) undergoing pre-launch readiness verification and has **not yet been publicly released**.
-- **Verification Scope:** The offline automated quality, security/CVE, unit/integration, frontend, container, and golden Arabic/English evaluation suites pass 100% offline without external API keys. Four non-floor GA-scale Minors are tracked explicitly in [`spec/deferrals.md`](spec/deferrals.md) (`4/10` within Standard cap). External provider billing caps, monitored support/on-call inbox configuration, AWS staging rehearsal, and regional legal counsel review (for public launch) remain operator `[H]` sign-off gates.
+- **Verification Scope:** The offline automated quality, security/CVE, unit/integration, frontend, container, and golden Arabic/English evaluation suites pass 100% offline without external API keys. Three non-floor GA-scale Minors are tracked explicitly in [`spec/deferrals.md`](spec/deferrals.md) (`3/10` within Standard cap; `F-58` is scoped as `N/A — Closed Beta §0; GA launch gate`). External provider billing caps, monitored support/on-call inbox configuration, AWS staging rehearsal, and regional legal counsel review (for public launch) remain operator `[H]` sign-off gates.
 
 ---
 
@@ -240,7 +240,7 @@ npm --prefix frontend run build
 
 - **Core Offline CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs locked backend checks, single-pass golden Arabic/English evals, `pip-audit` (enforcing zero prod CVEs with documented `F-15` unpatched `orjson` exception), `cfn-lint` on `infra/aws/**/cloudformation-*.yaml`, frontend `npm audit --omit=dev` + lint/typecheck/tests/standalone build, `docker compose config`, Docker builds, and offline container boot smoke checks against `/livez`, `/readyz`, `/api/livez`, and `/api/health`.
 - **Weekly Live Eval Gate ([`.github/workflows/live-evals.yml`](.github/workflows/live-evals.yml)):** Runs Monday `06:00 UTC` or on manual `workflow_dispatch` (`LIVE_EVAL_OPT_IN=1`, `SERPER_NUM_RESULTS=10`, `$0.0010`/credit, Groq-primary/Gemini-fallback routing, `max_cost_usd` hard-clamped `<= $2.00`, `>= 90%` pass threshold). Scheduled runs **fail loud (`exit 1`)** if `SERPER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is missing, and automatically open or update a labeled `live-eval-failure` GitHub Issue on scheduled failures.
-- **OIDC ECR Release Publisher ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Manual (`workflow_dispatch`) and tag-triggered (`v*.*.*`) workflow authenticating via AWS OIDC to build `linux/amd64` backend & frontend images, push immutable tags to shared bootstrap ECR repositories, and publish immutable `@sha256:` image digests in the workflow summary and artifact for build-once staging -> production promotion.
+- **OIDC ECR Release Publisher ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Manual (`workflow_dispatch` on `main`) and tag-triggered (`v*.*.*`) workflow gated behind the protected GitHub `release` environment (`environment: release`, job-scoped `id-token: write`) authenticating via AWS OIDC to build `linux/amd64` backend & frontend images, push immutable tags to shared bootstrap ECR repositories, and publish immutable `@sha256:` image digests in the workflow summary and artifact for build-once staging -> production promotion.
 
 ---
 
@@ -278,7 +278,7 @@ uv run --directory backend locust -f loadtest/locustfile.py --headless -u 10 -r 
 | [`spec/roadmap.md`](spec/roadmap.md) | Implemented Phases 1–6 (15 features) and post-MVP expansion horizon |
 | [`spec/sdd-profile.md`](spec/sdd-profile.md) | Verified repository commands, quality gates, sensitive areas, and launch-review profile |
 | [`spec/system-design.md`](spec/system-design.md) | Production system design, quotas, caching layers, Never-Say Policy v1.0, and operational SLOs |
-| [`spec/deferrals.md`](spec/deferrals.md) | Controlled deferral register (`4/10` human-approved non-floor GA Minors for Closed Beta) |
+| [`spec/deferrals.md`](spec/deferrals.md) | Controlled deferral register (`3/10` human-approved non-floor GA Minors for Closed Beta) |
 | [`CHANGELOG.md`](CHANGELOG.md) | Phase-by-phase and `v0.1.0-rc3` launch-review stakeholder & security changelog |
 | [`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md) | Local Docker verification, RDS/Redis security & PITR backup, ECR/OIDC release, rotation, rollbacks, and Sale-Day Playbook |
 
