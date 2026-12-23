@@ -16,7 +16,7 @@
   "containerDefinitions": [
     {
       "name": "backend",
-      "image": "<ACCOUNT_ID>.dkr.ecr.me-central-1.amazonaws.com/commerce-ai-production-backend:<GIT_SHA>",
+      "image": "<ACCOUNT_ID>.dkr.ecr.me-central-1.amazonaws.com/commerce-ai-backend@sha256:<IMAGE_DIGEST>",
       "essential": true,
       "user": "10001:10001",
       "readonlyRootFilesystem": true,
@@ -46,6 +46,10 @@
           "value": "production"
         },
         {
+          "name": "APP_RELEASE",
+          "value": "0.1.0-rc3"
+        },
+        {
           "name": "LOG_LEVEL",
           "value": "INFO"
         },
@@ -55,15 +59,79 @@
         },
         {
           "name": "CATALOG_MODE",
-          "value": "auto"
+          "value": "serper"
         },
         {
           "name": "LLM_MODE",
-          "value": "auto"
+          "value": "live"
+        },
+        {
+          "name": "EXPLAIN_MODE",
+          "value": "template"
         },
         {
           "name": "OBSERVABILITY_MODE",
-          "value": "auto"
+          "value": "langfuse"
+        },
+        {
+          "name": "LLM_PRIMARY_MODEL",
+          "value": "groq/openai/gpt-oss-20b"
+        },
+        {
+          "name": "LLM_FALLBACK_MODEL",
+          "value": "gemini/gemini-2.5-flash-lite"
+        },
+        {
+          "name": "LLM_TIMEOUT_SECONDS",
+          "value": "0.85"
+        },
+        {
+          "name": "LLM_FALLBACK_TIMEOUT_SECONDS",
+          "value": "0.75"
+        },
+        {
+          "name": "SERPER_TIMEOUT_SECONDS",
+          "value": "2.2"
+        },
+        {
+          "name": "SERPER_NUM_RESULTS",
+          "value": "10"
+        },
+        {
+          "name": "SERPER_COST_PER_CALL_USD",
+          "value": "0.0010"
+        },
+        {
+          "name": "REQUEST_DEADLINE_SECONDS",
+          "value": "3.0"
+        },
+        {
+          "name": "DISTRIBUTED_LOCK_TTL_MS",
+          "value": "3500"
+        },
+        {
+          "name": "DAILY_SPEND_CAP_USD",
+          "value": "5.00"
+        },
+        {
+          "name": "DAILY_SESSION_QUOTA",
+          "value": "50"
+        },
+        {
+          "name": "DAILY_IP_QUOTA",
+          "value": "500"
+        },
+        {
+          "name": "BETA_ACCESS_ENABLED",
+          "value": "true"
+        },
+        {
+          "name": "CATALOG_VERSION",
+          "value": "1"
+        },
+        {
+          "name": "LANGFUSE_HOST",
+          "value": "https://cloud.langfuse.com"
         },
         {
           "name": "RATE_LIMIT_RPM",
@@ -71,11 +139,27 @@
         },
         {
           "name": "RATE_LIMIT_KEY_PREFIX",
-          "value": "commerce_ai:rl"
+          "value": "commerce-ai:production:rl"
         },
         {
           "name": "RATE_LIMIT_REDIS_COOLDOWN_SECONDS",
           "value": "30.0"
+        },
+        {
+          "name": "QUOTA_KEY_PREFIX",
+          "value": "commerce-ai:production:quota"
+        },
+        {
+          "name": "SPEND_LEDGER_KEY_PREFIX",
+          "value": "commerce-ai:production:spend"
+        },
+        {
+          "name": "FEEDBACK_KEY_PREFIX",
+          "value": "commerce-ai:production:feedback"
+        },
+        {
+          "name": "DISTRIBUTED_LOCK_KEY_PREFIX",
+          "value": "commerce-ai:production:lock:catalog"
         },
         {
           "name": "TRUSTED_PROXY_CIDRS",
@@ -118,17 +202,29 @@
         {
           "name": "LANGFUSE_SECRET_KEY",
           "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/langfuse-secret-key"
+        },
+        {
+          "name": "SESSION_SIGNING_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
+        },
+        {
+          "name": "TELEMETRY_HMAC_KEY",
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/telemetry-hmac-key"
+        },
+        {
+          "name": "BETA_INVITE_CODES",
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-invite-codes"
         }
       ],
       "healthCheck": {
         "command": [
           "CMD-SHELL",
-          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\" || exit 1"
+          "python -c \"import urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8000/livez', timeout=3); assert resp.status == 200\" || exit 1"
         ],
         "interval": 30,
         "timeout": 5,
         "retries": 3,
-        "startPeriod": 15
+        "startPeriod": 30
       },
       "logConfiguration": {
         "logDriver": "awslogs",

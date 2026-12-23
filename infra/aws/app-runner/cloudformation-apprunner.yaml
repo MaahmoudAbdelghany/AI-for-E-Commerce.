@@ -1,10 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  AI for E-Commerce — Topology A: AWS App Runner MVP Stack (Target Region: eu-central-1).
-  Provisions ECR repositories, least-privilege IAM AccessRole and scoped InstanceRoles,
-  private VPC Connector with DNS egress, VPC Interface Endpoint and VpcIngressConnection
-  for private backend routing, capped AutoScalingConfiguration, and backend/frontend
-  App Runner services backed by AWS Secrets Manager.
+  AI for E-Commerce — Topology A: AWS App Runner Closed-Beta/MVP Stack (Target Region: eu-central-1).
+  Pulls digest-pinned images from the shared bootstrap ECR stack (infra/aws/shared/cloudformation-ecr.yaml),
+  enforces split Frontend/Backend VPC Connectors and Security Groups (zero direct DB/Redis egress from
+  the public frontend), protects the public frontend with a Regional AWS WAFv2 WebACL, keeps the backend
+  strictly private via VPC Interface Endpoint + VpcIngressConnection, pins explicit production modes and
+  approved LLM/Serper routing defaults, and injects runtime secrets strictly via least-privilege Secrets Manager IAM.
 
 Metadata:
   TargetRegion: eu-central-1
@@ -14,6 +15,7 @@ Parameters:
   ProjectName:
     Type: String
     Default: commerce-ai
+    AllowedPattern: "^[a-z0-9-]+$"
     Description: Logical project prefix for resource naming.
 
   Environment:
@@ -24,13 +26,19 @@ Parameters:
       - production
     Description: Deployment environment name.
 
+  AppRelease:
+    Type: String
+    Default: 0.1.0-rc3
+    AllowedPattern: "^[A-Za-z0-9._-]{1,64}$"
+    Description: Application release identifier exposed in structured telemetry and health probes.
+
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: Target VPC ID hosting private RDS PostgreSQL and ElastiCache Redis subnets.
 
   PrivateSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
-    Description: At least two private subnet IDs for the App Runner VPC Connector and VPC Endpoint.
+    Description: At least two private subnet IDs for the App Runner VPC Connectors and VPC Endpoint.
 
   VpcCidrBlock:
     Type: String
@@ -38,20 +46,121 @@ Parameters:
     AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
     Description: VPC CIDR block trusted by FastAPI alongside loopback for App Runner Envoy hop alignment.
 
+  BackendEcrRepositoryArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:ecr:[a-z0-9-]+:[0-9]{12}:repository/[a-z0-9._/-]+$"
+    Description: Optional shared backend ECR repository ARN from cloudformation-ecr.yaml (defaults to ${ProjectName}-backend).
+
+  FrontendEcrRepositoryArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:ecr:[a-z0-9-]+:[0-9]{12}:repository/[a-z0-9._/-]+$"
+    Description: Optional shared frontend ECR repository ARN from cloudformation-ecr.yaml (defaults to ${ProjectName}-frontend).
+
   BackendImageUri:
     Type: String
-    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/.+[:@].+$"
-    Description: Pre-pushed immutable git-SHA or digest ECR image URI for the backend container.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+    Description: Pre-pushed digest-pinned (@sha256:...) ECR image URI for the backend container (mutable tags rejected).
 
   FrontendImageUri:
     Type: String
-    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/.+[:@].+$"
-    Description: Pre-pushed immutable git-SHA or digest ECR image URI for the frontend container.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+    Description: Pre-pushed digest-pinned (@sha256:...) ECR image URI for the frontend container (mutable tags rejected).
 
   CorsAllowedOrigins:
     Type: String
     Default: https://app.example.com
     Description: Comma-separated allowed browser origins for backend CORS policy.
+
+  CatalogMode:
+    Type: String
+    Default: serper
+    AllowedValues:
+      - serper
+    Description: Explicit production catalog provider mode (rejects auto/seed in prod per F-68).
+
+  LlmMode:
+    Type: String
+    Default: live
+    AllowedValues:
+      - live
+    Description: Explicit production LLM mode (rejects auto/fake in prod per F-68).
+
+  ObservabilityMode:
+    Type: String
+    Default: langfuse
+    AllowedValues:
+      - langfuse
+      - noop
+    Description: Explicit production observability mode (rejects auto in prod per F-68).
+
+  ExplainMode:
+    Type: String
+    Default: template
+    AllowedValues:
+      - template
+      - auto
+      - llm
+    Description: Explanation mode pinned to template for unit-cost SLO compliance (F-57).
+
+  LlmPrimaryModel:
+    Type: String
+    Default: groq/openai/gpt-oss-20b
+    Description: Approved Bundle 1 primary LLM model pinned identically to AppSettings defaults (F-97, F-103).
+
+  LlmFallbackModel:
+    Type: String
+    Default: gemini/gemini-2.5-flash-lite
+    Description: Approved Bundle 1 fallback LLM model pinned identically to AppSettings defaults (F-97, F-103).
+
+  LlmTimeoutSeconds:
+    Type: Number
+    Default: 0.85
+    MinValue: 0.1
+    MaxValue: 5.0
+    Description: Primary LLM per-call timeout in seconds (coherent 3.0s budget, F-97, F-103).
+
+  LlmFallbackTimeoutSeconds:
+    Type: Number
+    Default: 0.75
+    MinValue: 0.1
+    MaxValue: 5.0
+    Description: Fallback LLM per-call timeout in seconds (coherent 3.0s budget, F-97, F-103).
+
+  SerperTimeoutSeconds:
+    Type: Number
+    Default: 2.2
+    MinValue: 0.2
+    MaxValue: 10.0
+    Description: Serper Shopping API timeout in seconds (F-92, F-103).
+
+  SerperNumResults:
+    Type: Number
+    Default: 10
+    MinValue: 10
+    MaxValue: 40
+    Description: Serper Shopping results per query (10 = 1 credit = $0.0010, F-57, F-103).
+
+  SerperCostPerCallUsd:
+    Type: Number
+    Default: 0.0010
+    MinValue: 0
+    Description: Per-credit Serper Shopping API cost in USD (Starter tier default 0.0010).
+
+  RequestDeadlineSeconds:
+    Type: Number
+    Default: 3.0
+    MinValue: 0.5
+    MaxValue: 15.0
+    Description: End-to-end per-request deadline budget in seconds (P95 <= 3.0s SLO, F-103).
+
+  DistributedLockTtlMs:
+    Type: Number
+    Default: 3500
+    MinValue: 500
+    MaxValue: 10000
+    Description: Redis distributed singleflight lock TTL in milliseconds (>= SerperTimeoutSeconds * 1000, F-92, F-103).
 
   RateLimitRpm:
     Type: Number
@@ -59,6 +168,44 @@ Parameters:
     MinValue: 1
     MaxValue: 10000
     Description: Per-client distributed sliding-window RPM ceiling enforced via Redis.
+
+  DailySpendCapUsd:
+    Type: Number
+    Default: 5.00
+    MinValue: 0
+    Description: Hard daily LLM + Serper spend cap in USD (closed-beta default $5.00/day, F-24).
+
+  DailySessionQuota:
+    Type: Number
+    Default: 50
+    MinValue: 0
+    Description: Daily per-session request quota (closed-beta default 50, F-24).
+
+  DailyIpQuota:
+    Type: Number
+    Default: 500
+    MinValue: 0
+    Description: Daily per-IP request quota (default 500, F-24).
+
+  BetaAccessEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enforce invite-only closed-beta access gate across BFF and backend (F-98).
+
+  CatalogVersion:
+    Type: String
+    Default: "1"
+    AllowedPattern: "^[A-Za-z0-9._-]{1,32}$"
+    Description: Cache-busting catalog schema/prompt version namespace (F-32).
+
+  LangfuseHost:
+    Type: String
+    Default: https://cloud.langfuse.com
+    AllowedPattern: "^https?://[^\\s]+$"
+    Description: Langfuse ingestion host URL (F-83).
 
   AutoScalingMinSize:
     Type: Number
@@ -89,78 +236,100 @@ Parameters:
       - "false"
     Description: Enable sale-day 10-minute price freshness TTL via backend SALE_MODE env var (redeploy to change).
 
-  SerperCostPerCallUsd:
-    Type: Number
-    Default: 0.0010
-    MinValue: 0
-    Description: Per-credit Serper Shopping API cost in USD (Starter tier default 0.0010).
-
   DatabaseUrlSecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing DATABASE_URL (no wildcards).
 
   RedisUrlSecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing REDIS_URL (no wildcards).
 
   SerperApiKeySecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing SERPER_API_KEY (no wildcards).
 
   GeminiApiKeySecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing GEMINI_API_KEY (no wildcards).
 
   GroqApiKeySecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing GROQ_API_KEY (no wildcards).
 
   LangfusePublicKeySecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing LANGFUSE_PUBLIC_KEY (no wildcards).
 
   LangfuseSecretKeySecretArn:
     Type: String
-    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*]+$"
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
     Description: Exact AWS Secrets Manager ARN storing LANGFUSE_SECRET_KEY (no wildcards).
 
+  SessionSigningSecretArn:
+    Type: String
+    AllowedPattern: "^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: Exact AWS Secrets Manager ARN storing >=32-byte SESSION_SIGNING_SECRET (required in staging/prod, F-02).
+
+  SessionSigningPreviousSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: Optional AWS Secrets Manager ARN storing previous SESSION_SIGNING_PREVIOUS_SECRET during zero-downtime key rotation (F-24).
+
+  TelemetryHmacKeySecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: Optional AWS Secrets Manager ARN storing dedicated TELEMETRY_HMAC_KEY (F-02).
+
+  BetaInviteCodesSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: Optional AWS Secrets Manager ARN storing comma-separated BETA_INVITE_CODES for closed-beta invite gate (F-98).
+
+  SecretsKmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[^*?]+$"
+    Description: Optional customer-managed KMS key ARN if Secrets Manager secrets use a CMK (grants kms:Decrypt via Secrets Manager, F-02).
+
+Conditions:
+  HasBackendEcrRepoArn: !Not
+    - !Equals
+      - !Ref BackendEcrRepositoryArn
+      - ""
+  HasFrontendEcrRepoArn: !Not
+    - !Equals
+      - !Ref FrontendEcrRepositoryArn
+      - ""
+  HasSessionSigningPreviousSecret: !Not
+    - !Equals
+      - !Ref SessionSigningPreviousSecretArn
+      - ""
+  HasTelemetryHmacKeySecret: !Not
+    - !Equals
+      - !Ref TelemetryHmacKeySecretArn
+      - ""
+  HasBetaInviteCodesSecret: !Not
+    - !Equals
+      - !Ref BetaInviteCodesSecretArn
+      - ""
+  HasSecretsKmsKey: !Not
+    - !Equals
+      - !Ref SecretsKmsKeyArn
+      - ""
+
 Resources:
-  BackendEcrRepository:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Sub "${ProjectName}-${Environment}-backend"
-      ImageTagMutability: IMMUTABLE
-      ImageScanningConfiguration:
-        ScanOnPush: true
-      EncryptionConfiguration:
-        EncryptionType: AES256
-      LifecyclePolicy:
-        LifecyclePolicyText: >-
-          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
-          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
-          "countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}
-
-  FrontendEcrRepository:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Sub "${ProjectName}-${Environment}-frontend"
-      ImageTagMutability: IMMUTABLE
-      ImageScanningConfiguration:
-        ScanOnPush: true
-      EncryptionConfiguration:
-        EncryptionType: AES256
-      LifecyclePolicy:
-        LifecyclePolicyText: >-
-          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
-          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
-          "countUnit":"days","countNumber":7},"action":{"type":"expire"}}]}
-
+  # =========================================================================
+  # Least-Privilege IAM Roles (Shared Bootstrap ECR Pull + Scoped Secrets)
+  # =========================================================================
   AppRunnerEcrAccessRole:
     Type: AWS::IAM::Role
     Properties:
@@ -182,7 +351,7 @@ Resources:
                 Action:
                   - ecr:GetAuthorizationToken
                 Resource: "*"
-              - Sid: PullProjectRepositoriesOnly
+              - Sid: PullSharedProjectRepositoriesOnly
                 Effect: Allow
                 Action:
                   - ecr:BatchCheckLayerAvailability
@@ -190,8 +359,14 @@ Resources:
                   - ecr:BatchGetImage
                   - ecr:DescribeImages
                 Resource:
-                  - !GetAtt BackendEcrRepository.Arn
-                  - !GetAtt FrontendEcrRepository.Arn
+                  - !If
+                    - HasBackendEcrRepoArn
+                    - !Ref BackendEcrRepositoryArn
+                    - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-backend"
+                  - !If
+                    - HasFrontendEcrRepoArn
+                    - !Ref FrontendEcrRepositoryArn
+                    - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-frontend"
 
   AppRunnerBackendInstanceRole:
     Type: AWS::IAM::Role
@@ -221,6 +396,30 @@ Resources:
                   - !Ref GroqApiKeySecretArn
                   - !Ref LangfusePublicKeySecretArn
                   - !Ref LangfuseSecretKeySecretArn
+                  - !Ref SessionSigningSecretArn
+                  - !If
+                    - HasSessionSigningPreviousSecret
+                    - !Ref SessionSigningPreviousSecretArn
+                    - !Ref AWS::NoValue
+                  - !If
+                    - HasTelemetryHmacKeySecret
+                    - !Ref TelemetryHmacKeySecretArn
+                    - !Ref AWS::NoValue
+                  - !If
+                    - HasBetaInviteCodesSecret
+                    - !Ref BetaInviteCodesSecretArn
+                    - !Ref AWS::NoValue
+              - !If
+                - HasSecretsKmsKey
+                - Sid: DecryptApprovedSecretsKmsKey
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource: !Ref SecretsKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
 
   AppRunnerFrontendInstanceRole:
     Type: AWS::IAM::Role
@@ -234,10 +433,42 @@ Resources:
               Service: tasks.apprunner.amazonaws.com
             Action: sts:AssumeRole
 
-  AppRunnerVpcConnectorSecurityGroup:
+  AppRunnerFrontendBetaSecretsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasBetaInviteCodesSecret
+    Properties:
+      PolicyName: ScopedFrontendBetaGateSecretsRead
+      Roles:
+        - !Ref AppRunnerFrontendInstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadBetaAccessGateSecretsOnly
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource:
+              - !Ref BetaInviteCodesSecretArn
+              - !Ref SessionSigningSecretArn
+          - !If
+            - HasSecretsKmsKey
+            - Sid: DecryptBetaSecretsKmsKey
+              Effect: Allow
+              Action:
+                - kms:Decrypt
+              Resource: !Ref SecretsKmsKeyArn
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+            - !Ref AWS::NoValue
+
+  # =========================================================================
+  # Split Network Isolation — Frontend cannot reach PostgreSQL or Redis (F-19)
+  # =========================================================================
+  BackendVpcConnectorSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Private egress security group for App Runner VPC Connector (no public ingress)
+      GroupDescription: Private egress security group for Backend App Runner VPC Connector (DB, Redis, DNS, HTTPS; no public ingress)
       VpcId: !Ref VpcId
       SecurityGroupEgress:
         - IpProtocol: udp
@@ -254,37 +485,78 @@ Resources:
           FromPort: 5432
           ToPort: 5432
           CidrIp: !Ref VpcCidrBlock
-          Description: PostgreSQL access inside VPC
+          Description: Private PostgreSQL access inside VPC
         - IpProtocol: tcp
           FromPort: 6379
           ToPort: 6379
           CidrIp: !Ref VpcCidrBlock
-          Description: Redis access inside VPC
+          Description: Private Redis access inside VPC
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          Description: Outbound HTTPS to VPC Interface Endpoint and external LLM, Search, and Observability APIs
+          Description: Outbound HTTPS to external LLM, Search, Observability, and Secrets Manager APIs
+
+  FrontendVpcConnectorSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Isolated egress security group for Frontend App Runner VPC Connector (DNS and private backend endpoint ONLY; zero DB/Redis egress)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidrBlock
+          Description: Route 53 VPC DNS resolution (UDP)
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: !Ref VpcCidrBlock
+          Description: Route 53 VPC DNS resolution (TCP)
 
   AppRunnerVpcEndpointSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Private security group for App Runner VPC Interface Endpoint (no public ingress)
+      GroupDescription: Private security group for App Runner VPC Interface Endpoint (ingress from Frontend VPC Connector only)
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
-          SourceSecurityGroupId: !Ref AppRunnerVpcConnectorSecurityGroup
-          Description: Allow private HTTPS exclusively from App Runner VPC Connector
+          SourceSecurityGroupId: !Ref FrontendVpcConnectorSg
+          Description: Allow private HTTPS exclusively from Frontend App Runner VPC Connector
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 127.0.0.1/32
+          Description: Suppress implicit 0.0.0.0/0 egress (interface endpoint uses stateful return traffic only)
 
-  AppRunnerVpcConnector:
+  FrontendToVpcEndpointHttpsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref FrontendVpcConnectorSg
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref AppRunnerVpcEndpointSecurityGroup
+      Description: Allow private HTTPS exclusively to App Runner VPC Interface Endpoint
+
+  BackendVpcConnector:
     Type: AWS::AppRunner::VpcConnector
     Properties:
-      VpcConnectorName: !Sub "${ProjectName}-${Environment}-vpc-connector"
+      VpcConnectorName: !Sub "${ProjectName}-${Environment}-be-vpc-conn"
       Subnets: !Ref PrivateSubnetIds
       SecurityGroups:
-        - !Ref AppRunnerVpcConnectorSecurityGroup
+        - !Ref BackendVpcConnectorSg
+
+  FrontendVpcConnector:
+    Type: AWS::AppRunner::VpcConnector
+    Properties:
+      VpcConnectorName: !Sub "${ProjectName}-${Environment}-fe-vpc-conn"
+      Subnets: !Ref PrivateSubnetIds
+      SecurityGroups:
+        - !Ref FrontendVpcConnectorSg
 
   AppRunnerRequestsVpcEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -305,6 +577,9 @@ Resources:
       MinSize: !Ref AutoScalingMinSize
       MaxSize: !Ref AutoScalingMaxSize
 
+  # =========================================================================
+  # Private Backend & WAF-Protected Public Frontend App Runner Services
+  # =========================================================================
   BackendAppRunnerService:
     Type: AWS::AppRunner::Service
     Properties:
@@ -322,26 +597,64 @@ Resources:
             RuntimeEnvironmentVariables:
               - Name: APP_ENV
                 Value: !Ref Environment
+              - Name: APP_RELEASE
+                Value: !Ref AppRelease
               - Name: LOG_LEVEL
                 Value: INFO
               - Name: LOG_JSON
                 Value: "true"
               - Name: CATALOG_MODE
-                Value: auto
+                Value: !Ref CatalogMode
               - Name: LLM_MODE
-                Value: auto
+                Value: !Ref LlmMode
               - Name: EXPLAIN_MODE
-                Value: template
+                Value: !Ref ExplainMode
               - Name: OBSERVABILITY_MODE
-                Value: auto
+                Value: !Ref ObservabilityMode
+              - Name: LLM_PRIMARY_MODEL
+                Value: !Ref LlmPrimaryModel
+              - Name: LLM_FALLBACK_MODEL
+                Value: !Ref LlmFallbackModel
+              - Name: LLM_TIMEOUT_SECONDS
+                Value: !Sub "${LlmTimeoutSeconds}"
+              - Name: LLM_FALLBACK_TIMEOUT_SECONDS
+                Value: !Sub "${LlmFallbackTimeoutSeconds}"
+              - Name: SERPER_TIMEOUT_SECONDS
+                Value: !Sub "${SerperTimeoutSeconds}"
+              - Name: SERPER_NUM_RESULTS
+                Value: !Sub "${SerperNumResults}"
               - Name: SERPER_COST_PER_CALL_USD
                 Value: !Sub "${SerperCostPerCallUsd}"
+              - Name: REQUEST_DEADLINE_SECONDS
+                Value: !Sub "${RequestDeadlineSeconds}"
+              - Name: DISTRIBUTED_LOCK_TTL_MS
+                Value: !Sub "${DistributedLockTtlMs}"
+              - Name: DAILY_SPEND_CAP_USD
+                Value: !Sub "${DailySpendCapUsd}"
+              - Name: DAILY_SESSION_QUOTA
+                Value: !Sub "${DailySessionQuota}"
+              - Name: DAILY_IP_QUOTA
+                Value: !Sub "${DailyIpQuota}"
+              - Name: BETA_ACCESS_ENABLED
+                Value: !Ref BetaAccessEnabled
+              - Name: CATALOG_VERSION
+                Value: !Ref CatalogVersion
+              - Name: LANGFUSE_HOST
+                Value: !Ref LangfuseHost
               - Name: RATE_LIMIT_RPM
                 Value: !Sub "${RateLimitRpm}"
               - Name: RATE_LIMIT_KEY_PREFIX
-                Value: commerce_ai:rl
+                Value: !Sub "${ProjectName}:${Environment}:rl"
               - Name: RATE_LIMIT_REDIS_COOLDOWN_SECONDS
                 Value: "30.0"
+              - Name: QUOTA_KEY_PREFIX
+                Value: !Sub "${ProjectName}:${Environment}:quota"
+              - Name: SPEND_LEDGER_KEY_PREFIX
+                Value: !Sub "${ProjectName}:${Environment}:spend"
+              - Name: FEEDBACK_KEY_PREFIX
+                Value: !Sub "${ProjectName}:${Environment}:feedback"
+              - Name: DISTRIBUTED_LOCK_KEY_PREFIX
+                Value: !Sub "${ProjectName}:${Environment}:lock:catalog"
               - Name: TRUSTED_PROXY_CIDRS
                 Value: !Sub "${VpcCidrBlock},127.0.0.1/32,::1/128"
               - Name: CORS_ALLOWED_ORIGINS
@@ -363,13 +676,30 @@ Resources:
                 Value: !Ref LangfusePublicKeySecretArn
               - Name: LANGFUSE_SECRET_KEY
                 Value: !Ref LangfuseSecretKeySecretArn
+              - Name: SESSION_SIGNING_SECRET
+                Value: !Ref SessionSigningSecretArn
+              - !If
+                - HasSessionSigningPreviousSecret
+                - Name: SESSION_SIGNING_PREVIOUS_SECRET
+                  Value: !Ref SessionSigningPreviousSecretArn
+                - !Ref AWS::NoValue
+              - !If
+                - HasTelemetryHmacKeySecret
+                - Name: TELEMETRY_HMAC_KEY
+                  Value: !Ref TelemetryHmacKeySecretArn
+                - !Ref AWS::NoValue
+              - !If
+                - HasBetaInviteCodesSecret
+                - Name: BETA_INVITE_CODES
+                  Value: !Ref BetaInviteCodesSecretArn
+                - !Ref AWS::NoValue
       InstanceConfiguration:
         Cpu: "1 vCPU"
         Memory: "2 GB"
         InstanceRoleArn: !GetAtt AppRunnerBackendInstanceRole.Arn
       HealthCheckConfiguration:
         Protocol: HTTP
-        Path: /health
+        Path: /livez
         Interval: 10
         Timeout: 5
         HealthyThreshold: 1
@@ -377,7 +707,7 @@ Resources:
       NetworkConfiguration:
         EgressConfiguration:
           EgressType: VPC
-          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+          VpcConnectorArn: !GetAtt BackendVpcConnector.VpcConnectorArn
         IngressConfiguration:
           IsPubliclyAccessible: false
 
@@ -415,13 +745,22 @@ Resources:
                 Value: !Sub "https://${BackendVpcIngressConnection.DomainName}"
               - Name: TRUST_PROXY_HEADERS
                 Value: "true"
+              - Name: BETA_ACCESS_ENABLED
+                Value: !Ref BetaAccessEnabled
+            RuntimeEnvironmentSecrets: !If
+              - HasBetaInviteCodesSecret
+              - - Name: BETA_INVITE_CODES
+                  Value: !Ref BetaInviteCodesSecretArn
+                - Name: BETA_ACCESS_SIGNING_SECRET
+                  Value: !Ref SessionSigningSecretArn
+              - !Ref AWS::NoValue
       InstanceConfiguration:
         Cpu: "1 vCPU"
         Memory: "2 GB"
         InstanceRoleArn: !GetAtt AppRunnerFrontendInstanceRole.Arn
       HealthCheckConfiguration:
         Protocol: HTTP
-        Path: /
+        Path: /api/livez
         Interval: 10
         Timeout: 5
         HealthyThreshold: 1
@@ -429,30 +768,131 @@ Resources:
       NetworkConfiguration:
         EgressConfiguration:
           EgressType: VPC
-          VpcConnectorArn: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+          VpcConnectorArn: !GetAtt FrontendVpcConnector.VpcConnectorArn
         IngressConfiguration:
           IsPubliclyAccessible: true
 
+  # =========================================================================
+  # AWS WAFv2 Regional WebACL attached to Public Frontend App Runner (F-19)
+  # =========================================================================
+  AppRunnerFrontendWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-apprunner-waf"
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${ProjectName}-${Environment}-apprunner-waf"
+        SampledRequestsEnabled: true
+      Rules:
+        - Name: ApiRateLimit300Per5Min
+          Priority: 1
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 300
+              EvaluationWindowSec: 300
+              AggregateKeyType: IP
+              ScopeDownStatement:
+                ByteMatchStatement:
+                  SearchString: /api/
+                  FieldToMatch:
+                    UriPath: {}
+                  TextTransformations:
+                    - Priority: 0
+                      Type: URL_DECODE
+                    - Priority: 1
+                      Type: NORMALIZE_PATH
+                    - Priority: 2
+                      Type: LOWERCASE
+                  PositionalConstraint: STARTS_WITH
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: ApiRateLimit300Per5Min
+            SampledRequestsEnabled: true
+        - Name: GlobalIpRateLimit2000Per5Min
+          Priority: 2
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 2000
+              EvaluationWindowSec: 300
+              AggregateKeyType: IP
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: GlobalIpRateLimit2000Per5Min
+            SampledRequestsEnabled: true
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 3
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesCommonRuleSet
+            SampledRequestsEnabled: true
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 4
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: AWSManagedRulesKnownBadInputsRuleSet
+            SampledRequestsEnabled: true
+
+  FrontendAppRunnerWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !GetAtt FrontendAppRunnerService.ServiceArn
+      WebACLArn: !GetAtt AppRunnerFrontendWebAcl.Arn
+
 Outputs:
-  BackendEcrRepositoryUri:
-    Description: ECR URI for the backend container image.
-    Value: !GetAtt BackendEcrRepository.RepositoryUri
-
-  FrontendEcrRepositoryUri:
-    Description: ECR URI for the frontend container image.
-    Value: !GetAtt FrontendEcrRepository.RepositoryUri
-
   BackendVpcIngressDomainName:
     Description: Private VPC Ingress domain name used by frontend BACKEND_API_URL.
     Value: !GetAtt BackendVpcIngressConnection.DomainName
 
   FrontendServiceUrl:
-    Description: Public App Runner frontend HTTPS URL.
+    Description: Public WAFv2-protected App Runner frontend HTTPS URL.
     Value: !GetAtt FrontendAppRunnerService.ServiceUrl
 
-  VpcConnectorArn:
-    Description: App Runner VPC Connector ARN for private DB/Redis connectivity.
-    Value: !GetAtt AppRunnerVpcConnector.VpcConnectorArn
+  FrontendWebAclArn:
+    Description: Regional AWS WAFv2 WebACL ARN attached to FrontendAppRunnerService.
+    Value: !GetAtt AppRunnerFrontendWebAcl.Arn
+
+  BackendVpcConnectorArn:
+    Description: Backend App Runner VPC Connector ARN for private DB/Redis connectivity.
+    Value: !GetAtt BackendVpcConnector.VpcConnectorArn
+
+  FrontendVpcConnectorArn:
+    Description: Isolated Frontend App Runner VPC Connector ARN (private backend endpoint only).
+    Value: !GetAtt FrontendVpcConnector.VpcConnectorArn
+
+  BackendSecurityGroupId:
+    Description: Backend VPC Connector Security Group ID to allowlist on RDS PostgreSQL and ElastiCache Redis.
+    Value: !Ref BackendVpcConnectorSg
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-apprunner-backend-sg-id"
+
+  FrontendSecurityGroupId:
+    Description: Isolated Frontend VPC Connector Security Group ID (zero DB/Redis egress).
+    Value: !Ref FrontendVpcConnectorSg
+
+  BackendLogGroupName:
+    Description: App Runner backend application CloudWatch Log Group name for observability stack wiring (F-66).
+    Value: !Sub "/aws/apprunner/${ProjectName}-${Environment}-backend/${BackendAppRunnerService.ServiceId}/application"
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-apprunner-backend-log-group"
 
   AutoScalingConfigurationArn:
     Description: Parameterized App Runner AutoScalingConfiguration ARN (closed-beta default MinSize 1, MaxSize 5; GA cap 10).

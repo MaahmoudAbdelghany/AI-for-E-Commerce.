@@ -1,4 +1,5 @@
 # Declarative AWS App Runner Backend Service Descriptor (eu-central-1)
+# Images are promoted strictly by immutable @sha256: digest from shared bootstrap ECR (F-65).
 # Secrets are injected strictly at runtime via AWS Secrets Manager ARNs (INV-01).
 version: "1.0"
 region: eu-central-1
@@ -6,7 +7,7 @@ service:
   name: commerce-ai-production-backend
   image:
     repositoryType: ECR
-    identifier: "<ACCOUNT_ID>.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-production-backend:<GIT_SHA>"
+    identifier: "<ACCOUNT_ID>.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend@sha256:<IMAGE_DIGEST>"
     port: 8000
   instance:
     cpu: "1 vCPU"
@@ -31,25 +32,47 @@ service:
         multiAz: "Managed by AWS App Runner"
   healthCheck:
     protocol: HTTP
-    path: /health
+    path: /livez
     intervalSeconds: 10
     timeoutSeconds: 5
     healthyThreshold: 1
     unhealthyThreshold: 5
   network:
     egressType: VPC
+    vpcConnector: commerce-ai-production-be-vpc-conn
     isPubliclyAccessible: false
     vpcIngressConnection: true
   runtimeEnvironmentVariables:
     APP_ENV: production
+    APP_RELEASE: "0.1.0-rc3"
     LOG_LEVEL: INFO
     LOG_JSON: "true"
-    CATALOG_MODE: auto
-    LLM_MODE: auto
-    OBSERVABILITY_MODE: auto
+    CATALOG_MODE: serper
+    LLM_MODE: live
+    EXPLAIN_MODE: template
+    OBSERVABILITY_MODE: langfuse
+    LLM_PRIMARY_MODEL: "groq/openai/gpt-oss-20b"
+    LLM_FALLBACK_MODEL: "gemini/gemini-2.5-flash-lite"
+    LLM_TIMEOUT_SECONDS: "0.85"
+    LLM_FALLBACK_TIMEOUT_SECONDS: "0.75"
+    SERPER_TIMEOUT_SECONDS: "2.2"
+    SERPER_NUM_RESULTS: "10"
+    SERPER_COST_PER_CALL_USD: "0.0010"
+    REQUEST_DEADLINE_SECONDS: "3.0"
+    DISTRIBUTED_LOCK_TTL_MS: "3500"
+    DAILY_SPEND_CAP_USD: "5.00"
+    DAILY_SESSION_QUOTA: "50"
+    DAILY_IP_QUOTA: "500"
+    BETA_ACCESS_ENABLED: "true"
+    CATALOG_VERSION: "1"
+    LANGFUSE_HOST: "https://cloud.langfuse.com"
     RATE_LIMIT_RPM: "60"
-    RATE_LIMIT_KEY_PREFIX: commerce_ai:rl
+    RATE_LIMIT_KEY_PREFIX: "commerce-ai:production:rl"
     RATE_LIMIT_REDIS_COOLDOWN_SECONDS: "30.0"
+    QUOTA_KEY_PREFIX: "commerce-ai:production:quota"
+    SPEND_LEDGER_KEY_PREFIX: "commerce-ai:production:spend"
+    FEEDBACK_KEY_PREFIX: "commerce-ai:production:feedback"
+    DISTRIBUTED_LOCK_KEY_PREFIX: "commerce-ai:production:lock:catalog"
     TRUSTED_PROXY_CIDRS: "10.0.0.0/16,127.0.0.1/32,::1/128"
     CORS_ALLOWED_ORIGINS: "https://app.example.com"
     SALE_MODE: "false"
@@ -61,3 +84,6 @@ service:
     GROQ_API_KEY: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/groq-api-key"
     LANGFUSE_PUBLIC_KEY: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/langfuse-public-key"
     LANGFUSE_SECRET_KEY: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/langfuse-secret-key"
+    SESSION_SIGNING_SECRET: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
+    TELEMETRY_HMAC_KEY: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/telemetry-hmac-key"
+    BETA_INVITE_CODES: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-invite-codes"

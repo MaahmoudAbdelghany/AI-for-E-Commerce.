@@ -1,0 +1,89 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AI for E-Commerce — Shared Bootstrap Amazon ECR Stack (F-65, F-84).
+  Provisions environment-agnostic immutable ECR repositories for backend and
+  frontend container images so build-once @sha256: digests can be pushed before
+  compute stack creation and promoted safely from staging to production without
+  first-deploy deadlocks. Contains zero IAM roles or secret material.
+
+Metadata:
+  Scope: Shared-Bootstrap-ECR
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: commerce-ai
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Lowercase project identifier prefix matching App Runner and ECS compute stacks.
+
+Resources:
+  BackendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-backend"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
+          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
+          "countUnit":"days","countNumber":7},"action":{"type":"expire"}},
+          {"rulePriority":2,"description":"Retain only the 20 most recent tagged images (F-84)",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan",
+          "countNumber":20},"action":{"type":"expire"}}]}
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Component
+          Value: backend
+
+  FrontendEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-frontend"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Expire untagged images after 7 days",
+          "selection":{"tagStatus":"untagged","countType":"sinceImagePushed",
+          "countUnit":"days","countNumber":7},"action":{"type":"expire"}},
+          {"rulePriority":2,"description":"Retain only the 20 most recent tagged images (F-84)",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan",
+          "countNumber":20},"action":{"type":"expire"}}]}
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Component
+          Value: frontend
+
+Outputs:
+  BackendEcrRepositoryUri:
+    Description: "Shared ECR repository URI for backend images (promote by @sha256 digest)."
+    Value: !GetAtt BackendEcrRepository.RepositoryUri
+    Export:
+      Name: !Sub "${ProjectName}-backend-ecr-uri"
+
+  BackendEcrRepositoryArn:
+    Description: Shared ECR repository ARN for backend IAM pull policies.
+    Value: !GetAtt BackendEcrRepository.Arn
+    Export:
+      Name: !Sub "${ProjectName}-backend-ecr-arn"
+
+  FrontendEcrRepositoryUri:
+    Description: "Shared ECR repository URI for frontend images (promote by @sha256 digest)."
+    Value: !GetAtt FrontendEcrRepository.RepositoryUri
+    Export:
+      Name: !Sub "${ProjectName}-frontend-ecr-uri"
+
+  FrontendEcrRepositoryArn:
+    Description: Shared ECR repository ARN for frontend IAM pull policies.
+    Value: !GetAtt FrontendEcrRepository.Arn
+    Export:
+      Name: !Sub "${ProjectName}-frontend-ecr-arn"

@@ -16,7 +16,7 @@
   "containerDefinitions": [
     {
       "name": "frontend",
-      "image": "<ACCOUNT_ID>.dkr.ecr.me-central-1.amazonaws.com/commerce-ai-production-frontend:<GIT_SHA>",
+      "image": "<ACCOUNT_ID>.dkr.ecr.me-central-1.amazonaws.com/commerce-ai-frontend@sha256:<IMAGE_DIGEST>",
       "essential": true,
       "user": "10001:10001",
       "readonlyRootFilesystem": true,
@@ -60,17 +60,31 @@
         {
           "name": "TRUST_PROXY_HEADERS",
           "value": "true"
+        },
+        {
+          "name": "BETA_ACCESS_ENABLED",
+          "value": "true"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "BETA_INVITE_CODES",
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-invite-codes"
+        },
+        {
+          "name": "BETA_ACCESS_SIGNING_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:me-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
         }
       ],
       "healthCheck": {
         "command": [
           "CMD-SHELL",
-          "node -e \"fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\" || exit 1"
+          "node -e \"fetch('http://127.0.0.1:3000/api/livez', { signal: AbortSignal.timeout(3000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\" || exit 1"
         ],
         "interval": 30,
         "timeout": 5,
         "retries": 3,
-        "startPeriod": 15
+        "startPeriod": 30
       },
       "logConfiguration": {
         "logDriver": "awslogs",

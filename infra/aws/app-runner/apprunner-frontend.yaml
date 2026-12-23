@@ -1,12 +1,13 @@
 # Declarative AWS App Runner Frontend Service Descriptor (eu-central-1)
 # Next.js standalone runtime resolves BACKEND_API_URL dynamically with zero build-time secrets.
+# Uses isolated FrontendVpcConnector (private backend endpoint only; zero DB/Redis egress) and Regional WAFv2 (F-19).
 version: "1.0"
 region: eu-central-1
 service:
   name: commerce-ai-production-frontend
   image:
     repositoryType: ECR
-    identifier: "<ACCOUNT_ID>.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-production-frontend:<GIT_SHA>"
+    identifier: "<ACCOUNT_ID>.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-frontend@sha256:<IMAGE_DIGEST>"
     port: 3000
   instance:
     cpu: "1 vCPU"
@@ -31,18 +32,23 @@ service:
         multiAz: "Managed by AWS App Runner"
   healthCheck:
     protocol: HTTP
-    path: /
+    path: /api/livez
     intervalSeconds: 10
     timeoutSeconds: 5
     healthyThreshold: 1
     unhealthyThreshold: 5
   network:
     egressType: VPC
+    vpcConnector: commerce-ai-production-fe-vpc-conn
     isPubliclyAccessible: true
+    wafv2Protected: true
   runtimeEnvironmentVariables:
     NODE_ENV: production
     HOSTNAME: "0.0.0.0"
     PORT: "3000"
     BACKEND_API_URL: "https://<BACKEND_VPC_INGRESS_DOMAIN>"
     TRUST_PROXY_HEADERS: "true"
-  runtimeEnvironmentSecrets: {}
+    BETA_ACCESS_ENABLED: "true"
+  runtimeEnvironmentSecrets:
+    BETA_INVITE_CODES: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/beta-invite-codes"
+    BETA_ACCESS_SIGNING_SECRET: "arn:aws:secretsmanager:eu-central-1:<ACCOUNT_ID>:secret:commerce-ai/production/session-signing-secret"
