@@ -15,6 +15,8 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OBS_CFN_PATH = REPO_ROOT / "infra" / "aws" / "observability" / "cloudformation-observability.yaml"
+ECS_CFN_PATH = REPO_ROOT / "infra" / "aws" / "ecs-fargate" / "cloudformation-ecs-waf.yaml"
+APPRUNNER_CFN_PATH = REPO_ROOT / "infra" / "aws" / "app-runner" / "cloudformation-apprunner.yaml"
 RUNBOOK_PATH = REPO_ROOT / "infra" / "aws" / "RUNBOOK.md"
 LIVE_EVAL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "live-evals.yml"
 BACKEND_SRC_DIR = REPO_ROOT / "backend" / "src"
@@ -64,10 +66,30 @@ def _cfn_yaml_loader() -> type[yaml.SafeLoader]:
     return loader
 
 
-def _load_cfn() -> dict[str, Any]:
-    parsed = yaml.load(OBS_CFN_PATH.read_text(encoding="utf-8"), Loader=_cfn_yaml_loader())
+def _load_cfn(path: Path = OBS_CFN_PATH) -> dict[str, Any]:
+    parsed = yaml.load(path.read_text(encoding="utf-8"), Loader=_cfn_yaml_loader())
     assert isinstance(parsed, dict)
     return parsed
+
+
+def _expected_dynamic_log_group() -> dict[str, Any]:
+    return {
+        "Fn::If": [
+            "HasCustomBackendLogGroupName",
+            {"Fn::Ref": "BackendLogGroupName"},
+            {"Fn::Sub": "/ecs/${ProjectName}-${Environment}-backend"},
+        ]
+    }
+
+
+def _expected_dynamic_metric_namespace() -> dict[str, Any]:
+    return {
+        "Fn::If": [
+            "HasCustomMetricNamespace",
+            {"Fn::Ref": "MetricNamespace"},
+            {"Fn::Sub": "CommerceAI/${Environment}"},
+        ]
+    }
 
 
 def _unwrap_sub(value: Any) -> str:
@@ -98,7 +120,7 @@ def _extract_alarm_metric_info(props: dict[str, Any]) -> tuple[str | None, list[
 
 
 def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> None:
-    """Verify MetricFilters match turn_logging.py events and zero IAM/secrets exist."""
+    """Verify MetricFilters match structured backend events, dynamic env wiring & zero IAM."""
     raw_text = OBS_CFN_PATH.read_text(encoding="utf-8")
     template = _load_cfn()
 
@@ -111,14 +133,42 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         "DailySpendCapUsd",
         "MinTurnsForRatioAlarms",
         "AlarmEmail",
+        "AlertTopicKmsKeyId",
+        "EnableMonthlyAwsBudget",
+        "MonthlyBudgetLimitUsd",
     ):
-        assert required_param in params
+        assert required_param in params, f"Missing observability param: {required_param}"
+
+    # F-66 + F-67 + F-73: staging/production alignment, beta ratio guard = 5, dynamic namespace
+    assert params["Environment"]["Default"] == "production"
+    assert params["Environment"]["AllowedValues"] == ["staging", "production"]
+    assert params["MinTurnsForRatioAlarms"]["Default"] == 5
+    assert params["MetricNamespace"]["Default"] == ""
+    assert "CommerceAI/Production" not in raw_text, (
+        "MetricNamespace must derive dynamically as CommerceAI/${Environment} (F-73)"
+    )
+
+    conditions = template["Conditions"]
+    for cond_name in (
+        "HasAlarmEmail",
+        "HasKmsKey",
+        "HasCustomBackendLogGroupName",
+        "HasCustomMetricNamespace",
+        "CreateMonthlyAwsBudget",
+    ):
+        assert cond_name in conditions, f"Missing observability Condition: {cond_name}"
 
     resources = template["Resources"]
     assert not any(
         isinstance(res, dict) and str(res.get("Type", "")).startswith("AWS::IAM::")
         for res in resources.values()
     ), "Observability stack must contain ZERO AWS::IAM resources"
+
+    # F-81: Optional KMS encryption on AlertTopic gated by HasKmsKey
+    alert_topic_props = resources["AlertTopic"]["Properties"]
+    assert alert_topic_props["KmsMasterKeyId"] == {
+        "Fn::If": ["HasKmsKey", {"Fn::Ref": "AlertTopicKmsKeyId"}, {"Fn::Ref": "AWS::NoValue"}]
+    }
 
     for secret_pattern in (
         r"AIza[0-9A-Za-z_-]{20,}",
@@ -132,7 +182,43 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         for name, res in resources.items()
         if isinstance(res, dict) and res.get("Type") == "AWS::Logs::MetricFilter"
     }
-    assert len(metric_filters) >= 17
+    assert len(metric_filters) >= 27
+
+    # F-77: Dead Tier2CountFilter must be removed and replaced with rule_fallback + guardrail
+    assert "Tier2CountFilter" not in metric_filters
+    assert '$.tier = "tier2"' not in raw_text
+    assert (
+        metric_filters["RuleFallbackCountFilter"]["FilterPattern"]
+        == '{ $.event = "chat_turn_completed" && $.tier = "rule_fallback" }'
+    )
+    assert (
+        metric_filters["GuardrailRefusalCountFilter"]["FilterPattern"]
+        == '{ $.event = "chat_turn_completed" && $.tier = "guardrail" }'
+    )
+
+    # F-78: Circuit breaker transition filter catches /api/v1/search trips too
+    assert (
+        metric_filters["CircuitBreakerTransitionFilter"]["FilterPattern"]
+        == '{ $.event = "circuit_breaker_transition" && $.to_state = "open" }'
+    )
+
+    # F-67: Unhandled 500 & SSE stream error filters
+    assert (
+        metric_filters["Http500UnhandledFilter"]["FilterPattern"]
+        == '{ $.event = "http_500_unhandled" }'
+    )
+    assert (
+        metric_filters["SseStreamErrorFilter"]["FilterPattern"]
+        == '{ $.event = "sse_stream_error" }'
+    )
+
+    # F-80: Cache hit/miss latency split, L1/L2 cache hits, reasoning & cached input tokens
+    assert "$.cache_hit" in metric_filters["CacheHitLatencyMsFilter"]["FilterPattern"]
+    assert "$.cache_hit" in metric_filters["CacheMissLatencyMsFilter"]["FilterPattern"]
+    assert "$.cache_hit_type" in metric_filters["L1CacheHitFilter"]["FilterPattern"]
+    assert "$.cache_hit_type" in metric_filters["L2CacheHitFilter"]["FilterPattern"]
+    assert "$.reasoning_tokens" in metric_filters["ReasoningTokensFilter"]["FilterPattern"]
+    assert "$.cached_input_tokens" in metric_filters["CachedInputTokensFilter"]["FilterPattern"]
 
     metric_names: set[str] = set()
     patterns_joined = " ".join(mf["FilterPattern"] for mf in metric_filters.values())
@@ -143,6 +229,9 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         "spend_ledger_unavailable",
         "spend_record_failed",
         "pricing_fallback_used",
+        "http_500_unhandled",
+        "sse_stream_error",
+        "circuit_breaker_transition",
     ):
         assert f'$.event = "{expected_event}"' in patterns_joined
 
@@ -171,24 +260,42 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
         assert transforms[0]["DefaultValue"] == 0
         assert transforms[0]["Unit"] == "Count"
 
-    for mf_props in metric_filters.values():
-        assert mf_props["LogGroupName"] == {"Fn::Ref": "BackendLogGroupName"}
+    expected_lg = _expected_dynamic_log_group()
+    expected_ns = _expected_dynamic_metric_namespace()
+    for mf_name, mf_props in metric_filters.items():
+        assert mf_props["LogGroupName"] == expected_lg, mf_name
         for transform in mf_props["MetricTransformations"]:
-            assert transform["MetricNamespace"] == {"Fn::Ref": "MetricNamespace"}
+            assert transform["MetricNamespace"] == expected_ns, mf_name
             metric_names.add(str(transform["MetricName"]))
+            # Dynamic field extractions ($.*) must omit DefaultValue per CloudWatch Logs API
+            if str(transform["MetricValue"]).startswith("$."):
+                assert "DefaultValue" not in transform, mf_name
 
     assert {
         "ChatTurnCount",
         "ChatTurnLatencyMs",
+        "CacheHitLatencyMs",
+        "CacheMissLatencyMs",
         "DegradedTurnCount",
         "CacheHitCount",
+        "L1CacheHitCount",
+        "L2CacheHitCount",
         "CacheLookupCount",
         "Tier0TurnCount",
         "Tier1TurnCount",
-        "Tier2TurnCount",
+        "RuleFallbackTurnCount",
+        "GuardrailRefusalTurnCount",
+        "LlmTurnCount",
         "LlmFallbackUsedCount",
+        "TokensIn",
+        "TokensOut",
+        "ReasoningTokens",
+        "CachedInputTokens",
         "CircuitBreakerOpenCount",
+        "CircuitBreakerTransitionOpenCount",
         "OffTopicOrRefusedCount",
+        "Http500UnhandledCount",
+        "SseStreamErrorCount",
         "SpendUsd",
         "FeedbackUpCount",
         "FeedbackDownCount",
@@ -199,37 +306,79 @@ def test_t1_12_observability_cfn_no_iam_secrets_and_valid_metric_filters() -> No
 
 
 def test_t1_13_dashboard_json_parses_and_contains_all_10_widgets() -> None:
-    """Verify DashboardBody is valid JSON pre-substitution and covers all 11 widgets (incl F-09)."""
+    """Verify DashboardBody is valid JSON, fixes Widget 6 math/axes, and covers all 13 widgets."""
     template = _load_cfn()
     dashboard = template["Resources"]["OperationsDashboard"]
     assert dashboard["Type"] == "AWS::CloudWatch::Dashboard"
 
+    sub_expr = dashboard["Properties"]["DashboardBody"]["Fn::Sub"]
+    assert isinstance(sub_expr, list) and len(sub_expr) == 2
+    assert sub_expr[1]["ResolvedMetricNamespace"] == _expected_dynamic_metric_namespace()
+
     body_text = _unwrap_sub(dashboard["Properties"]["DashboardBody"])
     parsed_body = json.loads(body_text)
     widgets = parsed_body["widgets"]
-    assert len(widgets) == 11
+    assert len(widgets) == 13
 
     serialized = json.dumps(widgets)
+    assert "Tier2TurnCount" not in serialized, "Dead Tier2TurnCount must not appear on dashboard"
     for expected_metric in (
         "ChatTurnCount",
         "ChatTurnLatencyMs",
+        "CacheHitLatencyMs",
+        "CacheMissLatencyMs",
         "CacheHitCount",
+        "L1CacheHitCount",
+        "L2CacheHitCount",
         "CacheLookupCount",
         "Tier0TurnCount",
         "Tier1TurnCount",
-        "Tier2TurnCount",
+        "RuleFallbackTurnCount",
+        "GuardrailRefusalTurnCount",
+        "LlmTurnCount",
         "LlmFallbackUsedCount",
+        "TokensIn",
+        "TokensOut",
+        "ReasoningTokens",
+        "CachedInputTokens",
         "SpendUsd",
         "DegradedTurnCount",
         "OffTopicOrRefusedCount",
+        "CircuitBreakerTransitionOpenCount",
         "CircuitBreakerOpenCount",
+        "Http500UnhandledCount",
+        "SseStreamErrorCount",
         "FeedbackUpCount",
         "FeedbackDownCount",
         "SpendLedgerUnavailableCount",
         "SpendRecordFailedCount",
         "PricingFallbackUsedCount",
     ):
-        assert expected_metric in serialized
+        assert expected_metric in serialized, f"Missing dashboard metric: {expected_metric}"
+
+    # F-80: Widget 5 uses LlmTurnCount as fallback rate denominator
+    w5 = next(w for w in widgets if "5." in w["properties"]["title"])
+    assert "LlmTurnCount" in json.dumps(w5)
+    assert "ChatTurnCount" not in json.dumps(w5)
+
+    # F-62 + F-81: Widget 6 uses 24h period (86400) and dual left/right Y-axes
+    w6 = next(w for w in widgets if "6." in w["properties"]["title"])
+    w6_props = w6["properties"]
+    assert w6_props["period"] == 86400, (
+        "Widget 6 must use period=86400 (24h spend vs DailySpendCapUsd, not hourly 3600)"
+    )
+    assert "left" in w6_props.get("yAxis", {}) and "right" in w6_props.get("yAxis", {})
+    w6_metrics = w6_props["metrics"]
+    assert w6_metrics[0][-1]["yAxis"] == "left"
+    assert w6_metrics[1][0]["yAxis"] == "right"
+
+    # F-81: Widget 10 separates vote counts (left) and positive % (right)
+    w10 = next(w for w in widgets if "10." in w["properties"]["title"])
+    w10_props = w10["properties"]
+    assert "left" in w10_props.get("yAxis", {}) and "right" in w10_props.get("yAxis", {})
+    assert w10_props["metrics"][0][-1]["yAxis"] == "left"
+    assert w10_props["metrics"][1][-1]["yAxis"] == "left"
+    assert w10_props["metrics"][2][0]["yAxis"] == "right"
 
     health_widgets = [
         w
@@ -250,11 +399,25 @@ def test_t1_13_dashboard_json_parses_and_contains_all_10_widgets() -> None:
 
 
 def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
-    """Verify all 8 operational (incl. 3 F-09) + 2 rollback alarms target SNS with exact rules."""
+    """Verify all 10 operational + 3 rollback alarms and F-63 monthly AWS budget target SNS."""
     template = _load_cfn()
     resources = template["Resources"]
     assert resources["AlertTopic"]["Type"] == "AWS::SNS::Topic"
     assert resources["AlertEmailSubscription"]["Type"] == "AWS::SNS::Subscription"
+
+    # F-63: Monthly AWS cost budget guardrail
+    budget_res = resources["MonthlyAwsCostBudget"]
+    assert budget_res["Type"] == "AWS::Budgets::Budget"
+    assert budget_res["Condition"] == "CreateMonthlyAwsBudget"
+    budget_props = budget_res["Properties"]
+    assert budget_props["Budget"]["BudgetType"] == "COST"
+    assert budget_props["Budget"]["TimeUnit"] == "MONTHLY"
+    assert budget_props["Budget"]["BudgetLimit"]["Amount"] == {"Fn::Ref": "MonthlyBudgetLimitUsd"}
+    notif_types = {
+        n["Notification"]["NotificationType"] for n in budget_props["NotificationsWithSubscribers"]
+    }
+    assert notif_types == {"ACTUAL", "FORECASTED"}
+    assert resources["AlertTopicBudgetsPolicy"]["Type"] == "AWS::SNS::TopicPolicy"
 
     alarms = {
         name: res["Properties"]
@@ -267,13 +430,17 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
         "CacheHitRatioLowAlarm",
         "DailySpendHighAlarm",
         "CircuitBreakerOpenAlarm",
+        "Http500UnhandledAlarm",
+        "SseStreamErrorAlarm",
         "SpendLedgerUnavailableAlarm",
         "SpendRecordFailedAlarm",
         "PricingFallbackUsedAlarm",
         "RollbackTriggerLatencyAlarm",
         "RollbackTriggerDegradedAlarm",
+        "RollbackTriggerErrorsAlarm",
     }
 
+    expected_ns = _expected_dynamic_metric_namespace()
     for name, props in alarms.items():
         assert props["TreatMissingData"] == "notBreaching", name
         assert {"Fn::Ref": "AlertTopic"} in props["AlarmActions"], name
@@ -281,6 +448,7 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
 
     # 1. P95 latency > 3000ms for 2 consecutive 5-minute windows
     lat = alarms["LatencyP95HighAlarm"]
+    assert lat["Namespace"] == expected_ns
     assert lat["ExtendedStatistic"] == "p95"
     assert lat["Threshold"] == 3000
     assert lat["Period"] == 300
@@ -307,22 +475,25 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
     _, spend_exprs = _extract_alarm_metric_info(spend)
     assert any("DailySpendCapUsd" in expr for expr in spend_exprs)
 
-    # 5. Circuit breaker open >= 1 in 60s
+    # 5. Circuit breaker transition to OPEN >= 1 in 60s (F-78)
     breaker = alarms["CircuitBreakerOpenAlarm"]
-    assert breaker["MetricName"] == "CircuitBreakerOpenCount"
+    assert breaker["Namespace"] == expected_ns
+    assert breaker["MetricName"] == "CircuitBreakerTransitionOpenCount"
     assert breaker["Threshold"] == 1
     assert breaker["Period"] == 60
     assert breaker["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
 
-    # 6-8. F-09 Spend-ledger outage, record failure, and pricing fallback alarms (>= 1 in 300s)
-    f09_alarm_metrics = {
+    # 6-10. Unhandled 500, SSE error, and F-09 spend-ledger/pricing alarms (>= 1 in 300s)
+    event_alarm_metrics = {
+        "Http500UnhandledAlarm": "Http500UnhandledCount",
+        "SseStreamErrorAlarm": "SseStreamErrorCount",
         "SpendLedgerUnavailableAlarm": "SpendLedgerUnavailableCount",
         "SpendRecordFailedAlarm": "SpendRecordFailedCount",
         "PricingFallbackUsedAlarm": "PricingFallbackUsedCount",
     }
-    for alarm_name, metric_name in f09_alarm_metrics.items():
+    for alarm_name, metric_name in event_alarm_metrics.items():
         alarm_props = alarms[alarm_name]
-        assert alarm_props["Namespace"] == {"Fn::Ref": "MetricNamespace"}, alarm_name
+        assert alarm_props["Namespace"] == expected_ns, alarm_name
         assert alarm_props["MetricName"] == metric_name, alarm_name
         assert alarm_props["Statistic"] == "Sum", alarm_name
         assert alarm_props["Period"] == 300, alarm_name
@@ -331,12 +502,42 @@ def test_t1_14_all_7_alarms_thresholds_volume_guards_and_sns_wiring() -> None:
         assert alarm_props["Threshold"] == 1, alarm_name
         assert alarm_props["TreatMissingData"] == "notBreaching", alarm_name
 
-    # 9 & 10. Rollback triggers (> 4000ms P95, > 10% degraded)
+    # 11-13. Rollback triggers (> 4000ms P95, > 10% degraded, >= 3 500/SSE errors)
     rb_lat = alarms["RollbackTriggerLatencyAlarm"]
     assert rb_lat["ExtendedStatistic"] == "p95"
     assert rb_lat["Threshold"] == 4000
     rb_deg = alarms["RollbackTriggerDegradedAlarm"]
     assert rb_deg["Threshold"] == 0.10
+    rb_err = alarms["RollbackTriggerErrorsAlarm"]
+    assert rb_err["Threshold"] == 3
+    assert rb_err["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
+    _, rb_err_exprs = _extract_alarm_metric_info(rb_err)
+    assert any("http500" in expr and "sse_err" in expr for expr in rb_err_exprs)
+
+
+def test_f66_cross_stack_environment_and_log_group_alignment() -> None:
+    """F-66: Observability Environment & default BackendLogGroupName align verbatim with ECS/AR."""
+    obs = _load_cfn(OBS_CFN_PATH)
+    ecs = _load_cfn(ECS_CFN_PATH)
+    ar = _load_cfn(APPRUNNER_CFN_PATH)
+
+    for label, tmpl in (("ecs", ecs), ("apprunner", ar)):
+        assert (
+            obs["Parameters"]["Environment"]["AllowedValues"]
+            == (tmpl["Parameters"]["Environment"]["AllowedValues"])
+        ), f"Environment AllowedValues mismatch vs {label}"
+        assert (
+            obs["Parameters"]["Environment"]["Default"]
+            == (tmpl["Parameters"]["Environment"]["Default"])
+        ), f"Environment Default mismatch vs {label}"
+
+    ecs_log_group = ecs["Resources"]["BackendLogGroup"]["Properties"]["LogGroupName"]
+    obs_default_lg = obs["Outputs"]["BackendLogGroupNameOutput"]["Value"]["Fn::If"][2]
+    assert (
+        obs_default_lg == ecs_log_group == {"Fn::Sub": "/ecs/${ProjectName}-${Environment}-backend"}
+    )
+    assert "BackendLogGroupName" in ecs["Outputs"]
+    assert "BackendLogGroupName" in ar["Outputs"]
 
 
 def test_t1_15_and_t1_16_runbook_and_zero_boto3_in_backend() -> None:

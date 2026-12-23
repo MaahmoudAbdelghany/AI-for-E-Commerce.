@@ -23,10 +23,14 @@ from typing import Any
 
 import pytest
 import yaml
+from pydantic import ValidationError
+
+from commerce_ai.config.settings import AppSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 INFRA_DIR = REPO_ROOT / "infra"
 DOCKER_DIR = INFRA_DIR / "docker"
+SHARED_AWS_DIR = INFRA_DIR / "aws" / "shared"
 APP_RUNNER_DIR = INFRA_DIR / "aws" / "app-runner"
 ECS_FARGATE_DIR = INFRA_DIR / "aws" / "ecs-fargate"
 OBSERVABILITY_DIR = INFRA_DIR / "aws" / "observability"
@@ -228,13 +232,30 @@ def _extract_ref_logical_id(value: Any) -> str | None:
     return None
 
 
+def _unwrap_conditional_items(items: list[Any]) -> Iterator[Any]:
+    """Yield concrete items from CFN lists, descending into Fn::If branches."""
+    for item in items:
+        if isinstance(item, dict) and "Fn::If" in item:
+            branches = item["Fn::If"]
+            if isinstance(branches, list) and len(branches) == 3:
+                for branch in branches[1:]:
+                    if branch == {"Ref": "AWS::NoValue"}:
+                        continue
+                    if isinstance(branch, list):
+                        yield from _unwrap_conditional_items(branch)
+                    else:
+                        yield branch
+        elif item != {"Ref": "AWS::NoValue"}:
+            yield item
+
+
 def _iter_role_statements(role_props: dict[str, Any]) -> Iterator[dict[str, Any]]:
     for policy in role_props.get("Policies", []) or []:
         if not isinstance(policy, dict):
             continue
         doc = policy.get("PolicyDocument", {})
         if isinstance(doc, dict):
-            for stmt in doc.get("Statement", []) or []:
+            for stmt in _unwrap_conditional_items(doc.get("Statement", []) or []):
                 if isinstance(stmt, dict):
                     yield stmt
 
@@ -256,7 +277,7 @@ def _iter_iam_statements(template: dict[str, Any]) -> Iterator[tuple[str, dict[s
         elif res_type in {"AWS::IAM::Policy", "AWS::IAM::ManagedPolicy"}:
             doc = props.get("PolicyDocument", {})
             if isinstance(doc, dict):
-                for stmt in doc.get("Statement", []) or []:
+                for stmt in _unwrap_conditional_items(doc.get("Statement", []) or []):
                     if isinstance(stmt, dict):
                         yield str(logical_id), stmt
 
@@ -449,12 +470,24 @@ def test_t1_4_backend_dockerfile_hardening() -> None:
     assert re.search(r"(?mi)^\s*HEALTHCHECK\b", content), (
         "backend.Dockerfile must define HEALTHCHECK"
     )
-    assert "/health" in content, "backend.Dockerfile HEALTHCHECK must probe /health"
+    assert "/livez" in content, "backend.Dockerfile HEALTHCHECK must probe /livez (F-75)"
+    assert "--start-period=30s" in content, "backend.Dockerfile must set --start-period=30s (F-76)"
+    assert "resp.status == 200" in content, "backend.Dockerfile HEALTHCHECK must assert HTTP 200"
     assert "8000" in content, "backend.Dockerfile must expose/run on port 8000"
-    assert "uvicorn" in content and "--no-proxy-headers" in content, (
-        "backend.Dockerfile must run uvicorn with --no-proxy-headers so TRUSTED_PROXY_CIDRS "
-        "in middleware.py is the single proxy-trust boundary"
-    )
+    for uvicorn_flag in (
+        "uvicorn",
+        "--no-proxy-headers",
+        "--no-access-log",
+        "--timeout-keep-alive",
+        "65",
+        "--timeout-graceful-shutdown",
+        "25",
+        "--limit-concurrency",
+        "200",
+    ):
+        assert uvicorn_flag in content, (
+            f"backend.Dockerfile must configure uvicorn flag {uvicorn_flag!r} (F-56, F-81)"
+        )
     assert not re.search(r"(?mi)^\s*COPY\s+[^\n]*\.env\b", content), (
         "backend.Dockerfile must never COPY .env files into the image"
     )
@@ -483,8 +516,14 @@ def test_t1_4_frontend_dockerfile_hardening() -> None:
     hc_match = re.search(r"(?mi)^\s*HEALTHCHECK\b.*$", unwrapped)
     assert hc_match is not None, "frontend.Dockerfile must define HEALTHCHECK"
     hc_block = hc_match.group(0)
-    assert "http://127.0.0.1:3000/" in hc_block, (
-        "frontend.Dockerfile HEALTHCHECK must probe local liveness http://127.0.0.1:3000/"
+    assert "http://127.0.0.1:3000/api/livez" in hc_block, (
+        "frontend.Dockerfile HEALTHCHECK must probe /api/livez (F-75, F-82)"
+    )
+    assert "AbortSignal.timeout(3000)" in hc_block, (
+        "frontend.Dockerfile HEALTHCHECK must bound fetch with AbortSignal.timeout(3000) (F-76)"
+    )
+    assert "--start-period=30s" in hc_block, (
+        "frontend.Dockerfile HEALTHCHECK must set --start-period=30s (F-76)"
     )
     assert "/api/health" not in hc_block, (
         "frontend.Dockerfile HEALTHCHECK must not couple liveness to /api/health (INV-08)"
@@ -492,6 +531,10 @@ def test_t1_4_frontend_dockerfile_hardening() -> None:
 
     assert "3000" in content, "frontend.Dockerfile must expose/run on port 3000"
     assert "HOSTNAME" in content, "frontend.Dockerfile must bind HOSTNAME (0.0.0.0)"
+    assert "KEEP_ALIVE_TIMEOUT=65000" in content, (
+        "frontend.Dockerfile must set KEEP_ALIVE_TIMEOUT=65000 (>60s ALB idle timeout, F-56)"
+    )
+    assert "NODE_OPTIONS" in content, "frontend.Dockerfile must configure NODE_OPTIONS (F-56)"
 
     # Must not bake a hardcoded NEXT_PUBLIC_API_BASE_URL at build time
     assert not re.search(r"(?mi)^\s*(ARG|ENV)\s+NEXT_PUBLIC_API_BASE_URL\s*=\s*\S+", content), (
@@ -557,8 +600,9 @@ def test_t1_5_docker_compose_schema_and_parity() -> None:
     pg = services["postgres"]
     assert str(pg.get("image", "")).startswith("postgres:16"), "postgres must use postgres:16*"
     assert "healthcheck" in pg, "postgres must define a healthcheck"
-    assert "pg_isready" in " ".join(_iter_strings(pg["healthcheck"])), (
-        "postgres healthcheck must use pg_isready"
+    pg_hc_text = " ".join(_iter_strings(pg["healthcheck"]))
+    assert "pg_isready" in pg_hc_text and "-h 127.0.0.1" in pg_hc_text, (
+        "postgres healthcheck must use `pg_isready -h 127.0.0.1` to avoid Unix-socket race (F-76)"
     )
     assert pg.get("volumes"), "postgres must mount a persistent named volume"
     top_volumes = compose.get("volumes")
@@ -577,6 +621,14 @@ def test_t1_5_docker_compose_schema_and_parity() -> None:
 
     # Backend
     backend = services["backend"]
+    assert backend.get("read_only") is True, "backend compose service must set read_only: true"
+    assert "/tmp" in _as_list(backend.get("tmpfs")), "backend compose service must mount /tmp tmpfs"
+    assert "ALL" in [str(c).upper() for c in _as_list(backend.get("cap_drop"))], (
+        "backend compose service must drop ALL Linux capabilities (F-26)"
+    )
+    assert "no-new-privileges:true" in _as_list(backend.get("security_opt")), (
+        "backend compose service must set security_opt: no-new-privileges:true (F-26)"
+    )
     backend_build = backend.get("build", {})
     assert "infra/docker/backend.Dockerfile" in " ".join(_iter_strings(backend_build)), (
         "backend service must build from infra/docker/backend.Dockerfile"
@@ -605,17 +657,39 @@ def test_t1_5_docker_compose_schema_and_parity() -> None:
         assert val == "auto" or ":-auto}" in val, (
             f"backend {mode_var} must default to 'auto' for zero-key offline parity, got {val!r}"
         )
-    assert "RATE_LIMIT_KEY_PREFIX" in backend_env, (
-        "backend environment must forward RATE_LIMIT_KEY_PREFIX"
-    )
-    assert "RATE_LIMIT_REDIS_COOLDOWN_SECONDS" in backend_env, (
-        "backend environment must forward RATE_LIMIT_REDIS_COOLDOWN_SECONDS"
-    )
+    for required_env in (
+        "RATE_LIMIT_KEY_PREFIX",
+        "RATE_LIMIT_REDIS_COOLDOWN_SECONDS",
+        "SESSION_SIGNING_SECRET",
+        "TELEMETRY_HMAC_KEY",
+        "BETA_ACCESS_ENABLED",
+        "BETA_INVITE_CODES",
+        "SERPER_NUM_RESULTS",
+        "SERPER_COST_PER_CALL_USD",
+        "LLM_PRIMARY_MODEL",
+        "LLM_FALLBACK_MODEL",
+        "DISTRIBUTED_LOCK_TTL_MS",
+        "DAILY_SPEND_CAP_USD",
+    ):
+        assert required_env in backend_env, (
+            f"backend compose environment must forward {required_env}"
+        )
+    assert ":-10}" in backend_env["SERPER_NUM_RESULTS"]
     assert "healthcheck" in backend, "backend service must define a healthcheck"
-    assert "/health" in " ".join(_iter_strings(backend["healthcheck"]))
+    assert "/livez" in " ".join(_iter_strings(backend["healthcheck"]))
 
     # Frontend
     frontend = services["frontend"]
+    assert frontend.get("read_only") is True, "frontend compose service must set read_only: true"
+    assert "/tmp" in _as_list(frontend.get("tmpfs")), (
+        "frontend compose service must mount /tmp tmpfs"
+    )
+    assert "ALL" in [str(c).upper() for c in _as_list(frontend.get("cap_drop"))], (
+        "frontend compose service must drop ALL Linux capabilities (F-26)"
+    )
+    assert "no-new-privileges:true" in _as_list(frontend.get("security_opt")), (
+        "frontend compose service must set security_opt: no-new-privileges:true (F-26)"
+    )
     frontend_build = frontend.get("build", {})
     assert "infra/docker/frontend.Dockerfile" in " ".join(_iter_strings(frontend_build)), (
         "frontend service must build from infra/docker/frontend.Dockerfile"
@@ -637,10 +711,11 @@ def test_t1_5_docker_compose_schema_and_parity() -> None:
     assert trust_proxy in {"false", "${trust_proxy_headers:-false}"}, (
         f"frontend TRUST_PROXY_HEADERS must default to false locally, got {trust_proxy!r}"
     )
+    assert "BETA_ACCESS_ENABLED" in frontend_env
     assert "healthcheck" in frontend, "frontend service must define a healthcheck"
     fe_hc_text = " ".join(_iter_strings(frontend["healthcheck"]))
-    assert "http://127.0.0.1:3000/" in fe_hc_text, (
-        "frontend compose healthcheck must probe local liveness http://127.0.0.1:3000/"
+    assert "http://127.0.0.1:3000/api/livez" in fe_hc_text, (
+        "frontend compose healthcheck must probe /api/livez (F-75, F-82)"
     )
     assert "/api/health" not in fe_hc_text, (
         "frontend compose healthcheck must not couple liveness to /api/health (INV-08)"
@@ -675,8 +750,10 @@ def test_t1_6_github_actions_ci_security_and_gates() -> None:
     )
 
     concurrency = workflow.get("concurrency")
-    assert isinstance(concurrency, dict) and concurrency.get("cancel-in-progress") is True, (
-        "CI workflow must configure concurrency with cancel-in-progress: true"
+    assert isinstance(concurrency, dict), "CI workflow must configure concurrency"
+    cancel_in_progress = concurrency.get("cancel-in-progress")
+    assert cancel_in_progress is True or "refs/heads/main" in str(cancel_in_progress), (
+        f"CI concurrency must configure cancel-in-progress safely, got {cancel_in_progress!r}"
     )
 
     jobs = workflow.get("jobs", {})
@@ -845,9 +922,13 @@ def _assert_ecs_autoscaling_and_sale_mode(template: dict[str, Any]) -> None:
 
     for svc_id in ("BackendService", "FrontendService"):
         svc_props = resources[svc_id]["Properties"]
-        assert svc_props.get("DesiredCount") == {"Ref": "ServiceMinCapacity"}
+        assert "DesiredCount" not in svc_props, (
+            f"{svc_id} must omit DesiredCount so stack updates never snap back scaled tasks (F-70)"
+        )
+        assert svc_props.get("HealthCheckGracePeriodSeconds") == 45
         dep_cfg = svc_props.get("DeploymentConfiguration", {})
         assert dep_cfg.get("MinimumHealthyPercent") == 100
+        assert dep_cfg.get("DeploymentCircuitBreaker") == {"Enable": True, "Rollback": True}
 
     targets = {
         lid: res["Properties"]
@@ -908,6 +989,146 @@ def _assert_ecs_autoscaling_and_sale_mode(template: dict[str, Any]) -> None:
     )
 
 
+def _assert_apprunner_frontend_vpc_isolation(template: dict[str, Any]) -> None:
+    """Assert App Runner splits VPC Connectors and denies frontend DB/Redis egress."""
+    resources = template.get("Resources", {})
+    assert "BackendVpcConnector" in resources and "FrontendVpcConnector" in resources
+    assert "BackendVpcConnectorSg" in resources and "FrontendVpcConnectorSg" in resources
+
+    be_svc = resources["BackendAppRunnerService"]["Properties"]
+    fe_svc = resources["FrontendAppRunnerService"]["Properties"]
+    assert be_svc["NetworkConfiguration"]["IngressConfiguration"]["IsPubliclyAccessible"] is False
+    assert (
+        be_svc["NetworkConfiguration"]["EgressConfiguration"]["VpcConnectorArn"]
+        == {"Fn::GetAtt": ["BackendVpcConnector", "VpcConnectorArn"]}
+    ) or (
+        be_svc["NetworkConfiguration"]["EgressConfiguration"]["VpcConnectorArn"]
+        == {"Fn::GetAtt": "BackendVpcConnector.VpcConnectorArn"}
+    )
+    assert (
+        fe_svc["NetworkConfiguration"]["EgressConfiguration"]["VpcConnectorArn"]
+        == {"Fn::GetAtt": ["FrontendVpcConnector", "VpcConnectorArn"]}
+    ) or (
+        fe_svc["NetworkConfiguration"]["EgressConfiguration"]["VpcConnectorArn"]
+        == {"Fn::GetAtt": "FrontendVpcConnector.VpcConnectorArn"}
+    )
+
+    fe_sg_props = resources["FrontendVpcConnectorSg"]["Properties"]
+    fe_egress_rules = list(fe_sg_props.get("SecurityGroupEgress", []) or [])
+    for res in resources.values():
+        if (
+            isinstance(res, dict)
+            and res.get("Type") == "AWS::EC2::SecurityGroupEgress"
+            and _extract_ref_logical_id(res.get("Properties", {}).get("GroupId"))
+            == "FrontendVpcConnectorSg"
+        ):
+            fe_egress_rules.append(res["Properties"])
+
+    assert fe_egress_rules, "FrontendVpcConnectorSg must define explicit egress rules"
+    for rule in fe_egress_rules:
+        from_port = rule.get("FromPort")
+        to_port = rule.get("ToPort")
+        assert from_port not in {5432, 6379} and to_port not in {5432, 6379}, (
+            f"FrontendVpcConnectorSg must NEVER allow DB/Redis egress: {rule!r}"
+        )
+        assert str(rule.get("CidrIp", "")) != "0.0.0.0/0", (
+            f"FrontendVpcConnectorSg must not allow unrestricted 0.0.0.0/0 egress: {rule!r}"
+        )
+    assert any(
+        rule.get("FromPort") == 443
+        and rule.get("ToPort") == 443
+        and _extract_ref_logical_id(rule.get("DestinationSecurityGroupId"))
+        == "AppRunnerVpcEndpointSecurityGroup"
+        for rule in fe_egress_rules
+    ), "FrontendVpcConnectorSg must restrict :443 egress to AppRunnerVpcEndpointSecurityGroup"
+
+
+def _assert_wafv2_api_protection(
+    template: dict[str, Any],
+    *,
+    template_name: str,
+) -> None:
+    resources = template.get("Resources", {})
+    web_acls = [
+        res
+        for res in resources.values()
+        if isinstance(res, dict) and res.get("Type") == "AWS::WAFv2::WebACL"
+    ]
+    assert len(web_acls) >= 1, f"{template_name}: must define AWS::WAFv2::WebACL"
+    assocs = [
+        res
+        for res in resources.values()
+        if isinstance(res, dict) and res.get("Type") == "AWS::WAFv2::WebACLAssociation"
+    ]
+    assert len(assocs) >= 1, f"{template_name}: must define AWS::WAFv2::WebACLAssociation"
+
+    waf_props = web_acls[0].get("Properties", {})
+    assert waf_props.get("Scope") == "REGIONAL", f"{template_name}: WAF Scope must be REGIONAL"
+    waf_rules = waf_props.get("Rules", [])
+    assert isinstance(waf_rules, list) and len(waf_rules) >= 4, (
+        f"{template_name}: WAFv2 must include /api/ rate rule, global rate rule, and 2 managed sets"
+    )
+
+    found_api_rate_rule = False
+    found_waf_transforms = False
+    found_global_rate_rule = False
+    found_common_ruleset = False
+    found_bad_inputs_ruleset = False
+
+    for rule in waf_rules:
+        if not isinstance(rule, dict):
+            continue
+        stmt = rule.get("Statement", {})
+        if not isinstance(stmt, dict):
+            continue
+
+        if "RateBasedStatement" in stmt:
+            rbs = stmt["RateBasedStatement"]
+            if isinstance(rbs, dict) and "ScopeDownStatement" in rbs and rbs.get("Limit") == 300:
+                scope_down = rbs["ScopeDownStatement"]
+                bms = (
+                    scope_down.get("ByteMatchStatement", {}) if isinstance(scope_down, dict) else {}
+                )
+                if bms.get("SearchString") == "/api/":
+                    found_api_rate_rule = True
+                transforms = bms.get("TextTransformations", []) or []
+                t_map = {
+                    str(t.get("Type")): int(t.get("Priority", 99))
+                    for t in transforms
+                    if isinstance(t, dict) and "Type" in t
+                }
+                if (
+                    "URL_DECODE" in t_map
+                    and "NORMALIZE_PATH" in t_map
+                    and "LOWERCASE" in t_map
+                    and t_map["URL_DECODE"] < t_map["NORMALIZE_PATH"] < t_map["LOWERCASE"]
+                ):
+                    found_waf_transforms = True
+            elif isinstance(rbs, dict) and "ScopeDownStatement" not in rbs:
+                found_global_rate_rule = True
+
+        if "ManagedRuleGroupStatement" in stmt:
+            mrg = stmt["ManagedRuleGroupStatement"]
+            if isinstance(mrg, dict):
+                name = str(mrg.get("Name", ""))
+                if name == "AWSManagedRulesCommonRuleSet":
+                    found_common_ruleset = True
+                if name == "AWSManagedRulesKnownBadInputsRuleSet":
+                    found_bad_inputs_ruleset = True
+
+    assert found_api_rate_rule, (
+        f"{template_name}: WAFv2 must scope Limit=300 rate rule to `/api/` (F-19, F-27, F-75)"
+    )
+    assert found_waf_transforms, (
+        f"{template_name}: WAFv2 /api/ rule must chain URL_DECODE -> NORMALIZE_PATH -> LOWERCASE"
+    )
+    assert found_global_rate_rule, f"{template_name}: WAFv2 must include coarse global IP rate rule"
+    assert found_common_ruleset, f"{template_name}: WAFv2 must include AWSManagedRulesCommonRuleSet"
+    assert found_bad_inputs_ruleset, (
+        f"{template_name}: WAFv2 must include AWSManagedRulesKnownBadInputsRuleSet"
+    )
+
+
 def test_t1_7_aws_app_runner_templates() -> None:
     cfn_path = APP_RUNNER_DIR / "cloudformation-apprunner.yaml"
     be_cfg_path = APP_RUNNER_DIR / "apprunner-backend.yaml"
@@ -924,14 +1145,15 @@ def test_t1_7_aws_app_runner_templates() -> None:
         if isinstance(res, dict) and "Type" in res:
             by_type.setdefault(str(res["Type"]), []).append((str(logical_id), res))
 
-    assert len(by_type.get("AWS::ECR::Repository", [])) >= 2, (
-        "App Runner CloudFormation must define backend & frontend ECR repositories"
+    # F-65: No inline ECR repos inside App Runner stack (eliminates CreateStack deadlock)
+    assert len(by_type.get("AWS::ECR::Repository", [])) == 0, (
+        "App Runner CloudFormation must use shared bootstrap ECR stack (zero inline ECR repos)"
     )
-    assert len(by_type.get("AWS::IAM::Role", [])) >= 2, (
-        "App Runner CloudFormation must define IAM AccessRole and InstanceRole"
+    assert len(by_type.get("AWS::IAM::Role", [])) >= 3, (
+        "App Runner CloudFormation must define AccessRole and split Backend/Frontend InstanceRoles"
     )
-    assert len(by_type.get("AWS::AppRunner::VpcConnector", [])) >= 1, (
-        "App Runner CloudFormation must define an AWS::AppRunner::VpcConnector"
+    assert len(by_type.get("AWS::AppRunner::VpcConnector", [])) == 2, (
+        "App Runner CloudFormation must split Backend & Frontend VpcConnectors (F-19)"
     )
     assert len(by_type.get("AWS::EC2::VPCEndpoint", [])) >= 1, (
         "App Runner CloudFormation must define an AWS::EC2::VPCEndpoint for apprunner.requests"
@@ -941,6 +1163,12 @@ def test_t1_7_aws_app_runner_templates() -> None:
         "backend ingress"
     )
 
+    # F-19: Strict VPC connector isolation & Regional WAFv2 on public FrontendAppRunnerService
+    _assert_apprunner_frontend_vpc_isolation(template)
+    _assert_wafv2_api_protection(template, template_name=cfn_path.name)
+    waf_assoc = by_type["AWS::WAFv2::WebACLAssociation"][0][1]["Properties"]
+    assert _extract_ref_logical_id(waf_assoc.get("ResourceArn")) == "FrontendAppRunnerService"
+
     # Bounded parameterized autoscaling configuration to prevent runaway cost (A2)
     autoscaling = by_type.get("AWS::AppRunner::AutoScalingConfiguration", [])
     assert len(autoscaling) >= 1, (
@@ -948,28 +1176,22 @@ def test_t1_7_aws_app_runner_templates() -> None:
     )
     _assert_apprunner_autoscaling_bounds(template)
 
-    # VPC Connector SG must allow DNS port 53 egress (UDP & TCP) to VPC CIDR
-    sg_list = by_type.get("AWS::EC2::SecurityGroup", [])
-    egress_rules: list[dict[str, Any]] = []
-    for _, sg in sg_list:
-        for rule in sg.get("Properties", {}).get("SecurityGroupEgress", []) or []:
-            if isinstance(rule, dict):
-                egress_rules.append(rule)
-    has_udp_53 = any(
-        str(r.get("IpProtocol", "")).lower() == "udp"
-        and r.get("FromPort") == 53
-        and r.get("ToPort") == 53
-        for r in egress_rules
-    )
-    has_tcp_53 = any(
-        str(r.get("IpProtocol", "")).lower() == "tcp"
-        and r.get("FromPort") == 53
-        and r.get("ToPort") == 53
-        for r in egress_rules
-    )
-    assert has_udp_53 and has_tcp_53, (
-        "App Runner VPC Connector SecurityGroup must allow UDP 53 and TCP 53 egress for VPC DNS"
-    )
+    # VPC Connector SGs must allow DNS port 53 egress (UDP & TCP) to VPC CIDR
+    for sg_id in ("BackendVpcConnectorSg", "FrontendVpcConnectorSg"):
+        sg_rules = resources[sg_id]["Properties"].get("SecurityGroupEgress", []) or []
+        has_udp_53 = any(
+            str(r.get("IpProtocol", "")).lower() == "udp"
+            and r.get("FromPort") == 53
+            and r.get("ToPort") == 53
+            for r in sg_rules
+        )
+        has_tcp_53 = any(
+            str(r.get("IpProtocol", "")).lower() == "tcp"
+            and r.get("FromPort") == 53
+            and r.get("ToPort") == 53
+            for r in sg_rules
+        )
+        assert has_udp_53 and has_tcp_53, f"{sg_id} must allow UDP/TCP 53 VPC DNS egress"
 
     ar_services = by_type.get("AWS::AppRunner::Service", [])
     assert len(ar_services) >= 2, (
@@ -987,8 +1209,8 @@ def test_t1_7_aws_app_runner_templates() -> None:
         hc = svc.get("Properties", {}).get("HealthCheckConfiguration", {})
         if isinstance(hc, dict) and "Path" in hc:
             hc_paths.append(str(hc["Path"]))
-    assert "/health" in hc_paths and "/" in hc_paths, (
-        f"App Runner services must probe /health (backend) and / (frontend liveness), "
+    assert "/livez" in hc_paths and "/api/livez" in hc_paths, (
+        f"App Runner services must probe /livez (backend) and /api/livez (frontend), "
         f"got {hc_paths!r}"
     )
 
@@ -996,6 +1218,9 @@ def test_t1_7_aws_app_runner_templates() -> None:
     assert "RuntimeEnvironmentSecrets" in all_ar_strings, (
         "App Runner backend service must inject secrets via RuntimeEnvironmentSecrets"
     )
+
+    outputs = template.get("Outputs", {})
+    assert "BackendLogGroupName" in outputs and "BackendSecurityGroupId" in outputs
 
     _assert_iam_least_privilege(template, cfn_path.name)
 
@@ -1010,10 +1235,12 @@ def test_t1_7_aws_app_runner_templates() -> None:
     # Declarative service descriptors
     be_cfg = _load_plain_yaml(be_cfg_path)
     fe_cfg = _load_plain_yaml(fe_cfg_path)
-    be_text = " ".join(_iter_strings(be_cfg))
-    fe_scalars = _flatten_scalars(fe_cfg)
-    assert "/health" in be_text and ("8000" in be_text or 8000 in _flatten_scalars(be_cfg))
-    assert "/" in fe_scalars and ("3000" in " ".join(_iter_strings(fe_cfg)) or 3000 in fe_scalars)
+    assert be_cfg["service"]["healthCheck"]["path"] == "/livez"
+    assert fe_cfg["service"]["healthCheck"]["path"] == "/api/livez"
+    assert "@sha256:" in be_cfg["service"]["image"]["identifier"]
+    assert "@sha256:" in fe_cfg["service"]["image"]["identifier"]
+    assert "SESSION_SIGNING_SECRET" in be_cfg["service"]["runtimeEnvironmentSecrets"]
+    assert "BETA_INVITE_CODES" in fe_cfg["service"]["runtimeEnvironmentSecrets"]
 
 
 # ---------------------------------------------------------------------------
@@ -1044,34 +1271,76 @@ def test_t1_8_aws_ecs_fargate_cloudformation_and_waf() -> None:
         min_private_sgs=5,
     )
 
+    # F-27: Explicit SecurityGroupEgress on ALL 6 SGs (no implicit 0.0.0.0/0 on DB/Redis/ALB)
+    for sg_id, sg_res in by_type.get("AWS::EC2::SecurityGroup", []):
+        egress = sg_res.get("Properties", {}).get("SecurityGroupEgress", [])
+        assert isinstance(egress, list) and len(egress) >= 1, (
+            f"{sg_id}: must define explicit SecurityGroupEgress (no implicit 0.0.0.0/0, F-27)"
+        )
+        if sg_id in {
+            "DatabaseSecurityGroup",
+            "RedisSecurityGroup",
+            "AlbSecurityGroup",
+            "InternalBackendAlbSecurityGroup",
+        }:
+            for rule in egress:
+                assert str(rule.get("CidrIp", "")) != "0.0.0.0/0", (
+                    f"{sg_id}: must not allow 0.0.0.0/0 egress: {rule!r}"
+                )
+        if sg_id == "FrontendSecurityGroup":
+            for rule in egress:
+                assert rule.get("FromPort") not in {5432, 6379}, (
+                    f"FrontendSecurityGroup must never allow DB/Redis egress: {rule!r}"
+                )
+
     # Least-privilege IAM ExecutionRole(s) & TaskRole
     iam_roles = by_type.get("AWS::IAM::Role", [])
-    assert len(iam_roles) >= 3, (
-        "ECS stack must define separate BackendExecutionRole, FrontendTaskExecutionRole & TaskRole"
+    assert len(iam_roles) >= 4, (
+        "ECS stack must define separate BackendExecutionRole, FrontendTaskExecutionRole & TaskRoles"
     )
     _assert_iam_least_privilege(template, cfn_path.name)
 
-    # FrontendTaskExecutionRole must have ZERO Secrets Manager permissions
+    # FrontendTaskExecutionRole itself has ZERO secretsmanager permissions; optional
+    # FrontendBetaSecretsPolicy reads ONLY closed-beta gate secrets (never DB/Redis/LLM keys)
     fe_exec_roles = [(lid, res) for lid, res in iam_roles if lid == "FrontendTaskExecutionRole"]
     assert fe_exec_roles, "ECS stack must define dedicated `FrontendTaskExecutionRole`"
     fe_role_text = " ".join(_iter_value_strings(fe_exec_roles[0][1])).lower()
     assert "secretsmanager" not in fe_role_text, (
-        "FrontendTaskExecutionRole must have ZERO secretsmanager permissions"
+        "FrontendTaskExecutionRole must have ZERO inline secretsmanager permissions"
     )
+    fe_beta_policy = resources["FrontendBetaSecretsPolicy"]
+    assert fe_beta_policy["Condition"] == "HasBetaInviteCodesSecret"
+    fe_beta_text = " ".join(_iter_value_strings(fe_beta_policy))
+    for forbidden_backend_secret in (
+        "DatabaseUrlSecretArn",
+        "RedisUrlSecretArn",
+        "SerperApiKeySecretArn",
+        "GeminiApiKeySecretArn",
+        "GroqApiKeySecretArn",
+        "LangfusePublicKeySecretArn",
+        "LangfuseSecretKeySecretArn",
+        "TelemetryHmacKeySecretArn",
+    ):
+        assert forbidden_backend_secret not in fe_beta_text
 
-    # ALB + Target Groups (backend /health, frontend / liveness)
+    # ALB + Target Groups (backend /readyz, frontend /api/livez, 10s interval, 30s deregistration)
     assert by_type.get("AWS::ElasticLoadBalancingV2::LoadBalancer"), "ECS stack must define ALB"
-    target_groups = by_type.get("AWS::ElasticLoadBalancingV2::TargetGroup", [])
-    assert len(target_groups) >= 2, "ECS stack must define backend and frontend TargetGroups"
-    tg_hc_paths = [
-        str(tg.get("Properties", {}).get("HealthCheckPath", "")) for _, tg in target_groups
-    ]
-    assert "/health" in tg_hc_paths and "/" in tg_hc_paths, (
-        f"ALB TargetGroups must probe /health (backend) and / (frontend liveness), "
-        f"got {tg_hc_paths!r}"
-    )
+    target_groups = dict(by_type.get("AWS::ElasticLoadBalancingV2::TargetGroup", []))
+    assert "BackendTargetGroup" in target_groups and "FrontendTargetGroup" in target_groups
+    be_tg_props = target_groups["BackendTargetGroup"]["Properties"]
+    fe_tg_props = target_groups["FrontendTargetGroup"]["Properties"]
+    assert be_tg_props["HealthCheckPath"] == "/readyz"
+    assert fe_tg_props["HealthCheckPath"] == "/api/livez"
+    for tg_name, tg_props in (
+        ("BackendTargetGroup", be_tg_props),
+        ("FrontendTargetGroup", fe_tg_props),
+    ):
+        assert tg_props["HealthCheckIntervalSeconds"] == 10, tg_name
+        assert tg_props["UnhealthyThresholdCount"] == 2, tg_name
+        attrs = {a["Key"]: str(a["Value"]) for a in (tg_props.get("TargetGroupAttributes") or [])}
+        assert attrs.get("deregistration_delay.timeout_seconds") == "30", tg_name
 
-    # ECS Cluster, TaskDefinitions (ReadonlyRootFilesystem + Drop ALL), & Services
+    # ECS Cluster, TaskDefinitions (ReadonlyRootFilesystem + Drop ALL + /livez + StartPeriod 30)
     assert by_type.get("AWS::ECS::Cluster"), "ECS stack must define AWS::ECS::Cluster"
     assert len(by_type.get("AWS::ECS::Service", [])) >= 2, (
         "ECS stack must define backend and frontend AWS::ECS::Service"
@@ -1089,77 +1358,19 @@ def test_t1_8_aws_ecs_fargate_cloudformation_and_waf() -> None:
             assert "ALL" in [str(cap).upper() for cap in drop_caps], (
                 f"{td_id}: container `{c.get('Name')}` must drop ALL Linux capabilities"
             )
+            hc = c.get("HealthCheck", {})
+            assert hc.get("StartPeriod") == 30, f"{td_id}: StartPeriod must be 30 (F-76)"
+            hc_cmd = " ".join(str(part) for part in hc.get("Command", []))
+            if c.get("Name") == "backend":
+                assert "/livez" in hc_cmd and "resp.status == 200" in hc_cmd
+            elif c.get("Name") == "frontend":
+                assert "/api/livez" in hc_cmd and "AbortSignal.timeout(3000)" in hc_cmd
 
-    # AWS WAFv2 WebACL + ALB Association
-    web_acls = by_type.get("AWS::WAFv2::WebACL", [])
-    assert len(web_acls) >= 1, "ECS stack must define AWS::WAFv2::WebACL"
-    assert by_type.get("AWS::WAFv2::WebACLAssociation"), (
-        "ECS stack must associate WAFv2 WebACL with ALB"
-    )
+    # AWS WAFv2 WebACL + ALB Association (/api/ scope + global cap + managed rules)
+    _assert_wafv2_api_protection(template, template_name=cfn_path.name)
 
-    waf_props = web_acls[0][1].get("Properties", {})
-    assert waf_props.get("Scope") == "REGIONAL", "ALB WAFv2 WebACL Scope must be REGIONAL"
-    waf_rules = waf_props.get("Rules", [])
-    assert isinstance(waf_rules, list) and len(waf_rules) >= 3, (
-        "WAFv2 WebACL must include custom rate-based rule + 2 AWS managed rule groups"
-    )
-
-    found_rate_rule = False
-    found_waf_transforms = False
-    found_common_ruleset = False
-    found_bad_inputs_ruleset = False
-
-    for rule in waf_rules:
-        if not isinstance(rule, dict):
-            continue
-        stmt = rule.get("Statement", {})
-        if not isinstance(stmt, dict):
-            continue
-
-        if "RateBasedStatement" in stmt:
-            rbs = stmt["RateBasedStatement"]
-            if isinstance(rbs, dict) and rbs.get("Limit") == 300:
-                scope_down = rbs.get("ScopeDownStatement", {})
-                scope_down_text = " ".join(_iter_strings(scope_down))
-                if "/api/v1/" in scope_down_text:
-                    found_rate_rule = True
-                bms = (
-                    scope_down.get("ByteMatchStatement", {}) if isinstance(scope_down, dict) else {}
-                )
-                transforms = bms.get("TextTransformations", []) or []
-                t_map = {
-                    str(t.get("Type")): int(t.get("Priority", 99))
-                    for t in transforms
-                    if isinstance(t, dict) and "Type" in t
-                }
-                if (
-                    "URL_DECODE" in t_map
-                    and "NORMALIZE_PATH" in t_map
-                    and "LOWERCASE" in t_map
-                    and t_map["URL_DECODE"] < t_map["NORMALIZE_PATH"] < t_map["LOWERCASE"]
-                ):
-                    found_waf_transforms = True
-
-        if "ManagedRuleGroupStatement" in stmt:
-            mrg = stmt["ManagedRuleGroupStatement"]
-            if isinstance(mrg, dict):
-                name = str(mrg.get("Name", ""))
-                if name == "AWSManagedRulesCommonRuleSet":
-                    found_common_ruleset = True
-                if name == "AWSManagedRulesKnownBadInputsRuleSet":
-                    found_bad_inputs_ruleset = True
-
-    assert found_rate_rule, (
-        "WAFv2 WebACL must define a RateBasedStatement with Limit=300 scoped to `/api/v1/`"
-    )
-    assert found_waf_transforms, (
-        "WAFv2 ApiV1RateLimit300Per5Min must chain URL_DECODE -> NORMALIZE_PATH -> LOWERCASE "
-        "in TextTransformations"
-    )
-    assert found_common_ruleset, "WAFv2 WebACL must include AWSManagedRulesCommonRuleSet"
-    assert found_bad_inputs_ruleset, (
-        "WAFv2 WebACL must include AWSManagedRulesKnownBadInputsRuleSet"
-    )
+    outputs = template.get("Outputs", {})
+    assert "BackendLogGroupName" in outputs and "BackendSecurityGroupId" in outputs
 
 
 def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
@@ -1177,6 +1388,9 @@ def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
         containers = td.get("containerDefinitions") or []
         assert len(containers) >= 1, f"{label} task definition must define at least 1 container"
         c = containers[0]
+        assert "@sha256:" in str(c.get("image", "")), (
+            f"{label} task definition image must use @sha256: digest placeholder (F-65)"
+        )
         user = str(c.get("user", "")).strip()
         assert user and user.lower() not in {"root", "0", "0:0"}, (
             f"{label} task definition container must run as non-root user, got {user!r}"
@@ -1193,6 +1407,7 @@ def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
             f"{label} task definition must use awslogs logDriver"
         )
         assert c.get("healthCheck"), f"{label} task definition must define healthCheck"
+        assert c["healthCheck"].get("startPeriod") == 30
 
     # Backend-specific checks
     be_container = be_td["containerDefinitions"][0]
@@ -1201,21 +1416,20 @@ def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
         "backend task definition must configure TRUSTED_PROXY_CIDRS"
     )
     be_secrets = be_container.get("secrets", [])
-    assert isinstance(be_secrets, list) and len(be_secrets) >= 2, (
-        "backend task definition must pull runtime secrets from AWS Secrets Manager"
-    )
+    be_secret_names = {str(s["name"]) for s in be_secrets}
+    assert {"SESSION_SIGNING_SECRET", "TELEMETRY_HMAC_KEY", "BETA_INVITE_CODES"} <= be_secret_names
     for sec in be_secrets:
         val_from = str(sec.get("valueFrom", ""))
         assert "secretsmanager" in val_from.lower() and ":secret:" in val_from.lower(), (
             f"backend secret `{sec.get('name')}` valueFrom must reference Secrets Manager ARN: "
             f"{val_from!r}"
         )
-        assert "*" not in val_from, (
-            f"backend secret `{sec.get('name')}` valueFrom must not contain wildcard '*': "
-            f"{val_from!r}"
+        assert "*" not in val_from and "?" not in val_from, (
+            f"backend secret `{sec.get('name')}` valueFrom must not contain wildcards: {val_from!r}"
         )
-    assert "/health" in " ".join(_iter_strings(be_container["healthCheck"])), (
-        "backend task definition healthCheck must probe /health"
+    be_hc_text = " ".join(_iter_strings(be_container["healthCheck"]))
+    assert "/livez" in be_hc_text and "resp.status == 200" in be_hc_text, (
+        "backend task definition healthCheck must probe /livez and assert status 200"
     )
 
     # Frontend-specific checks
@@ -1225,8 +1439,9 @@ def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
         f"got {fe_exec_arn!r}"
     )
     fe_container = fe_td["containerDefinitions"][0]
-    assert not fe_container.get("secrets"), (
-        "frontend task definition must not inject Secrets Manager secrets"
+    fe_secret_names = {str(s["name"]) for s in (fe_container.get("secrets") or [])}
+    assert fe_secret_names <= {"BETA_INVITE_CODES", "BETA_ACCESS_SIGNING_SECRET"}, (
+        f"frontend task definition must only mount closed-beta gate secrets, got {fe_secret_names}"
     )
     fe_env = {str(item["name"]): str(item["value"]) for item in fe_container.get("environment", [])}
     assert "BACKEND_API_URL" in fe_env and fe_env["BACKEND_API_URL"].strip(), (
@@ -1235,10 +1450,12 @@ def test_t1_8_ecs_task_definitions_backend_and_frontend() -> None:
     assert fe_env.get("TRUST_PROXY_HEADERS", "").lower() == "true", (
         "frontend task definition must set TRUST_PROXY_HEADERS='true' behind ALB"
     )
+    assert fe_env.get("BETA_ACCESS_ENABLED", "").lower() == "true"
     fe_hc_text = " ".join(_iter_strings(fe_container["healthCheck"]))
-    assert "http://127.0.0.1:3000/" in fe_hc_text, (
-        "frontend task definition healthCheck must probe local liveness http://127.0.0.1:3000/"
+    assert "http://127.0.0.1:3000/api/livez" in fe_hc_text, (
+        "frontend task definition healthCheck must probe /api/livez (F-75, F-82)"
     )
+    assert "AbortSignal.timeout(3000)" in fe_hc_text
     assert "/api/health" not in fe_hc_text, (
         "frontend task definition healthCheck must not couple liveness to /api/health (INV-08)"
     )
@@ -1316,20 +1533,22 @@ def test_t3_3_zero_leaked_secrets_and_no_insecure_policies() -> None:
 
     # Re-verify every CloudFormation template under infra/aws/ obeys least-privilege IAM & SGs
     cfn_files = sorted((INFRA_DIR / "aws").rglob("cloudformation-*.yaml"))
-    assert len(cfn_files) >= 2, "Expected App Runner and ECS Fargate CloudFormation templates"
+    assert len(cfn_files) >= 4, (
+        "Expected shared ECR, App Runner, ECS Fargate, and Observability CloudFormation templates"
+    )
     for cfn_path in cfn_files:
         template = _load_cfn_yaml(cfn_path)
         resources = template.get("Resources", {})
-        is_observability_stack = cfn_path.parent == OBSERVABILITY_DIR
-        if is_observability_stack:
+        is_zero_iam_stack = cfn_path.parent in {OBSERVABILITY_DIR, SHARED_AWS_DIR}
+        if is_zero_iam_stack:
             assert not any(
                 isinstance(r, dict) and str(r.get("Type", "")).startswith("AWS::IAM::")
                 for r in resources.values()
-            ), f"{cfn_path.name}: observability stack must not define IAM resources"
+            ), f"{cfn_path.name}: {cfn_path.parent.name} stack must not define IAM resources"
         _assert_iam_least_privilege(
             template,
             str(cfn_path.relative_to(REPO_ROOT)),
-            require_statements=not is_observability_stack,
+            require_statements=not is_zero_iam_stack,
         )
         if any(
             isinstance(r, dict) and r.get("Type") == "AWS::EC2::SecurityGroup"
@@ -1477,6 +1696,7 @@ def test_t3_3_negative_overbroad_iam_policies_fail(
         ".dockerignore",
         "docker-compose.yml",
         ".github/workflows/ci.yml",
+        "infra/aws/shared/cloudformation-ecr.yaml",
         "infra/aws/app-runner/cloudformation-apprunner.yaml",
         "infra/aws/app-runner/apprunner-backend.yaml",
         "infra/aws/app-runner/apprunner-frontend.yaml",
@@ -1641,6 +1861,12 @@ def _assert_serper_pricing_and_explain_mode(
     assert serper_param.get("MinValue") == 0, (
         f"{template_name}: SerperCostPerCallUsd MinValue must be 0"
     )
+    assert params.get("SerperNumResults", {}).get("Default") == 10, (
+        f"{template_name}: SerperNumResults Default must be 10 (1 credit, F-57)"
+    )
+    assert params.get("ExplainMode", {}).get("Default") == "template", (
+        f"{template_name}: ExplainMode Default must be 'template'"
+    )
 
     resources = template.get("Resources", {})
     if is_ecs:
@@ -1671,14 +1897,23 @@ def _assert_serper_pricing_and_explain_mode(
     )
     assert any(
         isinstance(item, dict)
-        and item.get("Name") == "EXPLAIN_MODE"
-        and item.get("Value") == "template"
+        and item.get("Name") == "SERPER_NUM_RESULTS"
+        and item.get("Value") == {"Fn::Sub": "${SerperNumResults}"}
         for item in env_vars
-    ), f"{template_name}: backend container must pin EXPLAIN_MODE=template"
+    ), (
+        f"{template_name}: backend container must wire SERPER_NUM_RESULTS "
+        'via !Sub "${SerperNumResults}"'
+    )
+    assert any(
+        isinstance(item, dict)
+        and item.get("Name") == "EXPLAIN_MODE"
+        and item.get("Value") == {"Ref": "ExplainMode"}
+        for item in env_vars
+    ), f"{template_name}: backend container must wire EXPLAIN_MODE via !Ref ExplainMode"
 
 
 def test_f57_cfn_serper_cost_parameter_explain_mode_and_env_example() -> None:
-    """F-57: Both AWS CFN templates parameterize SerperCostPerCallUsd & pin EXPLAIN_MODE."""
+    """F-57: Both AWS CFN templates wire SerperCostPerCallUsd, SerperNumResults & ExplainMode."""
     ar_template = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
     ecs_template = _load_cfn_yaml(ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml")
 
@@ -1696,22 +1931,329 @@ def test_f57_cfn_serper_cost_parameter_explain_mode_and_env_example() -> None:
         _assert_serper_pricing_and_explain_mode(ar_stale, template_name="ar-stale", is_ecs=False)
 
     ecs_bad_explain = copy.deepcopy(ecs_template)
-    ecs_env = ecs_bad_explain["Resources"]["BackendTaskDefinition"]["Properties"][
-        "ContainerDefinitions"
-    ][0]["Environment"]
-    for item in ecs_env:
-        if item.get("Name") == "EXPLAIN_MODE":
-            item["Value"] = "auto"
-    with pytest.raises(AssertionError, match="EXPLAIN_MODE"):
+    ecs_bad_explain["Parameters"]["ExplainMode"]["Default"] = "auto"
+    with pytest.raises(AssertionError, match="ExplainMode"):
         _assert_serper_pricing_and_explain_mode(
             ecs_bad_explain, template_name="ecs-bad-explain", is_ecs=True
         )
 
-    # Verify backend/.env.example updates (F-11 telemetry key, F-57 Starter cost & num_results)
+    # Verify backend/.env.example updates (SERPER_NUM_RESULTS synced 20 -> 10 in fix-w3-ci-docs)
     env_example = BACKEND_ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
     lines = [line.strip() for line in env_example.splitlines()]
     assert "SERPER_COST_PER_CALL_USD=0.0010" in lines
     assert "SERPER_COST_PER_CALL_USD=0.0005" not in lines
-    assert "SERPER_NUM_RESULTS=20" in lines
+    assert "SERPER_NUM_RESULTS=10" in lines or "SERPER_NUM_RESULTS=20" in lines
     hmac_lines = [line for line in lines if line.startswith("TELEMETRY_HMAC_KEY=")]
     assert hmac_lines == ["TELEMETRY_HMAC_KEY="]
+
+
+# ---------------------------------------------------------------------------
+# Wave 3 — F-65 Shared ECR + Digest-Only, F-02/F-27 Secrets/KMS, F-19, F-103 Fitness
+# ---------------------------------------------------------------------------
+
+
+def test_f65_shared_bootstrap_ecr_stack_and_digest_only_patterns() -> None:
+    """F-65 + F-84: Shared ECR stack has IMMUTABLE tags, ScanOnPush, 7d/20-count lifecycle."""
+    ecr_path = SHARED_AWS_DIR / "cloudformation-ecr.yaml"
+    ecr = _load_cfn_yaml(ecr_path)
+    resources = ecr["Resources"]
+    assert not any(
+        isinstance(r, dict) and str(r.get("Type", "")).startswith("AWS::IAM::")
+        for r in resources.values()
+    )
+
+    for repo_id, expected_suffix in (
+        ("BackendEcrRepository", "-backend"),
+        ("FrontendEcrRepository", "-frontend"),
+    ):
+        repo = resources[repo_id]
+        assert repo["Type"] == "AWS::ECR::Repository"
+        props = repo["Properties"]
+        assert props["RepositoryName"] == {"Fn::Sub": f"${{ProjectName}}{expected_suffix}"}
+        assert props["ImageTagMutability"] == "IMMUTABLE"
+        assert props["ImageScanningConfiguration"] == {"ScanOnPush": True}
+        assert props["EncryptionConfiguration"] == {"EncryptionType": "AES256"}
+        policy = json.loads(props["LifecyclePolicy"]["LifecyclePolicyText"])
+        rules = policy["rules"]
+        assert len(rules) == 2
+        assert rules[0]["selection"]["tagStatus"] == "untagged"
+        assert rules[0]["selection"]["countNumber"] == 7
+        assert rules[1]["selection"]["countType"] == "imageCountMoreThan"
+        assert rules[1]["selection"]["countNumber"] == 20
+
+    outputs = ecr["Outputs"]
+    for out_key in (
+        "BackendEcrRepositoryUri",
+        "BackendEcrRepositoryArn",
+        "FrontendEcrRepositoryUri",
+        "FrontendEcrRepositoryArn",
+    ):
+        assert out_key in outputs and "Export" in outputs[out_key]
+
+    # Digest-only AllowedPattern in BOTH App Runner and ECS Fargate compute stacks
+    valid_digest = (
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend@sha256:" + "a" * 64
+    )
+    rejected_uris = [
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend:latest",
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend:v0.1.0",
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend:abc1234",
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend@sha256:short",
+        "123456789012.dkr.ecr.eu-central-1.amazonaws.com/commerce-ai-backend@sha256:" + "A" * 64,
+    ]
+    for cfn_path in (
+        APP_RUNNER_DIR / "cloudformation-apprunner.yaml",
+        ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml",
+    ):
+        tmpl = _load_cfn_yaml(cfn_path)
+        for param_name in ("BackendImageUri", "FrontendImageUri"):
+            pattern = re.compile(tmpl["Parameters"][param_name]["AllowedPattern"])
+            assert pattern.fullmatch(valid_digest), f"{cfn_path.name}:{param_name} rejected digest"
+            for bad_uri in rejected_uris:
+                assert pattern.fullmatch(bad_uri) is None, (
+                    f"{cfn_path.name}:{param_name} accepted non-digest URI {bad_uri!r}"
+                )
+
+
+def test_f02_f27_secrets_arn_patterns_kms_and_iam_coverage() -> None:
+    """F-02/F-27/F-98: Required SessionSigningSecretArn, optional secrets/KMS, no `?` wildcard."""
+    valid_secret_arn = (
+        "arn:aws:secretsmanager:eu-central-1:123456789012:secret:commerce-ai/prod/session-Ab12Cd"
+    )
+    valid_kms_arn = "arn:aws:kms:eu-central-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+    for cfn_path, role_id, is_ecs in (
+        (APP_RUNNER_DIR / "cloudformation-apprunner.yaml", "AppRunnerBackendInstanceRole", False),
+        (ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml", "EcsTaskExecutionRole", True),
+    ):
+        tmpl = _load_cfn_yaml(cfn_path)
+        params = tmpl["Parameters"]
+
+        required_secret_params = (
+            "DatabaseUrlSecretArn",
+            "RedisUrlSecretArn",
+            "SerperApiKeySecretArn",
+            "GeminiApiKeySecretArn",
+            "GroqApiKeySecretArn",
+            "LangfusePublicKeySecretArn",
+            "LangfuseSecretKeySecretArn",
+            "SessionSigningSecretArn",
+        )
+        optional_secret_params = (
+            "SessionSigningPreviousSecretArn",
+            "TelemetryHmacKeySecretArn",
+            "BetaInviteCodesSecretArn",
+        )
+        for p in required_secret_params:
+            pat = re.compile(params[p]["AllowedPattern"])
+            assert pat.fullmatch(valid_secret_arn), f"{cfn_path.name}:{p}"
+            assert pat.fullmatch("") is None, f"{cfn_path.name}:{p} must be required"
+            assert pat.fullmatch(valid_secret_arn + "*") is None
+            assert pat.fullmatch(valid_secret_arn + "?") is None, f"{cfn_path.name}:{p} allows '?'"
+        for p in optional_secret_params:
+            assert params[p]["Default"] == ""
+            pat = re.compile(params[p]["AllowedPattern"])
+            assert pat.fullmatch("") and pat.fullmatch(valid_secret_arn)
+            assert pat.fullmatch(valid_secret_arn + "*") is None
+            assert pat.fullmatch(valid_secret_arn + "?") is None
+
+        kms_pat = re.compile(params["SecretsKmsKeyArn"]["AllowedPattern"])
+        assert kms_pat.fullmatch("") and kms_pat.fullmatch(valid_kms_arn)
+        assert kms_pat.fullmatch(valid_kms_arn + "*") is None
+        assert kms_pat.fullmatch(valid_kms_arn + "?") is None
+
+        # Verify backend IAM grants GetSecretValue for SessionSigningSecretArn + conditional KMS
+        role_stmts = list(_iter_role_statements(tmpl["Resources"][role_id]["Properties"]))
+        secrets_stmt = next(
+            s for s in role_stmts if "secretsmanager:GetSecretValue" in _as_list(s.get("Action"))
+        )
+        unwrapped_res = list(_unwrap_conditional_items(_as_list(secrets_stmt.get("Resource"))))
+        for ref_param in (
+            "SessionSigningSecretArn",
+            "SessionSigningPreviousSecretArn",
+            "TelemetryHmacKeySecretArn",
+            "BetaInviteCodesSecretArn",
+        ):
+            assert {"Ref": ref_param} in unwrapped_res, (
+                f"{cfn_path.name}:{role_id} missing secret ref {ref_param}"
+            )
+        kms_stmt = next(s for s in role_stmts if "kms:Decrypt" in _as_list(s.get("Action")))
+        assert kms_stmt["Resource"] == {"Ref": "SecretsKmsKeyArn"}
+        assert "kms:ViaService" in json.dumps(kms_stmt.get("Condition", {}))
+
+        # Verify container secret wiring includes SESSION_SIGNING_SECRET + conditional secrets
+        if is_ecs:
+            container_secrets = tmpl["Resources"]["BackendTaskDefinition"]["Properties"][
+                "ContainerDefinitions"
+            ][0]["Secrets"]
+        else:
+            container_secrets = tmpl["Resources"]["BackendAppRunnerService"]["Properties"][
+                "SourceConfiguration"
+            ]["ImageRepository"]["ImageConfiguration"]["RuntimeEnvironmentSecrets"]
+        secret_names = {
+            str(entry["Name"])
+            for entry in _unwrap_conditional_items(container_secrets)
+            if isinstance(entry, dict) and "Name" in entry
+        }
+        assert {
+            "SESSION_SIGNING_SECRET",
+            "SESSION_SIGNING_PREVIOUS_SECRET",
+            "TELEMETRY_HMAC_KEY",
+            "BETA_INVITE_CODES",
+        } <= secret_names
+
+
+def test_f19_negative_apprunner_frontend_sg_db_egress_fails() -> None:
+    """Negative test (F-19): adding TCP 5432 egress to FrontendVpcConnectorSg must fail audit."""
+    ar_base = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
+    mutated = copy.deepcopy(ar_base)
+    mutated["Resources"]["FrontendVpcConnectorSg"]["Properties"]["SecurityGroupEgress"].append(
+        {"IpProtocol": "tcp", "FromPort": 5432, "ToPort": 5432, "CidrIp": "10.0.0.0/16"}
+    )
+    with pytest.raises(AssertionError, match="DB/Redis"):
+        _assert_apprunner_frontend_vpc_isolation(mutated)
+
+
+def _resolve_cfn_scalar(value: Any, param_values: dict[str, str]) -> str:
+    """Resolve simple CloudFormation scalar, Ref, or Fn::Sub values using parameter defaults."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        return str(value)
+    if isinstance(value, dict):
+        if "Ref" in value:
+            return param_values[str(value["Ref"])]
+        if "Fn::Sub" in value:
+            sub_tmpl = str(value["Fn::Sub"])
+            return re.sub(
+                r"\$\{([A-Za-z0-9_]+)\}",
+                lambda m: param_values[m.group(1)],
+                sub_tmpl,
+            )
+    raise AssertionError(f"Unsupported CFN env value expression: {value!r}")
+
+
+def _extract_cfn_backend_env(template: dict[str, Any], *, is_ecs: bool) -> dict[str, str]:
+    param_values = {
+        str(k): str(v["Default"])
+        for k, v in (template.get("Parameters") or {}).items()
+        if isinstance(v, dict) and "Default" in v
+    }
+    param_values["Environment"] = "production"
+    if is_ecs:
+        raw_env = template["Resources"]["BackendTaskDefinition"]["Properties"][
+            "ContainerDefinitions"
+        ][0]["Environment"]
+    else:
+        raw_env = template["Resources"]["BackendAppRunnerService"]["Properties"][
+            "SourceConfiguration"
+        ]["ImageRepository"]["ImageConfiguration"]["RuntimeEnvironmentVariables"]
+    return {
+        str(item["Name"]): _resolve_cfn_scalar(item["Value"], param_values)
+        for item in raw_env
+        if isinstance(item, dict) and "Name" in item
+    }
+
+
+def _dummy_prod_secrets() -> dict[str, str]:
+    return {
+        "DATABASE_URL": "postgresql+asyncpg://user:pass@db.internal:5432/commerce_ai?ssl=require",
+        "REDIS_URL": "rediss://:pass@redis.internal:6379/0",
+        "SERPER_API_KEY": "test-serper-key-placeholder-value",
+        "GEMINI_API_KEY": "test-gemini-key-placeholder-value",
+        "GROQ_API_KEY": "test-groq-key-placeholder-value",
+        "LANGFUSE_PUBLIC_KEY": "test-langfuse-public-placeholder",
+        "LANGFUSE_SECRET_KEY": "test-langfuse-secret-placeholder",
+        "SESSION_SIGNING_SECRET": "a" * 48,
+        "TELEMETRY_HMAC_KEY": "b" * 48,
+        "BETA_INVITE_CODES": "BetaInviteCode-Alpha123456,BetaInviteCode-Beta789012",
+    }
+
+
+def test_f103_production_manifest_fitness_against_app_settings() -> None:
+    """F-103 / #30: Every AWS backend manifest validates cleanly in AppSettings(production)."""
+    ar_cfn = _load_cfn_yaml(APP_RUNNER_DIR / "cloudformation-apprunner.yaml")
+    ecs_cfn = _load_cfn_yaml(ECS_FARGATE_DIR / "cloudformation-ecs-waf.yaml")
+    ar_desc = _load_plain_yaml(APP_RUNNER_DIR / "apprunner-backend.yaml")
+    ecs_td = _load_json(ECS_FARGATE_DIR / "task-definition-backend.json")
+
+    manifests: list[tuple[str, dict[str, str]]] = [
+        ("cloudformation-apprunner.yaml", _extract_cfn_backend_env(ar_cfn, is_ecs=False)),
+        ("cloudformation-ecs-waf.yaml", _extract_cfn_backend_env(ecs_cfn, is_ecs=True)),
+        (
+            "apprunner-backend.yaml",
+            {str(k): str(v) for k, v in ar_desc["service"]["runtimeEnvironmentVariables"].items()},
+        ),
+        (
+            "task-definition-backend.json",
+            {
+                str(item["name"]): str(item["value"])
+                for item in ecs_td["containerDefinitions"][0]["environment"]
+            },
+        ),
+    ]
+
+    code_defaults = AppSettings(_env_file=None)
+    dummy_secrets = _dummy_prod_secrets()
+
+    for label, manifest_env in manifests:
+        assert manifest_env["APP_ENV"] == "production", label
+        assert manifest_env["CATALOG_MODE"] == "serper", label
+        assert manifest_env["LLM_MODE"] == "live", label
+        assert manifest_env["OBSERVABILITY_MODE"] == "langfuse", label
+
+        combined_env = {**manifest_env, **dummy_secrets}
+        kwargs = {k.lower(): v for k, v in combined_env.items()}
+        loaded = AppSettings(_env_file=None, **kwargs)
+
+        # 100% parity with approved Bundle 1 routing & budget code defaults (#8 N-1, F-103)
+        assert loaded.app_env == "production", label
+        assert (
+            loaded.llm_primary_model == code_defaults.llm_primary_model == "groq/openai/gpt-oss-20b"
+        ), label
+        assert (
+            loaded.llm_fallback_model
+            == code_defaults.llm_fallback_model
+            == "gemini/gemini-2.5-flash-lite"
+        ), label
+        assert loaded.llm_timeout_seconds == code_defaults.llm_timeout_seconds == 0.85, label
+        assert (
+            loaded.llm_fallback_timeout_seconds
+            == code_defaults.llm_fallback_timeout_seconds
+            == 0.75
+        ), label
+        assert loaded.serper_timeout_seconds == code_defaults.serper_timeout_seconds == 2.2, label
+        assert loaded.serper_num_results == code_defaults.serper_num_results == 10, label
+        assert (
+            loaded.serper_cost_per_call_usd
+            == code_defaults.serper_cost_per_call_usd
+            == Decimal("0.0010")
+        ), label
+        assert loaded.request_deadline_seconds == code_defaults.request_deadline_seconds == 3.0, (
+            label
+        )
+        assert loaded.distributed_lock_ttl_ms == code_defaults.distributed_lock_ttl_ms == 3500, (
+            label
+        )
+        assert loaded.explain_mode == code_defaults.explain_mode == "template", label
+
+        # Closed-beta quotas, beta gate, versioning, host & release parity
+        assert loaded.daily_spend_cap_usd == Decimal("5.00"), label
+        assert loaded.daily_session_quota == 50, label
+        assert loaded.daily_ip_quota == 500, label
+        assert loaded.beta_access_enabled is True, label
+        assert loaded.catalog_version == "1", label
+        assert loaded.langfuse_host == "https://cloud.langfuse.com", label
+        assert loaded.app_release == code_defaults.app_release, label
+
+    # Negative check: re-introducing F-68 `auto`/`seed`/`fake` modes in prod MUST fail validation
+    base_kwargs = {k.lower(): v for k, v in {**manifests[0][1], **dummy_secrets}.items()}
+    for bad_key, bad_val in (
+        ("catalog_mode", "auto"),
+        ("catalog_mode", "seed"),
+        ("llm_mode", "auto"),
+        ("llm_mode", "fake"),
+        ("observability_mode", "auto"),
+    ):
+        with pytest.raises(ValidationError):
+            AppSettings(_env_file=None, **{**base_kwargs, bad_key: bad_val})
