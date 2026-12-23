@@ -1351,11 +1351,17 @@ def _collect_readiness_snapshot(request: Request) -> _ReadinessSnapshot:
 
     cache_backend = str(getattr(request.app.state, "cache_backend", "custom"))
     cache_store = getattr(request.app.state, "cache_store", None)
-    cache_degraded = (
-        bool(getattr(request.app.state, "cache_degraded", False))
-        or bool(getattr(cache_store, "is_degraded", False))
-        or bool(getattr(cache_store, "is_circuit_open", False))
-    )
+    cache_store_is_redis = type(cache_store).__name__ == "RedisCacheStore"
+    if cache_store is not None and hasattr(cache_store, "is_degraded"):
+        cache_degraded = bool(getattr(cache_store, "is_degraded", False)) or bool(
+            getattr(cache_store, "is_circuit_open", False)
+        )
+    else:
+        cache_degraded = bool(getattr(request.app.state, "cache_degraded", False)) or bool(
+            getattr(cache_store, "is_circuit_open", False)
+        )
+    if cache_store_is_redis:
+        cache_backend = "memory" if cache_degraded else "redis"
 
     if hasattr(repo, "backend_name") and hasattr(repo, "is_degraded"):
         session_backend = str(repo.backend_name)
@@ -1365,11 +1371,14 @@ def _collect_readiness_snapshot(request: Request) -> _ReadinessSnapshot:
         session_degraded = bool(getattr(request.app.state, "session_degraded", False))
 
     limiter = getattr(request.app.state, "rate_limiter", None)
-    rate_limiter_degraded = (
-        bool(getattr(request.app.state, "rate_limiter_degraded", False))
-        or bool(getattr(limiter, "is_degraded", False))
-        or bool(getattr(limiter, "is_circuit_open", False))
-    )
+    if limiter is not None and hasattr(limiter, "is_degraded"):
+        rate_limiter_degraded = bool(getattr(limiter, "is_degraded", False)) or bool(
+            getattr(limiter, "is_circuit_open", False)
+        )
+    else:
+        rate_limiter_degraded = bool(
+            getattr(request.app.state, "rate_limiter_degraded", False)
+        ) or bool(getattr(limiter, "is_circuit_open", False))
 
     quota_degraded = bool(getattr(quota_store, "is_degraded", False)) or bool(
         getattr(quota_store, "is_circuit_open", False)

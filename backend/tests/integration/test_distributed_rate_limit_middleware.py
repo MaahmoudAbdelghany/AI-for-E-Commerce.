@@ -219,9 +219,8 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
             assert third.status_code == 429
             assert int(third.headers["Retry-After"]) >= 1
 
-        # Cache store closed its failed startup client, and rate limiter closed its owned client
-        # on lifespan shutdown.
-        assert unreachable_closed_count >= 2
+        # F-56: Single shared Redis pool created at startup and closed cleanly once on shutdown.
+        assert unreachable_closed_count == 1
 
         raw_logs = log_stream.getvalue()
         assert secret_pw not in raw_logs
@@ -284,7 +283,7 @@ async def test_lifespan_redis_fallback_midflight_outage_logging_and_shutdown(
         ]
         client_iter = iter(spy_clients)
         monkeypatch.setattr(
-            redis_limiter_module.aioredis,
+            redis_store_module.aioredis,
             "from_url",
             lambda *_args, **_kwargs: next(client_iter),
         )
@@ -484,4 +483,238 @@ async def test_f99_f85_delete_session_rate_limited_and_ipv6_64_bucketed() -> Non
         assert all("2001:db8" not in k for k in redis_keys)
     finally:
         await shared_redis.aclose()
+        _restore_logging_handlers()
+
+
+async def test_f50_f56_f73_shared_redis_pool_cache_cb_fallback_recovery_and_env_prefixes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-50 / F-56 / F-73 — 1 shared pool (max_connections=50), cache CB fallback/recovery, env."""
+    import asyncio
+    from decimal import Decimal
+
+    from pydantic import SecretStr
+
+    from commerce_ai.adapters.cache.redis_store import RedisCacheStore
+    from commerce_ai.adapters.lock import RedisDistributedLock
+    from commerce_ai.adapters.quota.redis_store import RedisDailyQuotaStore, RedisSpendLedger
+
+    # 1. F-56 + F-73: Single shared aioredis pool (max_connections=50) + all 7 app_env prefixes
+    from_url_calls: list[dict[str, Any]] = []
+    close_count = 0
+    backing_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    class _TrackedPoolRedis:
+        def __init__(self, inner: Redis) -> None:
+            self._inner = inner
+            self.available = True
+
+        async def ping(self) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.ping()
+
+        async def get(self, key: str) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.get(key)
+
+        async def set(self, key: str, value: str, **kwargs: Any) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.set(key, value, **kwargs)
+
+        async def delete(self, *keys: str) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.delete(*keys)
+
+        async def expire(self, key: str, seconds: int) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.expire(key, seconds)
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return await self._inner.eval(script, numkeys, *keys_and_args)
+
+        def pipeline(self, *, transaction: bool = True) -> Any:
+            if not self.available:
+                raise RedisConnectionError("redis temporarily down")
+            return self._inner.pipeline(transaction=transaction)
+
+        async def aclose(self) -> None:
+            nonlocal close_count
+            close_count += 1
+            await self._inner.aclose()
+
+    tracked_client = _TrackedPoolRedis(backing_redis)
+
+    def _spy_from_url(url: str, **kwargs: Any) -> Any:
+        from_url_calls.append({"url": url, **kwargs})
+        return tracked_client
+
+    monkeypatch.setattr(redis_store_module.aioredis, "from_url", _spy_from_url)
+
+    staging_settings = _make_settings(
+        app_env="staging",
+        session_signing_secret=SecretStr("staging-f56-signing-secret-32bytes!!"),
+        redis_url="redis://default:stagingpw@redis.internal:6379/0",
+        rate_limit_rpm=20,
+        explain_mode="template",
+        response_cache_enabled=True,
+    )
+    app = create_app(staging_settings)
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=ASGITransport(app=app, client=("198.51.100.70", 4444)),
+                base_url="http://test",
+            ) as client,
+        ):
+            # Strictly 1 pool created with max_connections=50 & socket_timeout<=0.25s
+            assert len(from_url_calls) == 1
+            assert from_url_calls[0]["max_connections"] == 50
+            assert from_url_calls[0]["socket_timeout"] <= 0.25
+
+            assert isinstance(app.state.cache_store, RedisCacheStore)
+            assert isinstance(app.state.feedback_store, RedisCacheStore)
+            assert isinstance(app.state.distributed_lock, RedisDistributedLock)
+            assert isinstance(app.state.rate_limiter, RedisSlidingWindowRateLimiter)
+            assert isinstance(app.state.daily_quota_store, RedisDailyQuotaStore)
+            assert isinstance(app.state.spend_ledger, RedisSpendLedger)
+
+            # All 6 Redis adapters share the exact same underlying pool client!
+            assert app.state.cache_store._client is tracked_client
+            assert app.state.feedback_store._client is tracked_client
+            assert app.state.distributed_lock._client is tracked_client
+            assert app.state.rate_limiter._client is tracked_client
+            assert app.state.daily_quota_store._client is tracked_client
+            assert app.state.spend_ledger._client is tracked_client
+
+            # All 7 key families prefixed with app_env ("staging")
+            assert app.state.cache_store.key_prefix == "commerce_ai:staging"
+            assert app.state.feedback_store.key_prefix == "commerce_ai:staging"
+            assert app.state.distributed_lock._key_prefix == "commerce_ai:staging:lock:catalog"
+            assert app.state.rate_limiter.key_prefix == "commerce_ai:staging:rl"
+            assert app.state.daily_quota_store.key_prefix == "commerce_ai:staging:quota"
+            assert app.state.spend_ledger.key_prefix == "commerce_ai:staging:spend"
+
+            # Exercise chat + search + feedback + spend to populate Redis keys
+            chat_res = await client.post(
+                "/api/v1/chat",
+                json={"message": "Anker earbuds", "country": "EG", "language": "en"},
+                headers={"X-Request-ID": "req-f73-chat-1"},
+            )
+            assert chat_res.status_code == 200
+            tok = chat_res.headers["X-Session-Token"]
+            fb_res = await client.post(
+                "/api/v1/feedback",
+                json={"request_id": "req-f73-chat-1", "rating": "up"},
+                headers={"X-Session-Token": tok},
+            )
+            assert fb_res.status_code == 200
+            await app.state.spend_ledger.record_spend(Decimal("0.01"))
+
+            all_keys = await backing_redis.keys("*")
+            assert all_keys
+            assert all(k.startswith("commerce_ai:staging:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:rl:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:quota:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:spend:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:feedback:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:l1:") for k in all_keys)
+            assert any(k.startswith("commerce_ai:staging:l2:") for k in all_keys)
+
+        assert close_count == 1
+
+        # 2. F-50: Startup ping failure starts RedisCacheStore degraded with runtime memory
+        #    fallback (NEVER permanently trapped on InMemoryTTLCache) and recovers via probe!
+        boot_backing = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        boot_tracked = _TrackedPoolRedis(boot_backing)
+        boot_tracked.available = False
+        boot_calls = 0
+
+        def _boot_from_url(_url: str, **_kwargs: Any) -> Any:
+            nonlocal boot_calls
+            boot_calls += 1
+            return boot_tracked
+
+        monkeypatch.setattr(redis_store_module.aioredis, "from_url", _boot_from_url)
+        boot_settings = _make_settings(
+            redis_url="redis://default:bootpw@redis.internal:6379/0",
+            spend_cap_enabled=False,
+        )
+        boot_app = create_app(boot_settings)
+        async with (
+            boot_app.router.lifespan_context(boot_app),
+            httpx.AsyncClient(transport=ASGITransport(app=boot_app), base_url="http://test") as c,
+        ):
+            assert boot_calls == 1
+            assert isinstance(boot_app.state.cache_store, RedisCacheStore)
+            assert boot_app.state.cache_store.is_circuit_open is True
+
+            # /readyz reports cache_backend="memory" and status="degraded" while CB is open
+            ready_down = await c.get("/readyz")
+            assert ready_down.status_code == 200
+            assert ready_down.json()["cache_backend"] == "memory"
+            assert ready_down.json()["status"] == "degraded"
+
+            # Runtime InMemoryTTLCache fallback serves cache reads/writes cleanly without error
+            await boot_app.state.cache_store.set("l1:runtime-test", "cached-in-mem", 60)
+            assert await boot_app.state.cache_store.get("l1:runtime-test") == "cached-in-mem"
+            assert (await c.post("/api/v1/search", json={"query": "Anker"})).status_code == 200
+
+            # Redis comes online + breaker cooldowns expire -> half-open probes recover!
+            boot_tracked.available = True
+            cache_cb = boot_app.state.cache_store._breaker
+            cache_cb._opened_at = cache_cb._clock() - (cache_cb._open_seconds + 1.0)
+            await boot_app.state.cache_store.set("l1:recovered", "from-redis", 60)
+            assert await boot_app.state.cache_store.get("l1:recovered") == "from-redis"
+            assert boot_app.state.cache_store.is_degraded is False
+
+            # /readyz immediately reflects recovered Redis cache backend
+            ready_cache_up = await c.get("/readyz")
+            assert ready_cache_up.status_code == 200
+            assert ready_cache_up.json()["cache_backend"] == "redis"
+            assert ready_cache_up.json()["components"]["cache"] == "ok"
+
+            # Recover remaining Redis breakers -> full /readyz status flips back to "ok"
+            boot_app.state.rate_limiter._circuit_open_until = 0.0
+            await boot_app.state.rate_limiter.check("198.51.100.80")
+            for adapter in (boot_app.state.daily_quota_store, boot_app.state.spend_ledger):
+                cb = adapter._breaker
+                cb._opened_at = cb._clock() - (cb._open_seconds + 1.0)
+            await boot_app.state.daily_quota_store.check_and_increment(
+                "ip", "198.51.100.80", limit=10
+            )
+            await boot_app.state.spend_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+
+            ready_up = await c.get("/readyz")
+            assert ready_up.status_code == 200
+            assert ready_up.json()["cache_backend"] == "redis"
+            assert ready_up.json()["status"] == "ok"
+
+        # 3. F-50: Hanging Redis cache fast-fails in <=5ms and falls back to memory without raising
+        hang_event = asyncio.Event()
+
+        class _HangingCacheRedis:
+            async def get(self, _key: str) -> Any:
+                await hang_event.wait()
+
+            async def set(self, _key: str, _val: str, **_kwargs: Any) -> Any:
+                await hang_event.wait()
+
+        hang_store = RedisCacheStore(
+            client=cast(Redis, _HangingCacheRedis()),
+            operation_timeout_seconds=0.005,
+            enable_memory_fallback=True,
+        )
+        await hang_store.set("l1:hang-key", "fallback-ok", 60)
+        assert hang_store.is_circuit_open is True
+        assert await hang_store.get("l1:hang-key") == "fallback-ok"
+    finally:
         _restore_logging_handlers()

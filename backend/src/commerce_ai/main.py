@@ -13,12 +13,22 @@ import structlog
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from starlette.datastructures import Headers, MutableHeaders, State
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from commerce_ai.adapters.cache.factory import create_cache_store
 from commerce_ai.adapters.cache.memory import InMemoryTTLCache
-from commerce_ai.adapters.cache.redis_store import RedisCacheStore, namespace_redis_key_prefix
+from commerce_ai.adapters.cache.redis_store import (
+    DEFAULT_REDIS_MAX_CONNECTIONS,
+    DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+    RedisCacheStore,
+    create_shared_redis_client,
+    extract_secret_password,
+    namespace_redis_key_prefix,
+    sanitize_redis_text,
+)
 from commerce_ai.adapters.catalog.factory import create_catalog_provider
 from commerce_ai.adapters.llm.factory import create_llm_client
 from commerce_ai.adapters.lock import (
@@ -30,7 +40,11 @@ from commerce_ai.adapters.observability.factory import create_telemetry_tracer
 from commerce_ai.adapters.observability.logging import configure_logging
 from commerce_ai.adapters.quota.factory import create_quota_store, create_spend_ledger
 from commerce_ai.adapters.quota.memory import InMemoryDailyQuotaStore, InMemorySpendLedger
-from commerce_ai.adapters.quota.redis_store import FailClosedSpendLedger
+from commerce_ai.adapters.quota.redis_store import (
+    FailClosedSpendLedger,
+    RedisDailyQuotaStore,
+    RedisSpendLedger,
+)
 from commerce_ai.adapters.ratelimit.factory import create_rate_limiter
 from commerce_ai.adapters.ratelimit.redis_limiter import RedisSlidingWindowRateLimiter
 from commerce_ai.adapters.session.factory import create_session_repository
@@ -51,6 +65,7 @@ from commerce_ai.api.sse import _BACKGROUND_STREAM_TASKS
 from commerce_ai.config.settings import (
     AppSettings,
     collect_env_secrets,
+    redact_url_password,
     scrub_sensitive_text,
 )
 from commerce_ai.domain.errors import SessionStoreError
@@ -69,8 +84,12 @@ from commerce_ai.domain.resilience import CircuitBreakerRegistry
 from commerce_ai.domain.telemetry import derive_telemetry_hmac_key_from_settings
 
 logger = logging.getLogger(__name__)
+_SPEND_LIFESPAN_LOGGER = structlog.get_logger("commerce_ai.adapters.quota")
+_DEFAULT_CREATE_CACHE_STORE = create_cache_store
 
 _APP_VERSION = "0.1.0-rc3"
+_FEEDBACK_MEMORY_MAX_ENTRIES = 10_000
+_CACHE_MEMORY_MAX_ENTRIES = 1024
 _MAX_REQUEST_BODY_BYTES = 64 * 1024  # 64 KiB defense-in-depth HTTP body cap (F-22)
 _HTTPX_POOL_LIMITS = httpx.Limits(
     max_connections=100,
@@ -360,6 +379,8 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
         else None
     )
     application.state._shared_http_client = shared_http_client
+    owned_shared_redis: Redis | None = None
+    application.state._shared_redis_client = None
 
     try:
         circuit_breakers: CircuitBreakerRegistry = getattr(
@@ -368,34 +389,156 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             CircuitBreakerRegistry.from_settings(settings),
         )
         application.state.circuit_breakers = circuit_breakers
+        telemetry_hmac_key = derive_telemetry_hmac_key_from_settings(settings)
+
+        cache_env_prefix = f"commerce_ai:{settings.app_env}"
+        lock_env_prefix = namespace_redis_key_prefix(
+            settings.distributed_lock_key_prefix,
+            settings.app_env,
+        )
+        rl_env_prefix = namespace_redis_key_prefix(
+            settings.rate_limit_key_prefix,
+            settings.app_env,
+        )
+        quota_env_prefix = namespace_redis_key_prefix(
+            settings.quota_key_prefix,
+            settings.app_env,
+        )
+        spend_env_prefix = namespace_redis_key_prefix(
+            settings.spend_ledger_key_prefix,
+            settings.app_env,
+        )
+        lock_settings = settings.model_copy(update={"distributed_lock_key_prefix": lock_env_prefix})
+
+        # F-56: Build ONE shared aioredis pool (max_connections=50) across cache, feedback,
+        # distributed lock, rate limiter, quota store, and spend ledger (unless tests monkeypatched
+        # create_cache_store directly).
+        cache_factory_patched = create_cache_store is not _DEFAULT_CREATE_CACHE_STORE
+        needs_redis_pool = bool(settings.redis_url) and (
+            application.state._owns_cache_store
+            or application.state._owns_distributed_lock
+            or (application.state._owns_rate_limiter and settings.rate_limit_rpm > 0)
+            or application.state._owns_daily_quota_store
+            or application.state._owns_spend_ledger
+        )
+        shared_redis_client: Redis | None = None
+        shared_redis_healthy = False
+        shared_redis_ping_error: str | None = None
+        shared_redis_config_error: str | None = None
+
+        if needs_redis_pool and not cache_factory_patched and settings.redis_url:
+            secret_pw = extract_secret_password(settings.redis_url)
+            redacted_url = redact_url_password(settings.redis_url)
+            try:
+                owned_shared_redis = create_shared_redis_client(
+                    settings.redis_url,
+                    max_connections=DEFAULT_REDIS_MAX_CONNECTIONS,
+                    socket_connect_timeout=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    socket_timeout=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                )
+            except ValueError as exc:
+                safe_reason = sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
+                shared_redis_config_error = safe_reason
+                logger.warning(
+                    "Invalid shared Redis pool configuration at %s; using fallback adapters (%s)",
+                    redacted_url,
+                    safe_reason,
+                )
+            else:
+                shared_redis_client = owned_shared_redis
+                application.state._shared_redis_client = owned_shared_redis
+                try:
+                    ping_res = owned_shared_redis.ping()
+                    if inspect.isawaitable(ping_res):
+                        await asyncio.wait_for(
+                            ping_res,
+                            timeout=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                        )
+                    shared_redis_healthy = True
+                except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
+                    shared_redis_healthy = False
+                    shared_redis_ping_error = (
+                        sanitize_redis_text(str(exc), secret_pw) or type(exc).__name__
+                    )
+                    logger.warning(
+                        "Shared Redis pool unreachable at startup (%s); starting degraded with "
+                        "circuit breakers open for recovery probing: %s",
+                        redacted_url,
+                        shared_redis_ping_error,
+                    )
 
         if application.state._owns_cache_store and application.state._owns_catalog_provider:
             previous_catalog = _peek_state(application, "catalog_provider")
             previous_cache = _peek_state(application, "cache_store")
-            upgraded_cache = await create_cache_store(settings)
+            if cache_factory_patched:
+                upgraded_cache = await create_cache_store(settings)
+                if isinstance(upgraded_cache, RedisCacheStore):
+                    shared_redis_client = upgraded_cache._client
+                    shared_redis_healthy = not upgraded_cache.is_degraded
+            elif shared_redis_client is not None:
+                upgraded_cache = RedisCacheStore(
+                    client=shared_redis_client,
+                    redis_url=settings.redis_url,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    key_prefix=cache_env_prefix,
+                    cooldown_seconds=settings.quota_redis_cooldown_seconds,
+                    initial_circuit_open=not shared_redis_healthy,
+                    enable_memory_fallback=True,
+                    fallback_max_entries=_CACHE_MEMORY_MAX_ENTRIES,
+                )
+            else:
+                upgraded_cache = InMemoryTTLCache(max_entries=_CACHE_MEMORY_MAX_ENTRIES)
+
             application.state.cache_store = upgraded_cache
             if isinstance(upgraded_cache, RedisCacheStore):
-                application.state.cache_backend = "redis"
-                application.state.cache_degraded = False
+                application.state.cache_backend = (
+                    "memory" if upgraded_cache.is_degraded else "redis"
+                )
+                application.state.cache_degraded = upgraded_cache.is_degraded
             else:
                 application.state.cache_backend = "memory"
                 application.state.cache_degraded = bool(settings.redis_url)
+
+            # F-50: Dedicated feedback binding store (shared Redis pool when available,
+            # with its own isolated 10,000-entry runtime fallback never sharing L1/L2 memory).
+            if shared_redis_client is not None and not cache_factory_patched:
+                application.state.feedback_store = RedisCacheStore(
+                    client=shared_redis_client,
+                    redis_url=settings.redis_url,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    key_prefix=cache_env_prefix,
+                    cooldown_seconds=settings.quota_redis_cooldown_seconds,
+                    initial_circuit_open=not shared_redis_healthy,
+                    enable_memory_fallback=True,
+                    fallback_max_entries=_FEEDBACK_MEMORY_MAX_ENTRIES,
+                )
+
             shared_redis_for_lock = (
-                upgraded_cache._client if isinstance(upgraded_cache, RedisCacheStore) else None
+                shared_redis_client
+                if shared_redis_client is not None
+                else (
+                    upgraded_cache._client if isinstance(upgraded_cache, RedisCacheStore) else None
+                )
             )
             if application.state._owns_distributed_lock:
                 previous_lock = _peek_state(application, "distributed_lock")
                 upgraded_lock = create_distributed_lock(
-                    settings,
+                    lock_settings,
                     redis_client=shared_redis_for_lock,
                 )
+                if (
+                    isinstance(upgraded_lock, RedisDistributedLock)
+                    and not shared_redis_healthy
+                    and not cache_factory_patched
+                ):
+                    upgraded_lock.open_circuit()
                 application.state.distributed_lock = upgraded_lock
                 application.state.distributed_lock_backend = _describe_distributed_lock(
                     upgraded_lock
                 )
                 await _safe_close_resource(previous_lock, settings=settings)
             application.state.catalog_provider = create_catalog_provider(
-                settings,
+                lock_settings,
                 cache=upgraded_cache,
                 http_client=shared_http_client,
                 circuit_breakers=circuit_breakers,
@@ -473,23 +616,34 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
         if application.state._owns_rate_limiter:
             previous_rate_limiter = application.state.rate_limiter
-            shared_redis_client = (
-                application.state.cache_store._client
-                if isinstance(application.state.cache_store, RedisCacheStore)
-                else None
-            )
-            rl_settings = settings.model_copy(
-                update={
-                    "rate_limit_key_prefix": namespace_redis_key_prefix(
-                        settings.rate_limit_key_prefix,
-                        settings.app_env,
-                    )
-                }
-            )
-            upgraded_rate_limiter = await create_rate_limiter(
-                rl_settings,
-                redis_client=shared_redis_client,
-            )
+            if settings.rate_limit_rpm <= 0:
+                upgraded_rate_limiter: RateLimiter = SlidingWindowRateLimiter(
+                    limit_rpm=0,
+                    hmac_key=telemetry_hmac_key,
+                )
+            elif shared_redis_client is not None and not cache_factory_patched:
+                upgraded_rate_limiter = RedisSlidingWindowRateLimiter(
+                    client=shared_redis_client,
+                    redis_url=settings.redis_url,
+                    limit_rpm=settings.rate_limit_rpm,
+                    key_prefix=rl_env_prefix,
+                    cooldown_seconds=settings.rate_limit_redis_cooldown_seconds,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    initial_circuit_open=not shared_redis_healthy,
+                    hmac_key=telemetry_hmac_key,
+                )
+            elif shared_redis_config_error is not None:
+                upgraded_rate_limiter = SlidingWindowRateLimiter(
+                    limit_rpm=settings.rate_limit_rpm,
+                    hmac_key=telemetry_hmac_key,
+                )
+            else:
+                rl_settings = settings.model_copy(update={"rate_limit_key_prefix": rl_env_prefix})
+                upgraded_rate_limiter = await create_rate_limiter(
+                    rl_settings,
+                    redis_client=shared_redis_client,
+                    ping_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                )
             application.state.rate_limiter = upgraded_rate_limiter
             if isinstance(upgraded_rate_limiter, RedisSlidingWindowRateLimiter):
                 application.state.rate_limiter_backend = "redis"
@@ -501,25 +655,71 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 )
             await _safe_close_resource(previous_rate_limiter, settings=settings)
 
-        shared_redis_client = (
-            application.state.cache_store._client
-            if isinstance(application.state.cache_store, RedisCacheStore)
-            else None
-        )
         if application.state._owns_daily_quota_store:
             previous_quota_store = application.state.daily_quota_store
-            application.state.daily_quota_store = await create_quota_store(
-                settings,
-                redis_client=shared_redis_client,
-            )
+            if shared_redis_client is not None and not cache_factory_patched:
+                application.state.daily_quota_store = RedisDailyQuotaStore(
+                    client=shared_redis_client,
+                    redis_url=settings.redis_url,
+                    key_prefix=quota_env_prefix,
+                    cooldown_seconds=settings.quota_redis_cooldown_seconds,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    initial_circuit_open=not shared_redis_healthy,
+                    hmac_key=telemetry_hmac_key,
+                )
+            else:
+                application.state.daily_quota_store = await create_quota_store(
+                    settings,
+                    redis_client=shared_redis_client,
+                    ping_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                )
             await _safe_close_resource(previous_quota_store, settings=settings)
 
         if application.state._owns_spend_ledger:
             previous_spend_ledger = application.state.spend_ledger
-            application.state.spend_ledger = await create_spend_ledger(
-                settings,
-                redis_client=shared_redis_client,
-            )
+            if shared_redis_client is not None and not cache_factory_patched:
+                ledger = RedisSpendLedger(
+                    client=shared_redis_client,
+                    redis_url=settings.redis_url,
+                    key_prefix=spend_env_prefix,
+                    cooldown_seconds=settings.quota_redis_cooldown_seconds,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    initial_circuit_open=not shared_redis_healthy,
+                )
+                if not shared_redis_healthy:
+                    _SPEND_LIFESPAN_LOGGER.error(
+                        "spend_ledger_unavailable",
+                        stage="startup_ping",
+                        app_env=settings.app_env,
+                        target=redact_url_password(settings.redis_url) or "shared Redis client",
+                        reason=shared_redis_ping_error or "startup_ping_failed",
+                        detail="Spend ledger unavailable at startup; spend checks will fail closed",
+                    )
+                application.state.spend_ledger = ledger
+            elif shared_redis_config_error is not None:
+                redacted = redact_url_password(settings.redis_url) or "invalid_url"
+                _SPEND_LIFESPAN_LOGGER.error(
+                    "spend_ledger_unavailable",
+                    stage="startup_config",
+                    app_env=settings.app_env,
+                    target=redacted,
+                    reason=shared_redis_config_error,
+                    detail=(
+                        "Spend ledger unavailable due to invalid Redis configuration; "
+                        "failing closed"
+                    ),
+                )
+                application.state.spend_ledger = FailClosedSpendLedger(
+                    reason=f"invalid config ({redacted}): {shared_redis_config_error}"
+                )
+            else:
+                application.state.spend_ledger = await create_spend_ledger(
+                    settings,
+                    redis_client=shared_redis_client,
+                    ping_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                    operation_timeout_seconds=DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+                )
             await _safe_close_resource(previous_spend_ledger, settings=settings)
 
         active_rate_limiter: RateLimiter = application.state.rate_limiter
@@ -528,14 +728,14 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             backend=application.state.rate_limiter_backend,
             degraded=application.state.rate_limiter_degraded,
             limit_rpm=active_rate_limiter.limit_rpm,
-            key_prefix=settings.rate_limit_key_prefix,
+            key_prefix=rl_env_prefix,
             cooldown_seconds=settings.rate_limit_redis_cooldown_seconds,
         )
         structlog.get_logger("commerce_ai.lock").info(
             "distributed_lock_initialized",
             backend=application.state.distributed_lock_backend,
             ttl_ms=settings.distributed_lock_ttl_ms,
-            key_prefix=settings.distributed_lock_key_prefix,
+            key_prefix=lock_env_prefix,
         )
 
         if application.state._owns_workflow:
@@ -580,6 +780,8 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             )
         if application.state._owns_cache_store:
             await _safe_close_resource(_peek_state(application, "cache_store"), settings=settings)
+        if owned_shared_redis is not None:
+            await _safe_close_resource(owned_shared_redis, settings=settings)
         if application.state._owns_llm_client:
             await _safe_close_resource(_peek_state(application, "llm_client"), settings=settings)
         if application.state._owns_telemetry_tracer:

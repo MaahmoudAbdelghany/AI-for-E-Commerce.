@@ -66,6 +66,7 @@ class InMemoryDailyQuotaStore:
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._hmac_key = hmac_key
         self._lock = asyncio.Lock()
+        self._active_day: str | None = None
         self._counts: OrderedDict[tuple[str, str, str], int] = OrderedDict()
 
     def _hash_identifier(
@@ -83,9 +84,12 @@ class InMemoryDailyQuotaStore:
         return hash_quota_session_id(identifier, self._hmac_key)
 
     def _prune_old_days_locked(self, active_day: str) -> None:
-        stale_keys = [key for key in self._counts if key[1] != active_day]
-        for key in stale_keys:
-            del self._counts[key]
+        """O(1) date-bucketed rollover: clear prior day's map only when UTC day changes (F-64)."""
+        if self._active_day == active_day:
+            return
+        if self._active_day is not None:
+            self._counts.clear()
+        self._active_day = active_day
 
     async def check_and_increment(
         self,
@@ -151,12 +155,15 @@ class InMemorySpendLedger:
     ) -> None:
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._lock = asyncio.Lock()
+        self._active_day: str | None = None
         self._daily_microdollars: dict[str, int] = {}
 
     def _prune_old_days_locked(self, active_day: str) -> None:
-        stale_days = [day for day in self._daily_microdollars if day != active_day]
-        for day in stale_days:
-            del self._daily_microdollars[day]
+        if self._active_day == active_day:
+            return
+        if self._active_day is not None:
+            self._daily_microdollars.clear()
+        self._active_day = active_day
 
     async def check_spend_cap(self, *, cap_usd: Decimal) -> SpendCheckResult:
         """Check whether today's accumulated USD spend has reached cap_usd."""

@@ -16,11 +16,14 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError, WatchError
 
 from commerce_ai.adapters.cache.redis_store import (
+    DEFAULT_REDIS_MAX_CONNECTIONS,
+    DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
     extract_secret_password,
     sanitize_redis_text,
 )
 from commerce_ai.api.middleware import SlidingWindowRateLimiter
 from commerce_ai.config.settings import redact_url_password
+from commerce_ai.domain.resilience import get_current_deadline_budget
 from commerce_ai.domain.telemetry import (
     SecretInput,
     hash_client_ip,
@@ -60,7 +63,8 @@ class RedisSlidingWindowRateLimiter:
         cooldown_seconds: float = 30.0,
         max_retries: int = 5,
         retry_backoff_base_seconds: float = 0.005,
-        operation_timeout_seconds: float = 1.0,
+        operation_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+        max_connections: int = DEFAULT_REDIS_MAX_CONNECTIONS,
         max_fallback_clients: int = 10_000,
         initial_circuit_open: bool = False,
         clock: Callable[[], float] | None = None,
@@ -142,6 +146,7 @@ class RedisSlidingWindowRateLimiter:
             self._client = aioredis.from_url(
                 redis_url,
                 decode_responses=True,
+                max_connections=max_connections,
                 socket_connect_timeout=socket_timeout,
                 socket_timeout=socket_timeout,
             )
@@ -284,10 +289,20 @@ class RedisSlidingWindowRateLimiter:
             self._probe_in_flight = True
             is_half_open_probe = True
 
+        budget = get_current_deadline_budget()
+        effective_timeout = self._operation_timeout_seconds
+        if budget is not None:
+            remaining = budget.remaining()
+            if remaining <= 0.0:
+                if is_half_open_probe:
+                    self._probe_in_flight = False
+                return await self._fallback.check(tagged_key)
+            effective_timeout = min(effective_timeout, remaining)
+
         try:
             result = await asyncio.wait_for(
                 self._check_redis(hashed_key),
-                timeout=self._operation_timeout_seconds,
+                timeout=effective_timeout,
             )
         except WatchError as exc:
             # Per-key contention proves Redis responded; degrade only this request without

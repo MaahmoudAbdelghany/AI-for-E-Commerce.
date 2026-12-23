@@ -18,6 +18,9 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from commerce_ai.adapters.cache.redis_store import (
+    DEFAULT_REDIS_COOLDOWN_SECONDS,
+    DEFAULT_REDIS_MAX_CONNECTIONS,
+    DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
     extract_secret_password,
     sanitize_redis_text,
 )
@@ -29,6 +32,7 @@ from commerce_ai.adapters.quota.memory import (
 )
 from commerce_ai.config.settings import redact_url_password, scrub_sensitive_text
 from commerce_ai.domain.models import QuotaCheckResult, SpendCheckResult
+from commerce_ai.domain.resilience import CircuitBreaker, get_current_deadline_budget
 from commerce_ai.domain.telemetry import (
     SecretInput,
     hash_client_ip,
@@ -48,8 +52,19 @@ async def _resolve_awaitable(value: Any) -> Any:
     return value
 
 
+def _bounded_redis_timeout(operation_cap: float) -> float | None:
+    """Return min(operation_cap, DeadlineBudget.remaining()) or None when expired."""
+    budget = get_current_deadline_budget()
+    if budget is None:
+        return operation_cap
+    remaining = budget.remaining()
+    if remaining <= 0.0:
+        return None
+    return min(operation_cap, remaining)
+
+
 class RedisDailyQuotaStore:
-    """Redis INCR + UTC-midnight TTL quota counter failing open to local memory on outages."""
+    """Redis INCR + UTC-midnight TTL quota counter with CircuitBreaker & DeadlineBudget cap."""
 
     def __init__(
         self,
@@ -57,8 +72,9 @@ class RedisDailyQuotaStore:
         *,
         redis_url: str | None = None,
         key_prefix: str = "commerce_ai:quota",
-        cooldown_seconds: float = 30.0,
-        operation_timeout_seconds: float = 1.0,
+        cooldown_seconds: float = DEFAULT_REDIS_COOLDOWN_SECONDS,
+        operation_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+        max_connections: int = DEFAULT_REDIS_MAX_CONNECTIONS,
         max_fallback_entries: int = 10_000,
         initial_circuit_open: bool = False,
         clock: Callable[[], float] | None = None,
@@ -76,10 +92,12 @@ class RedisDailyQuotaStore:
             or math.isinf(operation_timeout_seconds)
         ):
             raise ValueError("operation_timeout_seconds must be positive")
+        if max_connections <= 0:
+            raise ValueError("max_connections must be positive")
 
         self._key_prefix = cleaned_prefix
-        self._cooldown_seconds = cooldown_seconds
-        self._operation_timeout_seconds = operation_timeout_seconds
+        self._cooldown_seconds = float(cooldown_seconds)
+        self._operation_timeout_seconds = float(operation_timeout_seconds)
 
         self._wall_clock: Callable[[], float] = clock if clock is not None else time.time
         self._monotonic_clock: Callable[[], float] = clock if clock is not None else time.monotonic
@@ -94,10 +112,17 @@ class RedisDailyQuotaStore:
                 hmac_key=hmac_key,
             )
         )
-        self._circuit_open_until: float | None = (
-            self._monotonic_clock() + self._cooldown_seconds if initial_circuit_open else None
+        self._breaker = CircuitBreaker(
+            "redis_quota",
+            consecutive_failures=1,
+            error_rate_threshold=0.5,
+            window_seconds=30.0,
+            open_seconds=self._cooldown_seconds,
+            min_samples=1,
+            clock=self._monotonic_clock,
         )
-        self._probe_in_flight: bool = False
+        if initial_circuit_open:
+            self.open_circuit()
 
         self._redacted_url: str | None = redact_url_password(redis_url)
         self._secret_password: SecretStr | None = extract_secret_password(redis_url)
@@ -110,11 +135,12 @@ class RedisDailyQuotaStore:
         if redis_url is None or not redis_url.strip():
             raise ValueError("Either a Redis client or a non-empty redis_url is required")
 
-        socket_timeout = min(operation_timeout_seconds, 1.0)
+        socket_timeout = min(self._operation_timeout_seconds, 1.0)
         try:
             self._client = aioredis.from_url(
                 redis_url,
                 decode_responses=True,
+                max_connections=max_connections,
                 socket_connect_timeout=socket_timeout,
                 socket_timeout=socket_timeout,
             )
@@ -127,20 +153,31 @@ class RedisDailyQuotaStore:
         self._owns_client = True
 
     @property
+    def key_prefix(self) -> str:
+        """Return Redis key namespace prefix."""
+        return self._key_prefix
+
+    @property
+    def operation_timeout_seconds(self) -> float:
+        """Return per-operation Redis timeout ceiling in seconds."""
+        return self._operation_timeout_seconds
+
+    @property
     def is_circuit_open(self) -> bool:
         """Return True while the Redis circuit-breaker cooldown is active."""
-        if self._circuit_open_until is None:
-            return False
-        return self._monotonic_clock() < self._circuit_open_until
+        return self._breaker.snapshot() == "open"
 
     @property
     def is_degraded(self) -> bool:
         """Return True while failing open to the local in-memory quota counter."""
-        return self.is_circuit_open
+        return self._breaker.snapshot() != "closed"
 
     def open_circuit(self) -> None:
         """Open the circuit breaker for one full cooldown interval."""
-        self._circuit_open_until = self._monotonic_clock() + self._cooldown_seconds
+        for _ in range(5):
+            if self._breaker.snapshot() == "open":
+                return
+            self._breaker.record_failure()
 
     def _hash_identifier(
         self,
@@ -166,7 +203,12 @@ class RedisDailyQuotaStore:
     async def ping(self) -> bool:
         """Check Redis reachability with credential-scrubbed error wrapping."""
         try:
-            return bool(await _resolve_awaitable(self._client.ping()))
+            return bool(
+                await asyncio.wait_for(
+                    _resolve_awaitable(self._client.ping()),
+                    timeout=self._operation_timeout_seconds,
+                )
+            )
         except (RedisError, OSError, TimeoutError) as exc:
             target = self._redacted_url or "injected Redis client"
             safe_reason = self._format_error(exc)
@@ -237,23 +279,27 @@ class RedisDailyQuotaStore:
                 degraded=False,
             )
 
-        is_half_open_probe = False
-        if self._circuit_open_until is not None:
-            now_mono = self._monotonic_clock()
-            if now_mono < self._circuit_open_until:
-                return await self._fallback_result(scope, identifier, limit=limit)
-            if self._probe_in_flight:
-                return await self._fallback_result(scope, identifier, limit=limit)
-            self._probe_in_flight = True
-            is_half_open_probe = True
+        lease = self._breaker.acquire_lease()
+        if not lease.allowed:
+            return await self._fallback_result(scope, identifier, limit=limit)
+
+        timeout_seconds = _bounded_redis_timeout(self._operation_timeout_seconds)
+        if timeout_seconds is None:
+            if lease.is_probe:
+                self._breaker.release_probe(lease)
+            return await self._fallback_result(scope, identifier, limit=limit)
 
         try:
             result = await asyncio.wait_for(
                 self._increment_redis(scope, identifier, limit=limit),
-                timeout=self._operation_timeout_seconds,
+                timeout=timeout_seconds,
             )
+        except asyncio.CancelledError:
+            if lease.is_probe:
+                self._breaker.release_probe(lease)
+            raise
         except (RedisError, OSError, TimeoutError) as exc:
-            self.open_circuit()
+            self._breaker.record_failure(lease)
             target = self._redacted_url or "injected Redis client"
             safe_reason = self._format_error(exc)
             logger.warning(
@@ -264,15 +310,11 @@ class RedisDailyQuotaStore:
                 safe_reason,
             )
             return await self._fallback_result(scope, identifier, limit=limit)
-        finally:
-            if is_half_open_probe:
-                self._probe_in_flight = False
 
-        if is_half_open_probe:
-            self._circuit_open_until = None
+        self._breaker.record_success(lease)
+        if lease.is_probe:
             target = self._redacted_url or "injected Redis client"
             logger.info("Redis daily quota store recovered (%s); closing circuit breaker", target)
-
         return result
 
     async def aclose(self) -> None:
@@ -282,7 +324,7 @@ class RedisDailyQuotaStore:
 
 
 class RedisSpendLedger:
-    """Redis micro-dollar UTC-daily spend ledger failing closed on Redis outages."""
+    """Redis micro-dollar UTC-daily spend ledger with CircuitBreaker & DeadlineBudget cap."""
 
     def __init__(
         self,
@@ -290,24 +332,44 @@ class RedisSpendLedger:
         *,
         redis_url: str | None = None,
         key_prefix: str = "commerce_ai:spend",
-        operation_timeout_seconds: float = 1.0,
+        cooldown_seconds: float = DEFAULT_REDIS_COOLDOWN_SECONDS,
+        operation_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+        max_connections: int = DEFAULT_REDIS_MAX_CONNECTIONS,
+        initial_circuit_open: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
         cleaned_prefix = key_prefix.strip().rstrip(":")
         if not cleaned_prefix:
             raise ValueError("key_prefix must not be empty")
+        if cooldown_seconds <= 0.0 or math.isnan(cooldown_seconds) or math.isinf(cooldown_seconds):
+            raise ValueError("cooldown_seconds must be positive")
         if (
             operation_timeout_seconds <= 0.0
             or math.isnan(operation_timeout_seconds)
             or math.isinf(operation_timeout_seconds)
         ):
             raise ValueError("operation_timeout_seconds must be positive")
+        if max_connections <= 0:
+            raise ValueError("max_connections must be positive")
 
         self._key_prefix = cleaned_prefix
-        self._operation_timeout_seconds = operation_timeout_seconds
+        self._cooldown_seconds = float(cooldown_seconds)
+        self._operation_timeout_seconds = float(operation_timeout_seconds)
         self._wall_clock: Callable[[], float] = clock if clock is not None else time.time
+        self._monotonic_clock: Callable[[], float] = clock if clock is not None else time.monotonic
         self._pending_unrecorded_micro_by_day: dict[str, int] = {}
         self._pending_lock = asyncio.Lock()
+        self._breaker = CircuitBreaker(
+            "redis_spend",
+            consecutive_failures=1,
+            error_rate_threshold=0.5,
+            window_seconds=30.0,
+            open_seconds=self._cooldown_seconds,
+            min_samples=1,
+            clock=self._monotonic_clock,
+        )
+        if initial_circuit_open:
+            self.open_circuit()
 
         self._redacted_url: str | None = redact_url_password(redis_url)
         self._secret_password: SecretStr | None = extract_secret_password(redis_url)
@@ -320,11 +382,12 @@ class RedisSpendLedger:
         if redis_url is None or not redis_url.strip():
             raise ValueError("Either a Redis client or a non-empty redis_url is required")
 
-        socket_timeout = min(operation_timeout_seconds, 1.0)
+        socket_timeout = min(self._operation_timeout_seconds, 1.0)
         try:
             self._client = aioredis.from_url(
                 redis_url,
                 decode_responses=True,
+                max_connections=max_connections,
                 socket_connect_timeout=socket_timeout,
                 socket_timeout=socket_timeout,
             )
@@ -334,6 +397,38 @@ class RedisSpendLedger:
                 f"Failed to initialize Redis spend ledger for {self._redacted_url}: {sanitized}"
             ) from None
         self._owns_client = True
+
+    @property
+    def key_prefix(self) -> str:
+        """Return Redis key namespace prefix."""
+        return self._key_prefix
+
+    @property
+    def operation_timeout_seconds(self) -> float:
+        """Return per-operation Redis timeout ceiling in seconds."""
+        return self._operation_timeout_seconds
+
+    @property
+    def is_circuit_open(self) -> bool:
+        """Return True while the spend ledger circuit breaker is open."""
+        return self._breaker.snapshot() == "open"
+
+    @property
+    def is_degraded(self) -> bool:
+        """Return True when circuit is non-closed or unrecorded spend is latched."""
+        return self._breaker.snapshot() != "closed" or bool(self._pending_unrecorded_micro_by_day)
+
+    @property
+    def is_fail_closed(self) -> bool:
+        """Return True whenever spend checks are actively failing closed."""
+        return self.is_degraded
+
+    def open_circuit(self) -> None:
+        """Open the spend ledger circuit breaker immediately for one cooldown window."""
+        for _ in range(5):
+            if self._breaker.snapshot() == "open":
+                return
+            self._breaker.record_failure()
 
     def _utc_day_key(self) -> str:
         day_key, _ = utc_day_and_seconds_to_midnight(self._wall_clock())
@@ -357,6 +452,8 @@ class RedisSpendLedger:
         redis_key: str,
         delta_micro: int,
         seconds_to_midnight: int,
+        *,
+        timeout_seconds: float,
     ) -> int:
         async def _incr_and_expire() -> int:
             async with self._client.pipeline(transaction=False) as pipe:
@@ -371,13 +468,18 @@ class RedisSpendLedger:
 
         return await asyncio.wait_for(
             _incr_and_expire(),
-            timeout=self._operation_timeout_seconds,
+            timeout=timeout_seconds,
         )
 
     async def ping(self) -> bool:
         """Check Redis reachability with credential-scrubbed error wrapping."""
         try:
-            return bool(await _resolve_awaitable(self._client.ping()))
+            return bool(
+                await asyncio.wait_for(
+                    _resolve_awaitable(self._client.ping()),
+                    timeout=self._operation_timeout_seconds,
+                )
+            )
         except (RedisError, OSError, TimeoutError) as exc:
             target = self._redacted_url or "injected Redis client"
             safe_reason = self._format_error(exc)
@@ -386,9 +488,40 @@ class RedisSpendLedger:
             ) from None
 
     async def check_spend_cap(self, *, cap_usd: Decimal) -> SpendCheckResult:
-        """Read today's UTC spend total; flush any buffered delta or fail closed on outage."""
+        """Read today's UTC spend total; fast-fail closed while breaker open or on outage."""
         day_key, seconds_to_midnight = utc_day_and_seconds_to_midnight(self._wall_clock())
         redis_key = self._redis_key(day_key)
+
+        lease = self._breaker.acquire_lease()
+        if not lease.allowed:
+            async with self._pending_lock:
+                self._prune_stale_pending_locked(day_key)
+                pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
+            reason = "spend_record_failed" if pending_micro > 0 else "spend_ledger_unavailable"
+            return SpendCheckResult(
+                spend_cap_active=True,
+                cap_exceeded=False,
+                reason=reason,
+                current_spend_usd=microdollars_to_usd(pending_micro),
+                cap_usd=cap_usd,
+                degraded=True,
+            )
+
+        timeout_seconds = _bounded_redis_timeout(self._operation_timeout_seconds)
+        if timeout_seconds is None:
+            if lease.is_probe:
+                self._breaker.release_probe(lease)
+            async with self._pending_lock:
+                self._prune_stale_pending_locked(day_key)
+                pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
+            return SpendCheckResult(
+                spend_cap_active=True,
+                cap_exceeded=False,
+                reason="spend_ledger_unavailable",
+                current_spend_usd=microdollars_to_usd(pending_micro),
+                cap_usd=cap_usd,
+                degraded=True,
+            )
 
         flushed_micro: int | None = None
         async with self._pending_lock:
@@ -400,8 +533,14 @@ class RedisSpendLedger:
                         redis_key,
                         pending_micro,
                         seconds_to_midnight,
+                        timeout_seconds=timeout_seconds,
                     )
+                except asyncio.CancelledError:
+                    if lease.is_probe:
+                        self._breaker.release_probe(lease)
+                    raise
                 except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                    self._breaker.record_failure(lease)
                     target = self._redacted_url or "injected Redis client"
                     safe_reason = self._format_error(exc)
                     _SPEND_LOGGER.error(
@@ -428,14 +567,20 @@ class RedisSpendLedger:
 
         if flushed_micro is not None:
             current_micro = max(0, flushed_micro)
+            self._breaker.record_success(lease)
         else:
             try:
                 raw: Any = await asyncio.wait_for(
                     _resolve_awaitable(self._client.get(redis_key)),
-                    timeout=self._operation_timeout_seconds,
+                    timeout=timeout_seconds,
                 )
                 current_micro = max(0, int(raw)) if raw is not None else 0
+            except asyncio.CancelledError:
+                if lease.is_probe:
+                    self._breaker.release_probe(lease)
+                raise
             except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                self._breaker.record_failure(lease)
                 target = self._redacted_url or "injected Redis client"
                 safe_reason = self._format_error(exc)
                 _SPEND_LOGGER.error(
@@ -454,6 +599,7 @@ class RedisSpendLedger:
                     cap_usd=cap_usd,
                     degraded=True,
                 )
+            self._breaker.record_success(lease)
 
         current_usd = microdollars_to_usd(current_micro)
         cap_exceeded = current_usd >= cap_usd
@@ -475,6 +621,31 @@ class RedisSpendLedger:
         day_key, seconds_to_midnight = utc_day_and_seconds_to_midnight(self._wall_clock())
         redis_key = self._redis_key(day_key)
 
+        lease = self._breaker.acquire_lease()
+        if not lease.allowed:
+            async with self._pending_lock:
+                self._prune_stale_pending_locked(day_key)
+                pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
+                total_buffered = pending_micro + delta_micro
+                self._pending_unrecorded_micro_by_day[day_key] = total_buffered
+            _SPEND_LOGGER.error(
+                "spend_record_failed",
+                stage="record_spend_circuit_open",
+                target=self._redacted_url or "injected Redis client",
+                reason="circuit_open",
+                unrecorded_usd=float(microdollars_to_usd(delta_micro)),
+                pending_unrecorded_usd=float(microdollars_to_usd(total_buffered)),
+                utc_day=day_key,
+                detail="Spend ledger circuit open; buffered USD spend fail-closed",
+            )
+            return Decimal("0")
+
+        timeout_seconds = _bounded_redis_timeout(self._operation_timeout_seconds)
+        if timeout_seconds is None:
+            # Spend recording after a completed upstream call still uses a tight 0.25s cap
+            # even if the HTTP request's overall DeadlineBudget just reached zero (F-104).
+            timeout_seconds = self._operation_timeout_seconds
+
         async with self._pending_lock:
             self._prune_stale_pending_locked(day_key)
             pending_micro = self._pending_unrecorded_micro_by_day.get(day_key, 0)
@@ -484,8 +655,14 @@ class RedisSpendLedger:
                     redis_key,
                     total_to_write,
                     seconds_to_midnight,
+                    timeout_seconds=timeout_seconds,
                 )
+            except asyncio.CancelledError:
+                if lease.is_probe:
+                    self._breaker.release_probe(lease)
+                raise
             except (RedisError, OSError, TimeoutError, ValueError, TypeError) as exc:
+                self._breaker.record_failure(lease)
                 self._pending_unrecorded_micro_by_day[day_key] = total_to_write
                 target = self._redacted_url or "injected Redis client"
                 safe_reason = self._format_error(exc)
@@ -505,6 +682,7 @@ class RedisSpendLedger:
                 return Decimal("0")
 
             self._pending_unrecorded_micro_by_day.pop(day_key, None)
+            self._breaker.record_success(lease)
             return microdollars_to_usd(updated_micro)
 
     async def aclose(self) -> None:

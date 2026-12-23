@@ -719,3 +719,70 @@ async def test_f85_rate_limiter_buckets_ipv6_64_and_never_stores_raw_ips() -> No
         assert all("2001:db8" not in k for k in keys)
     finally:
         await fake_redis.aclose()
+
+
+async def test_f50_rate_limiter_default_timeout_cap_and_deadline_budget() -> None:
+    """F-50 — RedisSlidingWindowRateLimiter enforces <=0.25s cap and DeadlineBudget bounds."""
+    from commerce_ai.domain.resilience import (
+        DeadlineBudget,
+        bind_deadline_budget,
+        reset_deadline_budget,
+    )
+
+    hang_gate = asyncio.Event()
+
+    class _HangingPipeline:
+        async def __aenter__(self) -> _HangingPipeline:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def watch(self, *_names: str) -> None:
+            await hang_gate.wait()
+
+    class _HangingRedis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def pipeline(self, *, transaction: bool = True) -> _HangingPipeline:
+            self.calls += 1
+            return _HangingPipeline()
+
+    clock = _FakeClock(initial=1_700_000_000.0)
+    hanging = _HangingRedis()
+    default_limiter = RedisSlidingWindowRateLimiter(client=cast(Redis, hanging), clock=clock)
+    assert default_limiter._operation_timeout_seconds <= 0.25
+
+    # Tight DeadlineBudget (5ms) fast-fails hang, opens breaker, and falls back to memory
+    fast_limiter = RedisSlidingWindowRateLimiter(
+        client=cast(Redis, hanging),
+        limit_rpm=5,
+        operation_timeout_seconds=0.25,
+        cooldown_seconds=30.0,
+        clock=clock,
+    )
+    tight_budget = DeadlineBudget(total_seconds=0.005)
+    tok_tight = bind_deadline_budget(tight_budget)
+    try:
+        assert await fast_limiter.check("198.51.100.10") == (True, 0)
+    finally:
+        reset_deadline_budget(tok_tight)
+    assert fast_limiter.is_circuit_open is True
+    assert hanging.calls == 1
+
+    # Exhausted DeadlineBudget short-circuits in 0ms without touching Redis
+    fresh_hanging = _HangingRedis()
+    fresh_limiter = RedisSlidingWindowRateLimiter(
+        client=cast(Redis, fresh_hanging),
+        limit_rpm=5,
+        clock=clock,
+    )
+    expired_budget = DeadlineBudget(total_seconds=0.001, clock=clock)
+    clock.advance(1.0)
+    tok_exp = bind_deadline_budget(expired_budget)
+    try:
+        assert await fresh_limiter.check("198.51.100.11") == (True, 0)
+    finally:
+        reset_deadline_budget(tok_exp)
+    assert fresh_hanging.calls == 0

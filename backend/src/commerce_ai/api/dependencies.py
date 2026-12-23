@@ -75,24 +75,24 @@ def get_spend_ledger(request: Request) -> SpendLedger:
 
 
 def get_feedback_store(request: Request) -> CacheStore:
-    """Return shared CacheStore or app-owned in-memory feedback binding store fallback."""
-    cache_store = getattr(request.app.state, "cache_store", None)
-    if cache_store is not None:
-        return cast(CacheStore, cache_store)
+    """Return dedicated feedback binding store (never sharing L1/L2 InMemoryTTLCache) (F-50)."""
     feedback_store = getattr(request.app.state, "feedback_store", None)
     if feedback_store is not None:
         return cast(CacheStore, feedback_store)
+    cache_store = getattr(request.app.state, "cache_store", None)
+    if cache_store is not None:
+        return cast(CacheStore, cache_store)
     raise RuntimeError("Feedback store is not initialized on app.state")
 
 
 def get_optional_feedback_store(request: Request) -> CacheStore | None:
-    """Return active feedback binding store when initialized on app.state, else None."""
-    cache_store = getattr(request.app.state, "cache_store", None)
-    if cache_store is not None:
-        return cast(CacheStore, cache_store)
+    """Return dedicated feedback binding store when initialized on app.state, else None."""
     feedback_store = getattr(request.app.state, "feedback_store", None)
     if feedback_store is not None:
         return cast(CacheStore, feedback_store)
+    cache_store = getattr(request.app.state, "cache_store", None)
+    if cache_store is not None:
+        return cast(CacheStore, cache_store)
     return None
 
 

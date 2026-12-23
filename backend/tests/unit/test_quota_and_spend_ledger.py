@@ -397,6 +397,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         def __init__(self) -> None:
             self.fail_writes = False
             self.fail_reads = False
+            self.write_calls = 0
 
         async def ping(self) -> bool:
             if self.fail_reads or self.fail_writes:
@@ -409,6 +410,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
             return await fake_redis.get(key)
 
         def pipeline(self, *, transaction: bool = False) -> Any:
+            self.write_calls += 1
             if self.fail_writes:
                 raise RedisConnectionError(f"PIPE down {secret_url} password={secret_pw}")
             return fake_redis.pipeline(transaction=transaction)
@@ -424,6 +426,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         client=cast(Redis, flaky),
         redis_url=secret_url,
         key_prefix="test:f09",
+        cooldown_seconds=30.0,
         clock=clock,
     )
 
@@ -434,26 +437,40 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         total_1 = await ledger.record_spend(Decimal("2.00"))
         assert total_1 == Decimal("2.00")
 
-        # 2. Redis writes fail while reads still work -> record_spend buffers $1.50 + $1.00
+        # 2. Redis writes fail -> 1st write opens circuit breaker, 2nd buffers with 0 Redis calls
         flaky.fail_writes = True
         assert await ledger.record_spend(Decimal("1.50")) == Decimal("0")
+        assert ledger.is_circuit_open is True
+        calls_after_open = flaky.write_calls
         assert await ledger.record_spend(Decimal("1.00")) == Decimal("0")
+        assert flaky.write_calls == calls_after_open  # Fast-failed while circuit open!
         assert ledger._pending_unrecorded_micro_by_day == {"20261210": 2_500_000}
 
-        # 3. check_spend_cap stays fail-closed (even though GET would only see $2.00 < $5.00!)
-        latched = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
-        assert latched.spend_cap_active is True
-        assert latched.cap_exceeded is False
-        assert latched.degraded is True
-        assert latched.reason == "spend_record_failed"
+        # 3. check_spend_cap fast-fails closed during cooldown (0 Redis calls) and also stays
+        #    latched when a half-open probe fails to flush after cooldown expiry.
+        latched_fast = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert latched_fast.spend_cap_active is True
+        assert latched_fast.cap_exceeded is False
+        assert latched_fast.degraded is True
+        assert latched_fast.reason == "spend_record_failed"
+        assert flaky.write_calls == calls_after_open
+
+        clock.advance(31.0)
+        latched_probe = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert latched_probe.spend_cap_active is True
+        assert latched_probe.degraded is True
+        assert latched_probe.reason == "spend_record_failed"
+        assert flaky.write_calls == calls_after_open + 1
         assert ledger._pending_unrecorded_micro_by_day == {"20261210": 2_500_000}
 
-        # 4. Redis writes recover -> check_spend_cap atomically flushes $2.50 -> total $4.50 < $5
+        # 4. Redis writes recover + cooldown elapses -> half-open probe flushes $2.50 -> $4.50 < $5
         flaky.fail_writes = False
+        clock.advance(31.0)
         recovered_under = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
         assert recovered_under.spend_cap_active is False
         assert recovered_under.cap_exceeded is False
         assert recovered_under.degraded is False
+        assert ledger.is_circuit_open is False
         assert recovered_under.current_spend_usd == Decimal("4.500000")
         assert ledger._pending_unrecorded_micro_by_day == {}
         assert await fake_redis.get("test:f09:20261210") == "4500000"
@@ -464,6 +481,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         assert await ledger.record_spend(Decimal("0.60")) == Decimal("0")
         assert ledger._pending_unrecorded_micro_by_day == {"20261210": 600_000}
         flaky.fail_writes = False
+        clock.advance(31.0)
         recovered_over = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
         assert recovered_over.spend_cap_active is True
         assert recovered_over.cap_exceeded is True
@@ -476,6 +494,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         flaky.fail_writes = True
         assert await ledger.record_spend(Decimal("0.20")) == Decimal("0")
         flaky.fail_writes = False
+        clock.advance(31.0)
         flushed_by_record = await ledger.record_spend(Decimal("0.30"))
         assert flushed_by_record == Decimal("5.600000")
         assert ledger._pending_unrecorded_micro_by_day == {}
@@ -485,7 +504,7 @@ async def test_f09_record_spend_latch_recovery_flush_and_utc_rollover() -> None:
         assert await ledger.record_spend(Decimal("0.40")) == Decimal("0")
         assert ledger._pending_unrecorded_micro_by_day == {"20261210": 400_000}
         flaky.fail_writes = False
-        clock.advance(605.0)  # Crosses into 20261211 UTC
+        clock.advance(605.0)  # Crosses into 20261211 UTC (> 30s cooldown as well)
         next_day_check = await ledger.check_spend_cap(cap_usd=Decimal("5.00"))
         assert next_day_check.spend_cap_active is False
         assert next_day_check.degraded is False
@@ -615,3 +634,228 @@ async def test_f85_hmac_ip_ipv6_64_session_quota_keys_and_env_prefix() -> None:
         assert all("2001:db8" not in k and raw_sid not in k for k in redis_keys)
     finally:
         await fake_redis.aclose()
+
+
+async def test_f50_f73_redis_quota_and_spend_circuit_breaker_deadline_cap_and_env_prefix() -> None:
+    """F-50 / F-73 — <=0.25s timeout cap, DeadlineBudget short-circuit, CB recovery, env prefix."""
+    import asyncio
+
+    from commerce_ai.adapters.cache.redis_store import DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS
+    from commerce_ai.domain.resilience import (
+        DeadlineBudget,
+        bind_deadline_budget,
+        reset_deadline_budget,
+    )
+
+    assert DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS <= 0.25
+
+    hang_gate = asyncio.Event()
+
+    class _HangingPipeline:
+        async def __aenter__(self) -> _HangingPipeline:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def incr(self, _key: str) -> None:
+            return None
+
+        def incrby(self, _key: str, _delta: int) -> None:
+            return None
+
+        def ttl(self, _key: str) -> None:
+            return None
+
+        async def execute(self) -> Any:
+            await hang_gate.wait()
+            return [1, 60]
+
+    class _HangingRedis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ping(self) -> bool:
+            self.calls += 1
+            await hang_gate.wait()
+            return True
+
+        async def get(self, _key: str) -> str | None:
+            self.calls += 1
+            await hang_gate.wait()
+            return None
+
+        def pipeline(self, *, transaction: bool = False) -> _HangingPipeline:
+            self.calls += 1
+            return _HangingPipeline()
+
+    clock = _FakeClock(datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC))
+    hanging_quota_redis = _HangingRedis()
+    quota_store = RedisDailyQuotaStore(
+        client=cast(Redis, hanging_quota_redis),
+        operation_timeout_seconds=0.005,
+        cooldown_seconds=30.0,
+        clock=clock,
+    )
+    # 1. Hanging Redis fast-fails in <=5ms, trips CB, and 2nd call hits 0 Redis calls
+    q1 = await quota_store.check_and_increment("ip", "198.51.100.1", limit=10)
+    assert q1.allowed is True
+    assert q1.degraded is True
+    assert quota_store.is_circuit_open is True
+    assert hanging_quota_redis.calls == 1
+
+    q2 = await quota_store.check_and_increment("ip", "198.51.100.1", limit=10)
+    assert q2.allowed is True
+    assert q2.degraded is True
+    assert hanging_quota_redis.calls == 1
+
+    # 2. Exhausted DeadlineBudget short-circuits in 0ms without touching Redis
+    fresh_quota_redis = _HangingRedis()
+    fresh_quota = RedisDailyQuotaStore(
+        client=cast(Redis, fresh_quota_redis),
+        clock=clock,
+    )
+    assert fresh_quota.operation_timeout_seconds <= 0.25
+    expired_budget = DeadlineBudget(total_seconds=0.001, clock=clock)
+    clock.advance(1.0)
+    token_q = bind_deadline_budget(expired_budget)
+    try:
+        q_expired = await fresh_quota.check_and_increment("ip", "198.51.100.2", limit=10)
+    finally:
+        reset_deadline_budget(token_q)
+    assert q_expired.allowed is True
+    assert q_expired.degraded is True
+    assert fresh_quota_redis.calls == 0
+
+    # 3. RedisSpendLedger fast-fails closed on hang & respects DeadlineBudget exhaustion
+    hanging_spend_redis = _HangingRedis()
+    spend_ledger = RedisSpendLedger(
+        client=cast(Redis, hanging_spend_redis),
+        operation_timeout_seconds=0.005,
+        cooldown_seconds=30.0,
+        clock=clock,
+    )
+    s1 = await spend_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+    assert s1.spend_cap_active is True
+    assert s1.degraded is True
+    assert s1.reason == "spend_ledger_unavailable"
+    assert spend_ledger.is_circuit_open is True
+    assert hanging_spend_redis.calls == 1
+
+    s2 = await spend_ledger.check_spend_cap(cap_usd=Decimal("5.00"))
+    assert s2.spend_cap_active is True
+    assert s2.degraded is True
+    assert hanging_spend_redis.calls == 1  # Fast-failed with 0 Redis calls!
+
+    fresh_spend_redis = _HangingRedis()
+    fresh_spend = RedisSpendLedger(client=cast(Redis, fresh_spend_redis), clock=clock)
+    assert fresh_spend.operation_timeout_seconds <= 0.25
+    token_s = bind_deadline_budget(expired_budget)
+    try:
+        s_expired = await fresh_spend.check_spend_cap(cap_usd=Decimal("5.00"))
+    finally:
+        reset_deadline_budget(token_s)
+    assert s_expired.spend_cap_active is True
+    assert s_expired.reason == "spend_ledger_unavailable"
+    assert fresh_spend_redis.calls == 0
+
+    # 4. Factories cap timeouts to <=0.25s, prefix spend/quota keys with app_env, and
+    #    open spend CB on startup ping failure with automatic recovery probing after cooldown.
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    class _ToggleStartupSpendRedis:
+        def __init__(self) -> None:
+            self.available = False
+            self.get_calls = 0
+
+        async def ping(self) -> bool:
+            if not self.available:
+                raise RedisConnectionError("startup down")
+            return True
+
+        async def get(self, key: str) -> Any:
+            self.get_calls += 1
+            if not self.available:
+                raise RedisConnectionError("down")
+            return await fake_redis.get(key)
+
+        def pipeline(self, *, transaction: bool = False) -> Any:
+            return fake_redis.pipeline(transaction=transaction)
+
+        async def expire(self, key: str, seconds: int) -> Any:
+            return await fake_redis.expire(key, seconds)
+
+    toggle = _ToggleStartupSpendRedis()
+    staging_settings = AppSettings(
+        _env_file=None,
+        app_env="staging",
+        session_signing_secret=SecretStr("staging-f50-signing-secret-32bytes!!"),
+        redis_url="redis://localhost:6379/0",
+    )
+    try:
+        ledger_boot_down = await create_spend_ledger(
+            staging_settings,
+            redis_client=cast(Redis, toggle),
+            operation_timeout_seconds=1.0,  # Must be capped to <= 0.25s!
+            clock=clock,
+        )
+        assert isinstance(ledger_boot_down, RedisSpendLedger)
+        assert ledger_boot_down.key_prefix == "commerce_ai:staging:spend"
+        assert ledger_boot_down.operation_timeout_seconds <= 0.25
+        assert ledger_boot_down.is_circuit_open is True
+
+        # During cooldown, fast-fails closed with 0 Redis calls
+        during_cd = await ledger_boot_down.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert during_cd.spend_cap_active is True
+        assert toggle.get_calls == 0
+
+        # Redis recovers + cooldown elapses -> half-open probe succeeds and closes circuit
+        toggle.available = True
+        clock.advance(31.0)
+        recovered = await ledger_boot_down.check_spend_cap(cap_usd=Decimal("5.00"))
+        assert recovered.spend_cap_active is False
+        assert recovered.degraded is False
+        assert ledger_boot_down.is_circuit_open is False
+        assert toggle.get_calls == 1
+        await ledger_boot_down.record_spend(Decimal("0.25"))
+        spend_keys = await fake_redis.keys("*")
+        assert len(spend_keys) == 1
+        assert spend_keys[0].startswith("commerce_ai:staging:spend:")
+    finally:
+        await fake_redis.aclose()
+
+
+async def test_f64_in_memory_daily_quota_o1_day_bucketed_cleanup_and_lru_bound() -> None:
+    """F-64 — InMemoryDailyQuotaStore uses O(1) day-change rollover (no per-call O(N) scan)."""
+    clock = _FakeClock(datetime(2026, 12, 22, 23, 59, 50, tzinfo=UTC))
+    store = InMemoryDailyQuotaStore(max_entries=500, clock=clock)
+
+    # Populate 250 distinct keys on day 20261222
+    for idx in range(250):
+        res = await store.check_and_increment("ip", f"198.51.100.{idx % 250}", limit=10)
+        assert res.allowed is True
+    assert store._active_day == "20261222"
+    assert len(store._counts) == 250
+
+    # Inject a sentinel entry on the same day to prove _prune_old_days_locked returns O(1)
+    # without scanning or deleting anything while active_day is unchanged.
+    sentinel_key = ("ip", "19990101", "sentinel")
+    store._counts[sentinel_key] = 1
+    store._prune_old_days_locked("20261222")
+    assert sentinel_key in store._counts
+    assert len(store._counts) == 251
+
+    # Advance past UTC midnight -> single O(1) rollover clears the entire prior-day bucket
+    clock.advance(15.0)
+    next_day = await store.check_and_increment("ip", "198.51.100.1", limit=10)
+    assert next_day.allowed is True
+    assert next_day.current_count == 1
+    assert store._active_day == "20261223"
+    assert sentinel_key not in store._counts
+    assert len(store._counts) == 1
+
+    # Bounded LRU eviction still caps total entries at max_entries
+    bounded = InMemoryDailyQuotaStore(max_entries=3, clock=clock)
+    for idx in range(5):
+        await bounded.check_and_increment("session", f"sess-{idx}", limit=10)
+    assert len(bounded._counts) == 3

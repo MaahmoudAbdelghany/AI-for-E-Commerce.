@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from commerce_ai.adapters.cache.redis_store import (
+    DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
     extract_secret_password,
     namespace_redis_key_prefix,
     sanitize_redis_text,
@@ -40,13 +41,15 @@ async def create_quota_store(
     settings: AppSettings,
     redis_client: Redis | None = None,
     *,
-    ping_timeout_seconds: float = 1.0,
+    ping_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+    operation_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
     clock: Callable[[], float] | None = None,
 ) -> DailyQuotaStore:
     """Return RedisDailyQuotaStore when configured, failing open to memory on outages."""
     secret_pw = extract_secret_password(settings.redis_url)
     hmac_key = derive_telemetry_hmac_key_from_settings(settings)
     namespaced_prefix = namespace_redis_key_prefix(settings.quota_key_prefix, settings.app_env)
+    op_timeout = min(operation_timeout_seconds, DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS)
 
     if redis_client is not None:
         injected_store = RedisDailyQuotaStore(
@@ -54,7 +57,7 @@ async def create_quota_store(
             redis_url=settings.redis_url,
             key_prefix=namespaced_prefix,
             cooldown_seconds=settings.quota_redis_cooldown_seconds,
-            operation_timeout_seconds=ping_timeout_seconds,
+            operation_timeout_seconds=op_timeout,
             clock=clock,
             hmac_key=hmac_key,
         )
@@ -83,7 +86,7 @@ async def create_quota_store(
             redis_url=settings.redis_url,
             key_prefix=namespaced_prefix,
             cooldown_seconds=settings.quota_redis_cooldown_seconds,
-            operation_timeout_seconds=ping_timeout_seconds,
+            operation_timeout_seconds=op_timeout,
             clock=clock,
             hmac_key=hmac_key,
         )
@@ -117,11 +120,17 @@ async def create_spend_ledger(
     settings: AppSettings,
     redis_client: Redis | None = None,
     *,
-    ping_timeout_seconds: float = 1.0,
+    ping_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
+    operation_timeout_seconds: float = DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS,
     clock: Callable[[], float] | None = None,
 ) -> SpendLedger:
     """Return InMemorySpendLedger only in development without redis_url; fail closed otherwise."""
     secret_pw = extract_secret_password(settings.redis_url)
+    namespaced_prefix = namespace_redis_key_prefix(
+        settings.spend_ledger_key_prefix,
+        settings.app_env,
+    )
+    op_timeout = min(operation_timeout_seconds, DEFAULT_REDIS_OPERATION_TIMEOUT_SECONDS)
 
     def _scrub_reason(exc: Exception) -> str:
         sanitized = sanitize_redis_text(str(exc), secret_pw)
@@ -132,8 +141,9 @@ async def create_spend_ledger(
         injected_ledger = RedisSpendLedger(
             client=redis_client,
             redis_url=settings.redis_url,
-            key_prefix=settings.spend_ledger_key_prefix,
-            operation_timeout_seconds=ping_timeout_seconds,
+            key_prefix=namespaced_prefix,
+            cooldown_seconds=settings.quota_redis_cooldown_seconds,
+            operation_timeout_seconds=op_timeout,
             clock=clock,
         )
         try:
@@ -141,6 +151,7 @@ async def create_spend_ledger(
         except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
             redacted = redact_url_password(settings.redis_url) or "injected Redis client"
             safe_reason = _scrub_reason(exc)
+            injected_ledger.open_circuit()
             _SPEND_LOGGER.error(
                 "spend_ledger_unavailable",
                 stage="startup_ping",
@@ -172,8 +183,9 @@ async def create_spend_ledger(
     try:
         owned_ledger = RedisSpendLedger(
             redis_url=settings.redis_url,
-            key_prefix=settings.spend_ledger_key_prefix,
-            operation_timeout_seconds=ping_timeout_seconds,
+            key_prefix=namespaced_prefix,
+            cooldown_seconds=settings.quota_redis_cooldown_seconds,
+            operation_timeout_seconds=op_timeout,
             clock=clock,
         )
     except ValueError as exc:
@@ -192,6 +204,7 @@ async def create_spend_ledger(
         await asyncio.wait_for(owned_ledger.ping(), timeout=ping_timeout_seconds)
     except (RedisError, OSError, TimeoutError, RuntimeError) as exc:
         safe_reason = _scrub_reason(exc)
+        owned_ledger.open_circuit()
         _SPEND_LOGGER.error(
             "spend_ledger_unavailable",
             stage="startup_ping",

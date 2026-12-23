@@ -853,3 +853,62 @@ async def test_f20_f21_f89_atomic_nx_binding_vote_dedup_and_search_feedback() ->
         assert [e["rating"] for e in fb_logs] == ["up", "down"]
     finally:
         _cleanup_managed_loggers()
+
+
+async def test_f50_separate_feedback_store_never_evicts_l1_l2_cache() -> None:
+    """F-50 — get_feedback_store() uses dedicated feedback_store, isolating L1/L2 cache."""
+    from commerce_ai.api.dependencies import get_feedback_store, get_optional_feedback_store
+
+    settings = _make_settings(redis_url=None)
+    app = create_app(settings)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        assert app.state.cache_store is not None
+        assert app.state.feedback_store is not None
+        assert app.state.feedback_store is not app.state.cache_store
+
+        # Verify dependency accessors resolve dedicated feedback_store (dead-code fix)
+        class _DummyReq:
+            def __init__(self, app_obj: Any) -> None:
+                self.app = app_obj
+
+        dummy_req: Any = _DummyReq(app)
+        assert get_feedback_store(dummy_req) is app.state.feedback_store
+        assert get_optional_feedback_store(dummy_req) is app.state.feedback_store
+
+        # Seed 50 L1/L2 entries into cache_store
+        for idx in range(50):
+            await app.state.cache_store.set(f"l1:prod:{idx}", f"offer-{idx}", 300)
+
+        # Write 1,200 feedback bindings (exceeds L1/L2 cache_store's 1024-entry cap!)
+        for idx in range(1200):
+            await app.state.feedback_store.set(
+                f"commerce_ai:feedback:req-{idx}",
+                f"sess-{idx}",
+                86_400,
+            )
+
+        # 100% of L1/L2 cache entries remain intact — zero eviction from feedback traffic!
+        for idx in range(50):
+            assert await app.state.cache_store.get(f"l1:prod:{idx}") == f"offer-{idx}"
+
+        # End-to-end /chat + /feedback writes binding ONLY to feedback_store, not cache_store
+        chat_res = await client.post(
+            "/api/v1/chat",
+            json={"message": "Anker earbuds", "country": "EG", "language": "en"},
+            headers={"X-Request-ID": "req-isolated-fb-1"},
+        )
+        assert chat_res.status_code == 200
+        tok = chat_res.headers["X-Session-Token"]
+        assert await app.state.feedback_store.get("commerce_ai:feedback:req-isolated-fb-1")
+        assert await app.state.cache_store.get("commerce_ai:feedback:req-isolated-fb-1") is None
+
+        fb_res = await client.post(
+            "/api/v1/feedback",
+            json={"request_id": "req-isolated-fb-1", "rating": "up"},
+            headers={"X-Session-Token": tok},
+        )
+        assert fb_res.status_code == 200
