@@ -8,14 +8,14 @@
 
 ```mermaid
 flowchart TD
-    User["Shopper / Enterprise Buyer (EG, SA, AE)"] -->|"Arabic RTL / English"| WebUI["Next.js 15 RTL Web App (Chat + Top-3 Cards)"]
+    User["Shopper / Enterprise Buyer (EG, SA, AE)"] -->|"Arabic RTL / English"| WebUI["Next.js 15 RTL BFF (Beta Gate, HttpOnly Cookies, SSE & Top-3 Cards)"]
     B2BFuture["Future Channels (B2B Widget / WhatsApp)"] -.->|"REST / SSE"| API
 
-    WebUI -->|"POST /api/v1/chat"| API["FastAPI Gateway & Pydantic v2 Contracts"]
+    WebUI -->|"Same-origin /api/v1/*, /api/livez, /api/health"| API["FastAPI Gateway (/chat, /chat/stream, /search, /feedback, DELETE /session, /livez, /readyz)"]
 
     subgraph CoreEngine["AI for E-Commerce Core (Hexagonal Python Backend)"]
-        API --> Guard["Input Guardrails & Sanitizer"]
-        Guard --> Graph["Bounded LangGraph Workflow"]
+        API --> Guard["Input Guardrails, Signed Sessions, Keyed-HMAC Privacy, Quotas & Spend Cap"]
+        Guard --> Graph["Bounded LangGraph Workflow (Tier-0 Router + max 2 LLM calls + 3.0s Deadline)"]
         Graph --> SessionPort["SessionRepository Port"]
         Graph --> Router["Model Router (LLMClient Port)"]
         Graph --> CatalogPort["CatalogProvider Port"]
@@ -24,12 +24,12 @@ flowchart TD
 
     subgraph Adapters["Pluggable Infrastructure Adapters"]
         SessionPort --> DB["PostgreSQL 16 (Prod) / SQLite (Dev & CI)"]
-        CatalogPort --> Cache["Redis 7 TTL Cache / In-Memory Cache"]
-        Cache -->|"Cache Miss"| Serper["Serper Shopping API (Noon & Amazon EG/SA/AE)"]
+        CatalogPort --> Cache["Redis 7 L1/L2 Cache + Distributed Single-Flight / In-Memory Fallback"]
+        Cache -->|"Cache Miss"| Serper["Serper Shopping API (num=10, $0.0010/credit, Noon & Amazon EG/SA/AE)"]
         Cache -->|"Offline / Demo Mode"| Seed["SeedCatalogProvider (Curated MENA Fixtures)"]
         CatalogPort -.->|"Post-MVP Plugin"| ERP["Merchant DB / ERP / Salla / SAP OData"]
-        Router --> FastLLM["Tier-1 Fast LLM (Gemini 2.5 Flash / Groq / Bedrock Haiku)"]
-        CoreEngine --> Obs["Langfuse Tracing & Cost Telemetry"]
+        Router --> FastLLM["Tier-1 Fast LLM (Groq gpt-oss-20b primary / Gemini 2.5 Flash Lite fallback)"]
+        CoreEngine --> Obs["Async Langfuse Traces + structlog JSON + CloudWatch"]
     end
 ```
 
@@ -49,23 +49,23 @@ sequenceDiagram
     participant RANK as Deterministic Scorer
 
     U->>UI: "عايز سماعة بلوتوث أنكر من نون مصر بأرخص سعر وأعلى تقييم"
-    UI->>API: POST /api/v1/chat (message, session_id, market="EG")
-    API->>LG: Invoke bounded state graph
-    LG->>LLM: Call #1 — Extract structured SearchIntent (JSON schema)
-    LLM-->>LG: {query: "Anker Bluetooth Earbuds", store: "noon", country: "EG", exclude: ["case","cover","جراب"]}
+    UI->>API: POST /api/v1/chat or /chat/stream (message, country="EG", signed X-Session-Token via HttpOnly cookie)
+    API->>LG: Verify signed token/beta gate/quotas/spend cap, bind 3.0s deadline & invoke bounded state graph
+    LG->>LLM: Call #1 — Extract structured SearchIntent & scope (Groq gpt-oss-20b 0.85s -> Gemini Flash Lite 0.75s)
+    LLM-->>LG: {scope: "shopping", query: "Anker Bluetooth Earbuds", store: "noon", country: "EG", exclude: ["case","cover","جراب"]}
 
     alt Intent is critically ambiguous (e.g., no product category at all)
         LG-->>API: Clarification prompt (1 short Arabic question)
         API-->>UI: Ask user to clarify product
     else Intent is actionable
-        LG->>CACHE: Lookup catalog_cache_key() (eg:noon:en:anker-bluetooth-earbuds)
+        LG->>CACHE: Lookup L2 response cache / L1 catalog_cache_key() (mode + versioned key)
         alt Cache Hit (< 50 ms)
-            CACHE-->>LG: Cached list[ProductOffer]
+            CACHE-->>LG: Cached list[ProductOffer] / approved Top-3 payload
         else Cache Miss
-            LG->>CAT: search_offers(intent) with 2.0s timeout
+            LG->>CAT: search_offers(intent) with 2.2s timeout (within 3.0s deadline, num=10, distributed lock)
             alt External API Healthy
                 CAT-->>LG: Raw marketplace offers (Noon EG / Amazon EG)
-                LG->>CACHE: Store offers with TTL (e.g., 15–60 min)
+                LG->>CACHE: Store offers with TTL (30 min normal / 10 min SALE_MODE)
             else External API Timeout / Error (Graceful Degradation)
                 CAT-->>LG: ProviderError
                 LG-->>API: Degraded status + transparent retry/fallback message (zero hallucinated offers)
@@ -74,10 +74,9 @@ sequenceDiagram
 
         LG->>RANK: rank_top_offers(offers, intent, config) (top_k = 3)
         RANK-->>LG: Top-3 RankedOffer (value_score, bayesian_rating, price_norm, match_reasons)
-        LG->>LLM: Call #2 (Optional/Lightweight) — Concise Arabic recommendation summary
-        LLM-->>LG: Grounded summary referencing only the 3 verified offers
-        LG-->>API: ChatResponse (reply, top_offers, telemetry)
-        API-->>UI: Render RTL message + 3 Comparison Cards + Outbound Store Links
+        LG->>LG: Summary — Deterministic Arabic template by default (EXPLAIN_MODE=template, 0 tokens; optional Call #2 LLM)
+        LG-->>API: ChatResponse / SSE events (reply, top_offers, telemetry)
+        API-->>UI: Render RTL message + 3 Comparison Cards + Outbound Store Links & Feedback Controls
     end
 ```
 
@@ -105,11 +104,11 @@ To avoid both the **"Cheap Accessory Trap"** and the **"1-Review 5-Star Trap"** 
 
 ## 4. Model Routing & Cost Control Policy (`INV-04`)
 
-| Task | Model Tier | Default Candidates | Token Budget | Fallback |
+| Task | Model Tier | Default Candidates (`v0.1.0-rc3`) | Token Budget & Timeout | Fallback |
 |:---|:---|:---|:---|:---|
-| Structured Intent & Filter Extraction | **Tier-1 Ultra-Fast / Low-Cost** | `gemini-2.5-flash` / `llama-3.3-70b` (Groq) / `claude-3-5-haiku` (AWS Bedrock) | `<= 350` output tokens (strict JSON schema) | Rule-based keyword + regex parser |
-| Top-3 Comparison Summary (Arabic/English) | **Tier-1 Ultra-Fast / Low-Cost** | Same Tier-1 model | `<= 300` output tokens | Deterministic Arabic/English template builder (0 tokens!) |
-| Ranking, Price Math & Outlier Filtering | **Tier-0 Deterministic Python** | Pure Python (`domain/ranking.py`) | `0` tokens | N/A (in-process, `< 2 ms`) |
+| Structured Intent & Scope Extraction | **Tier-1 Ultra-Fast / Low-Cost** | Primary: `groq/openai/gpt-oss-20b` (`0.85s`) · Fallback: `gemini/gemini-2.5-flash-lite` (`0.75s`) | `<= 350` output tokens (strict JSON schema) | Rule-based keyword + regex parser (`< 5 ms`, `0` tokens) |
+| Top-3 Comparison Summary (Arabic/English) | **Tier-0 Template Default (`EXPLAIN_MODE=template`)** | Deterministic bilingual template (`0` tokens); optional Tier-1 LLM when `EXPLAIN_MODE=auto\|llm` | `0` tokens default (`<= 300` optional) | Deterministic Arabic/English template builder |
+| Ranking, Price Math & Outlier Filtering | **Tier-0 Deterministic Python** | Pure Python (`domain/ranking.py`, `SCORING__*`) | `0` tokens | N/A (in-process, `< 2 ms`) |
 
 ---
 

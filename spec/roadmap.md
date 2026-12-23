@@ -1,7 +1,7 @@
 # Project Roadmap — AI for E-Commerce
 
 > **Living Document**: Managed through Spec-Driven Development (`sdd-phase`, `sdd-feature-spec`, and `sdd-replan`).
-> Strategy: Ship a lean, low-cost, production-grade **MVP** across 4 small phases before expanding into B2B connectors and messaging channels.
+> Strategy: Ship a lean, low-cost, production-grade **MVP** across 6 focused phases (Phases 1–4 core product + Phases 5–6 security, cost, streaming, and operations hardening, plus `v0.1.0-rc3` closed-beta launch-review hardening and 4 controlled GA deferrals in [`spec/deferrals.md`](deferrals.md)) before expanding into B2B connectors and messaging channels.
 
 ---
 
@@ -51,7 +51,7 @@
 **Goal**: Reduce peak latency and unit cost via multi-layer caching, freshness controls, and progressive SSE streaming; add observability dashboards, alerts, thumbs feedback, and a weekly live eval gate; and prepare sale-day scaling and offline load testing.
 
 - [x] **Feature 6.1**: L2 post-guardrail response cache, L3 provider prompt caching, version-in-key invalidation (`PROMPT_VERSION`, `SCORING_VERSION`, `catalog_version`), `SALE_MODE` TTL (`30 min` → `10 min`) + visible "last updated" on cards, and `POST /api/v1/chat/stream` SSE progressive rendering (`intent` → `offers` → `summary` → `done`/`error`) (`G6`, `G7`, `G8`)
-- [x] **Feature 6.2**: Thumbs 👍/👎 feedback (`POST /api/v1/feedback` logged to `Langfuse` trace score + `structlog`, no new DB table/migrations), `CloudWatch` dashboard & five alert templates + rollback trigger runbook, and scheduled + manual weekly live eval `GitHub Actions` workflow (skips gracefully when secrets are absent, capped case count per run, `>= 90%` gate) (`G9`, `G10` — *Sensitive Area*)
+- [x] **Feature 6.2**: Thumbs 👍/👎 feedback (`POST /api/v1/feedback` logged to `Langfuse` trace score + `structlog`, no new DB table/migrations), `CloudWatch` dashboard & operational/spend/5xx/SSE/breaker/rollback alert templates + handover runbook, and scheduled + manual weekly live eval `GitHub Actions` workflow (hardened in `v0.1.0-rc3` to fail loud on missing secrets, alert via `live-eval-failure` GitHub Issue on scheduled failure, clamp spend `<= $2.00`, and gate `>= 90%`) (`G9`, `G10` — *Sensitive Area*)
 - [x] **Feature 6.3**: `Redis` distributed single-flight locking, configurable autoscaling templates (`99.9%` GA target min `2–10` / Multi-AZ; `99.5%` closed-beta default min `1`), pre-sale L1 cache warming script, and local mock-provider `120 req/s` load test script (`k6` or `Locust`) (`G11`)
 
 ---

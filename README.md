@@ -9,8 +9,8 @@ Instead of relying on an LLM to do price math or sift through noisy listings, th
 ## Project Status
 
 - **Implementation:** Roadmap **Phases 1–6 (15 features)** are implemented and merged on `main` (see [`spec/roadmap.md`](spec/roadmap.md) and [`CHANGELOG.md`](CHANGELOG.md)).
-- **Release Stage:** Release candidate **`v0.1.0-rc2`** is currently undergoing **pre-launch closed-beta review** and has **not yet been publicly released**.
-- **Verification Scope:** The offline automated quality, unit/integration, frontend, and golden Arabic/English evaluation suites pass offline without external API keys. Live cloud provider tuning, AWS provisioning, legal/privacy notices, and operator launch sign-off are actively tracked as part of the closed-beta review.
+- **Release Stage:** Release candidate **`v0.1.0-rc3`** is an **invite-only closed-beta** candidate (`EG` / `SA` / `AE`, `<= 200` invited testers, `$5.00/day` default spend cap) undergoing pre-launch readiness verification and has **not yet been publicly released**.
+- **Verification Scope:** The offline automated quality, security/CVE, unit/integration, frontend, container, and golden Arabic/English evaluation suites pass 100% offline without external API keys. Four non-floor GA-scale Minors are tracked explicitly in [`spec/deferrals.md`](spec/deferrals.md) (`4/10` within Standard cap). External provider billing caps, monitored support/on-call inbox configuration, AWS staging rehearsal, and regional legal counsel review (for public launch) remain operator `[H]` sign-off gates.
 
 ---
 
@@ -18,30 +18,30 @@ Instead of relying on an LLM to do price math or sift through noisy listings, th
 
 ```mermaid
 flowchart TD
-    Browser["Shopper Browser (Arabic RTL / English LTR)"] --> BFF["Next.js 15 BFF (RTL UI + HttpOnly Per-Market Session Proxy)"]
-    BFF -->|"Same-origin /api/v1/* and /api/health"| API["FastAPI Gateway (/api/v1/chat, /chat/stream SSE, /search, /feedback, /markets, /health)"]
+    Browser["Shopper Browser (Arabic RTL / English LTR)"] --> BFF["Next.js 15 BFF (RTL UI, Beta Invite Gate & HttpOnly Per-Market Session Proxy)"]
+    BFF -->|"Same-origin /api/v1/*, /api/livez & /api/health"| API["FastAPI Gateway (/chat, /chat/stream SSE, /search, /feedback, DELETE /session, /markets, /livez, /readyz)"]
 
     subgraph Core["Hexagonal Python Core (commerce_ai)"]
-        API --> Guard["Input Guardrails, Signed Sessions, Quotas and Spend Cap"]
+        API --> Guard["Input Guardrails, Signed Sessions, Keyed-HMAC Privacy, Quotas & Fail-Closed Spend Cap"]
         Guard --> Agent["Bounded LangGraph Agent (max 2 LLM calls/turn, Tier-0 Router, 3s Deadline)"]
         Agent --> Ranker["Deterministic Top-3 Value Scorer and Anti-Accessory Filter"]
     end
 
     subgraph Adapters["Pluggable Infrastructure Adapters"]
-        Agent --> LLM["ModelRouterLLMClient (Gemini 2.5 Flash primary + Groq fallback / FakeLLMClient)"]
+        Agent --> LLM["ModelRouterLLMClient (Groq gpt-oss-20b primary + Gemini 2.5 Flash Lite fallback / FakeLLMClient)"]
         Agent --> Cache["L1/L2 Cache (Redis 7 / InMemoryTTLCache + Distributed Single-Flight Lock)"]
-        Cache --> Catalog["CatalogProvider (SeedCatalogProvider offline / SerperShoppingProvider live)"]
+        Cache --> Catalog["CatalogProvider (SeedCatalogProvider offline / SerperShoppingProvider num=10 live)"]
         Agent --> Sessions["SessionRepository (PostgreSQL 16 / SQLite + In-Memory Fallback)"]
-        Core --> Obs["Observability (Langfuse Traces and Cost + structlog JSON + CloudWatch)"]
+        Core --> Obs["Observability (Async Langfuse Traces & Cost + structlog JSON + CloudWatch)"]
     end
 ```
 
 ### Key Architectural Properties
 
-- **Next.js 15 BFF Proxy:** Serves the Arabic-first (`RTL`) / English (`LTR`) chat and side-by-side Top-3 comparison workspace while keeping backend HMAC-signed per-market (`EG`/`SA`/`AE`) session tokens inside an `HttpOnly; SameSite=Lax` cookie (`commerce_ai_sessions`), with unbuffered SSE forwarding on `/api/v1/chat/stream`.
-- **Bounded LangGraph Workflow (`INV-04`):** Caps every turn at `<= 2` LLM calls (Call #1 structured intent + scope classification; Call #2 optional summary, disabled by default via `EXPLAIN_MODE=template`), preceded by a `< 5 ms`, `0`-token Tier-0 deterministic router for greetings, scope redirects, and unambiguous session follow-ups, protected by a `3.0 s` deadline budget and per-container circuit breakers (`Gemini`, `Groq`, `Serper`).
-- **Deterministic Top-3 Value Scoring (`INV-03`):** Computes composite value scores in pure Python (`w_price = 0.55`, `w_rating = 0.45`, Bayesian prior `m = 25`, `C = 4.0`, conservative unrated prior `3.4`) after bilingual anti-accessory filtering and median price-floor/ceiling outlier rejection (`0.15x` / `3.0x`).
-- **Strict Grounding & Safety (`INV-05`, `INV-09`):** Post-LLM output guardrails enforce a 6-rule "Never Say" policy and validate generated prose against unverified URLs, ungrounded prices, and prompt/secret leakage. No payments, credit cards, passwords, or government IDs are accepted or stored.
+- **Next.js 15 BFF Proxy & Closed-Beta Gate:** Serves the Arabic-first (`RTL`) / English (`LTR`) chat and side-by-side Top-3 comparison workspace with bilingual in-app Privacy, Terms, Cookie/`localStorage`, and Non-Affiliation disclosures, keeps backend HMAC-signed per-market (`EG`/`SA`/`AE`) session tokens inside an `HttpOnly; SameSite=Lax` cookie (`commerce_ai_sessions`), supports opt-in invite-code gating (`BETA_ACCESS_ENABLED`, `commerce_ai_beta_access`), and forwards unbuffered SSE streams on `/api/v1/chat/stream`.
+- **Bounded LangGraph Workflow (`INV-04`):** Caps every turn at `<= 2` LLM calls (Call #1 structured intent + scope classification routed to `groq/openai/gpt-oss-20b` `0.85s` primary -> `gemini/gemini-2.5-flash-lite` `0.75s` fallback; Call #2 optional summary disabled by default via `EXPLAIN_MODE=template`), preceded by a `< 5 ms`, `0`-token Tier-0 deterministic router, protected by a `3.0 s` deadline budget and per-container circuit breakers (`Groq`, `Gemini`, `Serper` `2.2s` / `num=10`).
+- **Deterministic Top-3 Value Scoring (`INV-03`):** Computes composite value scores in pure Python (`w_price = 0.55`, `w_rating = 0.45`, Bayesian prior `m = 25`, `C = 4.0`, conservative unrated prior `3.4`) after bilingual anti-accessory filtering (preserving bundled-in-box listings) and median price-floor/ceiling outlier rejection (`0.15x` / `3.0x`).
+- **Strict Grounding, Safety & Privacy (`INV-05`, `INV-09`):** Input and output guardrails enforce a 6-rule Never-Say policy across `/chat`, `/chat/stream`, and `/search`, sanitize external offer titles and allowlist image CDNs, pseudonymize sessions and client IPs (IPv6 `/64`) via domain-separated keyed HMAC (`TELEMETRY_HMAC_KEY`), support explicit session erasure via `DELETE /api/v1/session`, and never accept or store payments, credit cards, passwords, or government IDs.
 
 ### FastAPI Endpoints
 
@@ -49,10 +49,13 @@ flowchart TD
 |:---|:---|:---|
 | `POST` | `/api/v1/chat` | Bounded conversational shopping turn returning Top-3 grounded offers and telemetry |
 | `POST` | `/api/v1/chat/stream` | Progressive Server-Sent Events (`intent` -> `offers` -> `summary` -> `done`/`error`) |
-| `POST` | `/api/v1/search` | Zero-LLM direct catalog search and deterministic Top-3 ranking |
-| `POST` | `/api/v1/feedback` | Session-bound 👍/👎 answer feedback logged to Langfuse scores and `structlog` |
+| `POST` | `/api/v1/search` | Zero-LLM direct catalog search with input guardrails, deterministic Top-3 ranking, and optional session/feedback binding |
+| `POST` | `/api/v1/feedback` | Session-bound 👍/👎 answer feedback (Chat & Direct Search) logged to Langfuse scores and `structlog` |
+| `DELETE` | `/api/v1/session` | Authenticated, rate-limited server-side session erasure (`204 No Content`, `Cache-Control: no-store`) |
 | `GET` | `/api/v1/markets` | Supported regional markets (`EG`, `SA`, `AE`), currencies, and store metadata |
-| `GET` | `/health` | Secret-free runtime and backend adapter health check |
+| `GET` / `HEAD` | `/livez` | Pure process liveness probe (zero external I/O; prevents Redis/PG crash-loops per `INV-08`) |
+| `GET` / `HEAD` | `/readyz` | Cached dependency readiness probe (PostgreSQL, Redis, fail-closed `SpendLedger`, breakers; `200`/`503`) |
+| `GET` / `HEAD` | `/health` | Secret-free runtime diagnostics (internal metadata redacted at public `/api/health` in production) |
 
 ---
 
@@ -62,13 +65,13 @@ flowchart TD
 .
 ├── backend/
 │   ├── pyproject.toml                  # Python 3.11+ dependencies, ruff, mypy, pytest & loadtest group
-│   ├── .env.example                    # Documented backend environment variables (no secrets)
+│   ├── .env.example                    # Complete documented AppSettings & SCORING__* template (no secrets)
 │   ├── loadtest/
-│   │   └── locustfile.py               # Offline mock-provider Locust load test (120 req/s target)
+│   │   └── locustfile.py               # Offline mock-provider Locust load test (beta 10-20 RPS / GA 120 RPS)
 │   ├── src/commerce_ai/
 │   │   ├── main.py                     # FastAPI app factory, lifespan wiring & middleware
 │   │   ├── config/                     # pydantic-settings, market registry, scoring config
-│   │   ├── domain/                     # Pure models, ports/protocols, ranking math, pricing, resilience
+│   │   ├── domain/                     # Pure models, ports/protocols, ranking math, pricing, telemetry, resilience
 │   │   ├── agent/                      # LangGraph workflow, Tier-0 router, prompts, guardrails, L2 cache
 │   │   ├── adapters/                   # catalog, llm, cache, lock, session, quota, ratelimit, observability
 │   │   ├── api/                        # /api/v1/* routes, SSE streaming, schemas, error handling
@@ -79,23 +82,25 @@ flowchart TD
 │       └── evals/                      # Golden Arabic/English offline evals + opt-in live eval suite
 ├── frontend/
 │   ├── package.json                    # Next.js 15, React 19, TypeScript 5.8, Tailwind CSS 4, Vitest
-│   ├── .env.example                    # Documented frontend BFF environment variables
+│   ├── .env.example                    # Documented frontend BFF, beta gate & support email variables
 │   └── src/
-│       ├── app/                        # App Router pages & /api/v1/[...path], /api/health Route Handlers
-│       ├── components/                 # RTL shell, chat workspace, Top-3 OfferCard grid, selectors
-│       ├── context/                    # Per-market client session state & UI preferences
-│       └── lib/                        # Typed API/SSE client, BFF proxy, contracts, i18n, storage
+│       ├── app/                        # App Router pages & /api/v1/[...path], /api/livez, /api/health, /api/beta-access
+│       ├── components/                 # RTL shell, legal/beta disclosures, chat workspace, Top-3 OfferCard grid
+│       ├── context/                    # Per-market client session state (24h localStorage TTL) & UI preferences
+│       └── lib/                        # Typed API/SSE client, BFF proxy, beta-access, contracts, i18n, storage
 ├── infra/
 │   ├── docker/                         # Non-root multi-stage backend.Dockerfile & frontend.Dockerfile
 │   └── aws/
-│       ├── app-runner/                 # Topology A: AWS App Runner CloudFormation & service configs
-│       ├── ecs-fargate/                # Topology B: AWS ECS Fargate + ALB + WAFv2 CFN & task defs
-│       ├── observability/              # Zero-IAM CloudWatch dashboard, alarms & SNS CloudFormation
-│       └── RUNBOOK.md                  # Operator handover, Secrets Manager, rollout & Sale-Day Playbook
-├── spec/                               # Spec-Driven Development source of truth (mission, tech, HLD, roadmap)
+│       ├── shared/                     # Bootstrap env-agnostic IMMUTABLE ECR repositories (cloudformation-ecr.yaml)
+│       ├── app-runner/                 # Topology A: AWS App Runner CloudFormation (split VPC + WAFv2)
+│       ├── ecs-fargate/                # Topology B: AWS ECS Fargate + ALB + WAFv2 CFN & reference task defs
+│       ├── observability/              # Zero-IAM CloudWatch dashboard, alarms, budgets & SNS CloudFormation
+│       └── RUNBOOK.md                  # Operator handover, RDS/Redis security & backup, rotation & Sale-Day Playbook
+├── spec/                               # Spec-Driven Development source of truth (+ spec/deferrals.md)
 ├── .github/workflows/
-│   ├── ci.yml                          # Offline backend, frontend, golden eval & container build gate
-│   └── live-evals.yml                  # Opt-in weekly/manual Gemini & Groq live eval gate
+│   ├── ci.yml                          # Offline backend, frontend, SCA, cfn-lint, golden eval & container smoke gate
+│   ├── live-evals.yml                  # Fail-loud weekly/manual Groq & Gemini live eval gate + failure issue alert
+│   └── release.yml                     # OIDC linux/amd64 ECR image build & immutable @sha256 digest publisher
 ├── docker-compose.yml                  # Full local stack (PostgreSQL 16, Redis 7, backend, frontend)
 └── CHANGELOG.md                        # Stakeholder & engineering release changelog
 ```
@@ -130,7 +135,7 @@ uv run --directory backend uvicorn commerce_ai.main:app --reload --port 8000
 ```
 
 > [!NOTE]
-> The backend runs **100% offline out of the box** without any external API keys. With `SERPER_API_KEY`, `GEMINI_API_KEY`, and `GROQ_API_KEY` left empty, `CATALOG_MODE=auto` resolves to `SeedCatalogProvider` (curated `EG`/`SA`/`AE` Noon & Amazon fixtures), `LLM_MODE=auto` uses rule-based intent parsing + bilingual templates (`EXPLAIN_MODE=template`), caching defaults to `InMemoryTTLCache`, and sessions persist in local SQLite (`commerce_ai.db`).
+> The backend runs **100% offline out of the box** without any external API keys. With `SERPER_API_KEY`, `GROQ_API_KEY`, and `GEMINI_API_KEY` left empty, `CATALOG_MODE=auto` resolves to `SeedCatalogProvider` (curated `EG`/`SA`/`AE` Noon & Amazon fixtures), `LLM_MODE=auto` uses rule-based intent parsing + bilingual templates (`EXPLAIN_MODE=template`), `BETA_ACCESS_ENABLED=false`, caching defaults to `InMemoryTTLCache`, and sessions persist in local SQLite (`commerce_ai.db`).
 
 ### 2. Frontend Setup
 
@@ -163,39 +168,46 @@ To run the containerized `backend`, `frontend`, **PostgreSQL 16**, and **Redis 7
 docker compose up --build
 ```
 
-- Frontend: `http://localhost:3000` (end-to-end readiness check: `http://localhost:3000/api/health`)
-- Backend: `http://localhost:8000` (health check: `http://localhost:8000/health`)
+- Frontend: `http://localhost:3000` (liveness: `http://localhost:3000/api/livez`; readiness proxy: `http://localhost:3000/api/health`)
+- Backend: `http://localhost:8000` (liveness: `http://localhost:8000/livez`; readiness: `http://localhost:8000/readyz`)
 - Clean teardown with volumes: `docker compose down -v`
 
 ---
 
-## Important Configuration & Security Caveats
+## Important Configuration, Closed-Beta Access & Security Caveats
 
 ### Next.js BFF Proxy & `NEXT_PUBLIC_API_BASE_URL` Warning
 
 > [!WARNING]
 > **Leave `NEXT_PUBLIC_API_BASE_URL` unset in standard BFF deployments.**
 >
-> When `NEXT_PUBLIC_API_BASE_URL` is unset (the default in `frontend/.env.example`), the browser sends all requests to the same-origin Next.js proxy (`/api/v1/*` and `/api/health`), which forwards them server-side to `BACKEND_API_URL` and transparently manages the `HttpOnly; SameSite=Lax` per-market signed-session cookie (`commerce_ai_sessions`) via `X-Session-Token`.
+> When `NEXT_PUBLIC_API_BASE_URL` is unset (the default in `frontend/.env.example`), the browser sends all requests to the same-origin Next.js proxy (`/api/v1/*`, `/api/beta-access`, `/api/livez`, `/api/health`), which forwards them server-side to `BACKEND_API_URL` and manages the `HttpOnly; SameSite=Lax` per-market signed-session cookie (`commerce_ai_sessions`) and closed-beta invite cookie (`commerce_ai_beta_access`).
 >
-> Setting `NEXT_PUBLIC_API_BASE_URL` directly to the FastAPI backend bypasses the Next.js proxy and `HttpOnly` cookie boundary—breaking signed session persistence and causing authenticated endpoints such as **`POST /api/v1/feedback`** to fail with **`HTTP 401`**. Never expose secrets in `NEXT_PUBLIC_*` variables, and set `TRUST_PROXY_HEADERS=true` only when Next.js runs behind a trusted reverse proxy or ALB.
+> Setting `NEXT_PUBLIC_API_BASE_URL` directly to the FastAPI backend bypasses the Next.js proxy and `HttpOnly` cookie boundary—breaking signed sessions and beta-gate cookies (`HTTP 401`/`403`). Never expose secrets in `NEXT_PUBLIC_*` variables, and set `TRUST_PROXY_HEADERS=true` only when Next.js runs behind a trusted reverse proxy or ALB.
 
-### Production Signing Secret & Secrets Management (`INV-01`)
+### Signing Secrets, Privacy Keys & Closed-Beta Invite Gate (`INV-01`)
 
-- **`SESSION_SIGNING_SECRET`:** Required when `APP_ENV=production` and must be **at least 32 UTF-8 bytes** (`AppSettings` raises a startup validation error if omitted or shorter than 32 bytes). In `development` / `staging`, an ephemeral CSPRNG key is generated per process when unset.
-- **Provider & Infrastructure Secrets:** Manage `SESSION_SIGNING_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `SERPER_API_KEY`, `DATABASE_URL`, `REDIS_URL`, and optional `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` via runtime environment variables or **AWS Secrets Manager**. Never commit `.env` files or embed secrets in Docker images or source code.
+- **`SESSION_SIGNING_SECRET`:** Required in **both `APP_ENV=staging` and `APP_ENV=production`** and must be **at least 32 UTF-8 bytes** (`AppSettings` raises a startup validation error if omitted or shorter than 32 bytes). An ephemeral per-process CSPRNG key is generated **only** in `APP_ENV=development`. Set optional `SESSION_SIGNING_PREVIOUS_SECRET` (`>= 32` bytes) for zero-downtime 24-hour key rotation.
+- **`TELEMETRY_HMAC_KEY`:** Optional dedicated HMAC secret used to pseudonymize session IDs (`session_hash`) and client IPs (IPv6 `/64`) across CloudWatch logs, Langfuse traces, and Redis rate-limit/quota keys. When unset, the backend derives a domain-separated key from `SESSION_SIGNING_SECRET`.
+- **`BETA_ACCESS_ENABLED` & `BETA_INVITE_CODES`:** Enables the invite-only closed-beta gate (`false` locally for offline testing; `true` in staging/prod closed-beta deployments). Invite codes must meet high-entropy requirements (`>= 16` chars) and are stored exclusively in server-side runtime secrets (never `NEXT_PUBLIC_*`).
+- **Provider & Infrastructure Secrets:** Manage `SESSION_SIGNING_SECRET`, `SESSION_SIGNING_PREVIOUS_SECRET`, `TELEMETRY_HMAC_KEY`, `BETA_INVITE_CODES`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `SERPER_API_KEY`, `DATABASE_URL` (`?ssl=require`), `REDIS_URL` (`rediss://`), and `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` via runtime environment variables or **AWS Secrets Manager**. Never commit `.env`, `.pem`, `.key`, `.p12`, `.pfx`, or `.aws/` files.
+
+### Support, Privacy & Data-Rights Contact (`§5A`)
+
+- In-app bilingual (`AR` RTL / `EN` LTR) legal disclosures in the footer and first-visit beta modal explain closed-beta scope, dynamic price snapshots, read-only AI advisory boundaries, non-affiliation with Noon/Amazon (zero affiliate links), strictly-necessary cookie and 24-hour `localStorage` usage, cross-border sub-processors (`Groq`, `Google Gemini`, `Serper.dev`, `Langfuse`, `AWS`), and immediate session erasure (`DELETE /api/v1/session` + all-markets reset).
+- Configure `NEXT_PUBLIC_SUPPORT_EMAIL` in frontend deployment settings with a **real, actively monitored support and data-rights inbox** before inviting external closed-beta testers (never deploy placeholder `example.com` addresses).
 
 ### Offline vs Live Modes & Cost Controls
 
 | Variable | Values / Default | Behavior |
 |:---|:---|:---|
-| `CATALOG_MODE` | `auto` *(default)* \| `seed` \| `serper` | `auto` uses `SerperShoppingProvider` when `SERPER_API_KEY` is set and `SeedCatalogProvider` otherwise; `seed` forces offline fixtures; `serper` requires `SERPER_API_KEY` and fails explicitly if missing. |
-| `LLM_MODE` | `auto` *(default)* \| `fake` \| `live` | `auto` routes to configured `Gemini` / `Groq` / `OpenAI` keys or falls back to rule-based parsing when unset; `fake` uses `FakeLLMClient` for deterministic tests; `live` requires a live LLM API key. |
-| `EXPLAIN_MODE` | `template` *(default)* \| `auto` \| `llm` | `template` generates grounded Arabic/English summaries at `0` LLM tokens; `auto` invokes Call #2 LLM summaries on fresh non-cached searches; `llm` prefers LLM summaries when available. |
-| `SALE_MODE` | `false` *(default)* \| `true` | Shortens L1/L2 catalog and response cache TTL from `CACHE_TTL_SECONDS` (`1800 s` / 30 min) to `SALE_MODE_CACHE_TTL_SECONDS` (`600 s` / 10 min) while displaying localized "last updated" timestamps on cards. |
-| `DAILY_SPEND_CAP_USD` | `5.00` *(closed-beta default)* | Global UTC-daily USD cap covering combined LLM token + live Serper spend (`SPEND_CAP_ENABLED=true`). Exceeding the cap—or losing configured Redis connectivity (fail-closed)—switches traffic to zero-external-call cache-only degraded mode. Raise appropriately for GA or sale events. |
+| `CATALOG_MODE` | `auto` *(dev default)* \| `seed` \| `serper` | `production` requires `serper` (`auto`/`seed` rejected at boot). `serper` uses `SERPER_NUM_RESULTS=10` (`1` credit = `$0.0010` on Starter). |
+| `LLM_MODE` | `auto` *(dev default)* \| `fake` \| `live` | `production` requires `live` (`auto`/`fake` rejected at boot). Routes `groq/openai/gpt-oss-20b` (`0.85s`) primary -> `gemini/gemini-2.5-flash-lite` (`0.75s`) fallback. |
+| `EXPLAIN_MODE` | `template` *(default)* \| `auto` \| `llm` | `template` generates grounded Arabic/English summaries at `0` LLM tokens; `auto`/`llm` enable optional Call #2 summaries. |
+| `SALE_MODE` | `false` *(default)* \| `true` | Shortens L1/L2 catalog and response cache TTL from `1800 s` (30 min) to `600 s` (10 min) while displaying localized "last updated" timestamps on cards. |
+| `DAILY_SPEND_CAP_USD` | `5.00` *(closed-beta default)* | Global UTC-daily USD cap covering combined LLM token + live Serper credit spend (`SPEND_CAP_ENABLED=true`). Breaches—or Redis outages (fail-closed latch)—switch traffic to zero-external-call cache-only degraded mode. |
 
-Additional abuse and budget safeguards enabled by default: per-IP sliding-window RPM limiting (`RATE_LIMIT_RPM=60`), daily session quota (`DAILY_SESSION_QUOTA=150`), daily IP quota (`DAILY_IP_QUOTA=500`), and `REQUEST_DEADLINE_SECONDS=3.0`. See [`backend/.env.example`](backend/.env.example) and [`frontend/.env.example`](frontend/.env.example) for the full variable list.
+See [`backend/.env.example`](backend/.env.example) and [`frontend/.env.example`](frontend/.env.example) for the complete synced variable list (including `SCORING__*` weights).
 
 ---
 
@@ -210,66 +222,49 @@ uv lock --directory backend --check
 uv run --directory backend ruff check .
 uv run --directory backend ruff format --check .
 uv run --directory backend mypy src
-uv run --directory backend pytest -v
+uv run --directory backend pytest -m "not live" --ignore=tests/evals -v
 uv run --directory backend pytest tests/evals -v
 ```
 
 ### Frontend Verification
 
 ```bash
+npm --prefix frontend audit --omit=dev
 npm --prefix frontend run lint
 npm --prefix frontend run typecheck
 npm --prefix frontend test
 npm --prefix frontend run build
 ```
 
-### Live Evaluations (Opt-In Only)
+### CI, Live Evaluations & ECR Release Workflows
 
-Live external-provider tests are marked `@pytest.mark.live` and skipped by default (`addopts = ["-m", "not live"]` in [`backend/pyproject.toml`](backend/pyproject.toml)). They execute only when explicitly opted in (`LIVE_EVAL_OPT_IN=1`, `CATALOG_MODE=serper`, `LLM_MODE=live`, and valid `SERPER_API_KEY` plus `GEMINI_API_KEY` and/or `GROQ_API_KEY`):
-
-- Automated schedule: [`.github/workflows/live-evals.yml`](.github/workflows/live-evals.yml) runs weekly (Monday `06:00 UTC`) or on manual `workflow_dispatch`, executes sequential Gemini and Groq passes capped at `<= 20` scenarios and a hard USD spend cap (`>= 90%` pass gate), and skips cleanly when repository secrets are absent.
-- Core offline CI workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs all backend quality checks, offline golden evals, frontend lint/typecheck/tests/standalone build, `docker compose config`, and both Docker image builds.
+- **Core Offline CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs locked backend checks, single-pass golden Arabic/English evals, `pip-audit` (enforcing zero prod CVEs with documented `F-15` unpatched `orjson` exception), `cfn-lint` on `infra/aws/**/cloudformation-*.yaml`, frontend `npm audit --omit=dev` + lint/typecheck/tests/standalone build, `docker compose config`, Docker builds, and offline container boot smoke checks against `/livez`, `/readyz`, `/api/livez`, and `/api/health`.
+- **Weekly Live Eval Gate ([`.github/workflows/live-evals.yml`](.github/workflows/live-evals.yml)):** Runs Monday `06:00 UTC` or on manual `workflow_dispatch` (`LIVE_EVAL_OPT_IN=1`, `SERPER_NUM_RESULTS=10`, `$0.0010`/credit, Groq-primary/Gemini-fallback routing, `max_cost_usd` hard-clamped `<= $2.00`, `>= 90%` pass threshold). Scheduled runs **fail loud (`exit 1`)** if `SERPER_API_KEY`, `GEMINI_API_KEY`, or `GROQ_API_KEY` is missing, and automatically open or update a labeled `live-eval-failure` GitHub Issue on scheduled failures.
+- **OIDC ECR Release Publisher ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Manual (`workflow_dispatch`) and tag-triggered (`v*.*.*`) workflow authenticating via AWS OIDC to build `linux/amd64` backend & frontend images, push immutable tags to shared bootstrap ECR repositories, and publish immutable `@sha256:` image digests in the workflow summary and artifact for build-once staging -> production promotion.
 
 ---
 
 ## Deployment & Operations
 
-Full operator instructions—including `AWS Secrets Manager` provisioning, GitHub OIDC ECR publishing, proxy-trust alignment (`TRUSTED_PROXY_CIDRS` & `TRUST_PROXY_HEADERS`), rollback triggers, weekly thumbs-down review, and the Sale-Day Playbook—live in **[`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md)**.
+Full operator instructions—including RDS/ElastiCache TLS & backup/PITR drills, shared ECR bootstrap, manual `buildx` push, AWS Secrets Manager provisioning and zero-downtime secret rotation, incident first-steps playbooks, proxy-trust alignment, digest-pinned rollbacks, and the Sale-Day Playbook—live in **[`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md)**.
 
-### AWS Deployment Topologies
+### AWS Deployment Topologies & Observability
 
-- **Topology A — AWS App Runner (`eu-central-1`):** [`infra/aws/app-runner/`](infra/aws/app-runner/) (`cloudformation-apprunner.yaml`, `apprunner-backend.yaml`, `apprunner-frontend.yaml`). Serverless container deployment with private `VpcIngressConnection` and configurable autoscaling (closed-beta default `1–5`, GA `2–10`).
-- **Topology B — AWS ECS Fargate + ALB + AWS WAFv2 (`me-central-1`):** [`infra/aws/ecs-fargate/`](infra/aws/ecs-fargate/) (`cloudformation-ecs-waf.yaml`, `task-definition-backend.json`, `task-definition-frontend.json`). MENA low-latency VPC deployment with private internal ALB, `AWS WAFv2` edge rate limiting, read-only container root filesystems, and service-linked autoscaling.
-- **On-Premise Portability:** Zero business logic depends on proprietary AWS SDKs (`INV-02`); the multi-stage images in [`infra/docker/`](infra/docker/) run unmodified on private Kubernetes or Docker/Podman hosts.
+- **Shared Bootstrap ECR:** [`infra/aws/shared/cloudformation-ecr.yaml`](infra/aws/shared/cloudformation-ecr.yaml) provisions env-agnostic `IMMUTABLE` backend & frontend ECR repositories with scan-on-push and lifecycle cleanup.
+- **Topology A — AWS App Runner (`eu-central-1`):** [`infra/aws/app-runner/`](infra/aws/app-runner/) (`cloudformation-apprunner.yaml`) with split Frontend/Backend VPC Connectors, private `VpcIngressConnection`, Regional `AWS::WAFv2::WebACL`, explicit prod modes, and digest-only image URIs.
+- **Topology B — AWS ECS Fargate + ALB + AWS WAFv2 (`me-central-1`):** [`infra/aws/ecs-fargate/`](infra/aws/ecs-fargate/) (`cloudformation-ecs-waf.yaml`) with private internal ALB, `AWS WAFv2` on `/api/`, read-only root filesystems, `DeploymentCircuitBreaker`, and service-linked autoscaling.
+- **Observability Stack:** [`infra/aws/observability/cloudformation-observability.yaml`](infra/aws/observability/cloudformation-observability.yaml) deploys a zero-IAM CloudWatch operations dashboard and SNS alarms aligned to `Environment` (`staging`/`production`, namespace `CommerceAI/${Environment}`), covering latency P50/P95 (incl. cache hit vs miss), L1/L2 cache hit ratio, intent tier mix (`tier0`/`tier1`/`rule_fallback`/`guardrail`), rolling 24h spend vs cap, spend-ledger/pricing health (`spend_ledger_unavailable`, `spend_record_failed`, `pricing_fallback_used`), unhandled HTTP 5xx (`http_500_unhandled`), SSE stream crashes (`sse_stream_error`), circuit breaker transitions (`circuit_breaker_transition`), feedback ratios, rollback triggers, optional SNS KMS encryption, and optional monthly AWS Budgets alerts.
 
-### Observability Stack
-
-- [`infra/aws/observability/cloudformation-observability.yaml`](infra/aws/observability/cloudformation-observability.yaml) deploys a zero-IAM CloudWatch operations dashboard (10 widgets), 5 operational alarms, 2 post-deploy rollback-trigger alarms (`P95 > 4s` / `degraded rate > 10%`), and SNS alert routing alongside `Langfuse` traces and `structlog` JSON logs.
-
-### Pre-Sale L1 Cache Warmer
-
-Dry-run by default (zero network or Redis calls); pass `--execute` inside the VPC against live Redis to pre-warm curated `EG`/`SA`/`AE` intents while checking the daily spend cap before each live fetch:
+### Pre-Sale L1 Cache Warmer & Offline Mock-Provider Load Test
 
 ```bash
-# Dry-run preview (safe locally)
+# Dry-run cache warming preview (zero network calls)
 uv run --directory backend python -m commerce_ai.ops.warm_cache --market all --top 20
 
-# Execute live warming (run inside VPC with private Redis access)
-uv run --directory backend python -m commerce_ai.ops.warm_cache --market all --top 20 --execute
-```
-
-### Offline Mock-Provider Load Test (`Locust`)
-
-[`backend/loadtest/locustfile.py`](backend/loadtest/locustfile.py) exercises chat, SSE streaming, and direct search against offline mock providers (`CATALOG_MODE=seed`, `LLM_MODE=fake`, `OBSERVABILITY_MODE=noop`, with local rate/quota limits disabled during testing—never in production):
-
-```bash
+# Offline mock-provider Locust load test (Closed-Beta 10-20 RPS; see RUNBOOK.md §13 for GA 120 RPS)
 uv sync --directory backend --group loadtest
-
-# Local smoke run (with mock-provider backend running on http://127.0.0.1:8000)
-uv run --directory backend locust -f loadtest/locustfile.py --headless -u 10 -r 5 -t 15s --host http://127.0.0.1:8000
+uv run --directory backend locust -f loadtest/locustfile.py --headless -u 10 -r 5 -t 30s --host http://127.0.0.1:8000
 ```
-
-*(See [`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md) Section 13 for the full `120 req/s` dedicated-hardware procedure.)*
 
 ---
 
@@ -282,9 +277,10 @@ uv run --directory backend locust -f loadtest/locustfile.py --headless -u 10 -r 
 | [`spec/tech.md`](spec/tech.md) | Technology stack, architectural invariants (`INV-01`–`INV-09`), and testing strategy |
 | [`spec/roadmap.md`](spec/roadmap.md) | Implemented Phases 1–6 (15 features) and post-MVP expansion horizon |
 | [`spec/sdd-profile.md`](spec/sdd-profile.md) | Verified repository commands, quality gates, sensitive areas, and launch-review profile |
-| [`spec/system-design.md`](spec/system-design.md) | Production system design, quotas, caching layers, guardrails, and operational SLOs |
-| [`CHANGELOG.md`](CHANGELOG.md) | Phase-by-phase stakeholder and security changelog |
-| [`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md) | Local Docker verification, AWS deployment, observability, rollbacks, and Sale-Day Playbook |
+| [`spec/system-design.md`](spec/system-design.md) | Production system design, quotas, caching layers, Never-Say Policy v1.0, and operational SLOs |
+| [`spec/deferrals.md`](spec/deferrals.md) | Controlled deferral register (`4/10` human-approved non-floor GA Minors for Closed Beta) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Phase-by-phase and `v0.1.0-rc3` launch-review stakeholder & security changelog |
+| [`infra/aws/RUNBOOK.md`](infra/aws/RUNBOOK.md) | Local Docker verification, RDS/Redis security & PITR backup, ECR/OIDC release, rotation, rollbacks, and Sale-Day Playbook |
 
 ---
 

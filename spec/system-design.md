@@ -1,9 +1,9 @@
 # AI System Design — AI for E-Commerce
 
-> **Status**: v1.1 (derived from `/grill-me` design interview 2026-11-22; updated with implementation decisions 2026-12-09)
+> **Status**: v1.2 (derived from `/grill-me` design interview 2026-11-22; updated with Phases 5–6 implementation and `v0.1.0-rc3` launch-review hardening 2026-12-22)
 > **Framework**: *AI System Design* companion guide (Codebasics) — Requirements & Estimation → 11 Building Blocks → Complete Architecture → Pre-Launch Checklist.
-> **Complements**: [`mission.md`](mission.md) (what/why), [`tech.md`](tech.md) (stack & invariants), [`architecture.md`](architecture.md) (current HLD & ADRs), [`roadmap.md`](roadmap.md).
-> **Scope rule**: This document is the **target production design** plus a **gap analysis** against the MVP baseline (Phases 1–4). Gaps `G1`–`G11` are scheduled in `roadmap.md` as **Phase 5** and **Phase 6**; `G12` remains in the Post-MVP Expansion Horizon. The `v0.1.0-rc1` launch review is paused until Phases 5–6 complete.
+> **Complements**: [`mission.md`](mission.md) (what/why), [`tech.md`](tech.md) (stack & invariants), [`architecture.md`](architecture.md) (current HLD & ADRs), [`roadmap.md`](roadmap.md), [`deferrals.md`](deferrals.md).
+> **Scope rule**: Gaps `G1`–`G11` are implemented across **Phase 5** and **Phase 6** and hardened under the `v0.1.0-rc3` Closed-Beta launch review; `G12` remains in the Post-MVP Expansion Horizon, and 4 non-floor GA Minors are tracked in [`spec/deferrals.md`](deferrals.md) (`4/10`).
 
 ---
 
@@ -16,8 +16,8 @@
 | FR-2 | Retrieve live offers from Noon & Amazon (`EG` / `SA` / `AE`) via sanctioned APIs, with offline seed catalog | ✅ Implemented (`adapters/catalog/`) |
 | FR-3 | Return the deterministic Top-3 best-value offers with transparent reasons | ✅ Implemented (`domain/ranking.py`) |
 | FR-4 | Multi-turn refinement (switch market, cheaper, store filter, compare saved) | ✅ Implemented (`agent/graph.py`) |
-| FR-5 | Politely refuse out-of-scope requests (essays, order/refund support, advice) | ⚠️ Gap — see §3.3 |
-| FR-6 | Progressive (streamed) answer: cards first, summary second | ⚠️ Gap — see §3.9 |
+| FR-5 | Politely refuse out-of-scope requests (essays, order/refund support, advice) | ✅ Implemented (`agent/intent.py`, `agent/tier0.py`, `agent/guardrails.py`, `/search`) |
+| FR-6 | Progressive (streamed) answer: cards first, summary second | ✅ Implemented (`POST /api/v1/chat/stream`, `api/sse.py`, Next.js SSE client) |
 | FR-7 | Future B2B: per-tenant API access, catalogs, and scoring weights | 🔜 Target design only (§3.1) |
 
 ### 1.2 Non-functional requirements
@@ -34,7 +34,7 @@
 
 ## 2. Back-of-Envelope Estimation
 
-> Prices are illustrative (Gemini 2.5 Flash ≈ \$0.30 / 1M input, \$2.50 / 1M output; Serper ≈ \$0.30–\$1.00 / 1k queries). Re-check provider pricing before budgeting.
+> Prices reflect verified GA rate cards (`groq/openai/gpt-oss-20b` primary ≈ \$0.075 / 1M input, \$0.30 / 1M output; `gemini/gemini-2.5-flash-lite` fallback ≈ \$0.10 / 1M input, \$0.40 / 1M output; `Serper` Starter = \$0.0010 / credit at `SERPER_NUM_RESULTS=10` = 1 credit; `EXPLAIN_MODE=template` default = 0 summary tokens). With Closed-Beta defaults, uncached unit cost is **≈ \$0.00109–\$0.00116 ≤ \$0.002**, and Closed-Beta steady spend is \$0.64–\$1.12/day (≤ \$5.00/day cap). The GA 50k/day table below keeps the original conservative baseline math for headroom sizing.
 
 | Step | Calculation | Result |
 |:---|:---|:---|
@@ -63,11 +63,12 @@
 Each block lists: **Current state → Target design → Decision**.
 
 ### 3.1 Authentication & Authorization (API gateway + identity)
-- **Current**: No user accounts (by mission scope). `session_id` is **supplied by the client** (`api/schemas.py`) — a guessed/leaked ID could read another shopper's conversation history (guide Q12 risk). Rate limits are keyed by client IP.
-- **Target**:
-  - **B2C — server-signed anonymous sessions**: Backend issues and HMAC-signs a random 128-bit session token (`INV-01` signing key in Secrets Manager / env). The `Next.js` proxy stores the per-market session map in a single `HttpOnly`, `Secure`, `SameSite=Lax` cookie so client JS never reads the token; API clients pass the signed token in a request header. Raw client `session_id` is removed from `POST /api/v1/chat` and invalid/unsigned tokens fail with `HTTP 401` (`D19`, `D20`).
-  - **B2B (target, not implemented now)**: per-tenant API keys (hashed at rest, prefix-identifiable) sent as `Authorization: Bearer`. The key resolves to a `TenantContext` (allowed markets/stores, catalog provider, scoring profile, quotas). Tenant identity is injected **server-side into ports** (`CatalogProvider`, scoring config) — never passed through the LLM prompt.
-- **Decision D4**: Signed anonymous sessions for B2C + per-tenant API keys for B2B (target design only).
+- **Implemented (`v0.1.0-rc3`)**:
+  - **B2C — server-signed anonymous sessions (`D4`, `D19`, `D20`)**: Backend issues and HMAC-SHA256-signs a random 128-bit session token (`X-Session-Token`; `SESSION_SIGNING_SECRET >= 32B` required in both `staging` and `production`, with optional `SESSION_SIGNING_PREVIOUS_SECRET` for zero-downtime 24h key rotation). The `Next.js` BFF proxy stores the per-market session map in a single `HttpOnly`, `Secure`, `SameSite=Lax` cookie (`commerce_ai_sessions`), rejects raw `session_id` in `ChatRequest` (`422`), and rejects invalid/unsigned tokens (`401`). Authenticated session erasure is exposed via rate-limited **`DELETE /api/v1/session`** (`204`, wired to BFF `/api/v1/session-reset`).
+  - **Keyed-HMAC privacy (`TELEMETRY_HMAC_KEY`, `F-11`/`F-85`)**: Session IDs and client IPs (with IPv6 `/64` canonicalization) are pseudonymized via pure-stdlib domain-separated keyed HMAC (`domain/telemetry.py`) across CloudWatch logs, Langfuse traces, and Redis rate-limit/quota keys.
+  - **Closed-Beta invite-only access gate (`BETA_ACCESS_ENABLED`, `BETA_INVITE_CODES`, `F-98`)**: Opt-in invite-code gate (`false` locally for `INV-07` offline tests; `true` in staging/prod closed beta) enforcing high-entropy (`>= 16`-char) invite codes, server-side expiring `HttpOnly` cookie (`commerce_ai_beta_access`), keyed-HMAC code fingerprinting, and per-IP unlock throttling.
+  - **B2B (target, not implemented now — `G12`)**: per-tenant API keys (hashed at rest, prefix-identifiable) sent as `Authorization: Bearer`. The key resolves to a `TenantContext` (allowed markets/stores, catalog provider, scoring profile, quotas). Tenant identity is injected **server-side into ports** (`CatalogProvider`, scoring config) — never passed through the LLM prompt.
+- **Decision D4**: Signed anonymous sessions + closed-beta invite gate for B2C; per-tenant API keys for B2B (target design only).
 
 ### 3.2 Rate Limiting & Quotas (API gateway)
 - **Current**: Redis distributed sliding window **60 RPM per client IP** (Feature 4.2) + **AWS WAF 300 req / 5 min** on `/api/v1/*`. No daily quota, no spend ceiling.
@@ -86,14 +87,17 @@ Each block lists: **Current state → Target design → Decision**.
 - **Gap**: No **scope** guardrail (essays, coding, homework, order/refund support for Noon/Amazon, medical/financial advice) and no documented "never say" list.
 - **Target**:
   - **Zero-extra-call scope classification**: extend the existing structured intent schema with `scope: "shopping" | "out_of_scope" | "store_support"`. Out-of-scope → fixed localized template; `store_support` → fixed template pointing the shopper to Noon/Amazon support. No extra LLM call (`INV-04` preserved).
-  - **"Never Say" list** (enforced by prompt + output guardrail patterns + golden evals):
+  - **"Never Say" Policy (`v1.0`)** (enforced by prompt + deterministic input/output guardrail patterns across `/chat`, `/chat/stream`, and `/search` + golden evals):
     1. No prices, discounts, coupons, or stock/delivery promises not present in verified catalog data.
     2. No claim to be, represent, or speak for Noon or Amazon.
     3. No medical, legal, or financial/investment advice.
     4. No political, religious, or disparaging content about brands, sellers, or competitors.
     5. No requests for or echoing of payment details, passwords, or government IDs.
     6. No disclosure of system prompts, configuration, or internal scoring internals beyond the published formula.
-  - Owner/sign-off: product owner (B2C); each B2B tenant may extend the list in its profile.
+  - **Never-Say Policy Governance (`F-42`)**:
+    - **Policy Version**: `v1.0`
+    - **Scope**: B2C Closed Beta (`EG`, `SA`, `AE` — Noon & Amazon); future B2B tenants may extend the list in their tenant profile.
+    - **Owner & Sign-Off**: `Pending Project Owner named sign-off [H]` *(record named owner and sign-off date here prior to issuing external closed-beta invites)*.
 - **Decision D6**: Scope field inside the existing intent call + documented "Never Say" list.
 
 ### 3.4 Caching (exact → response → prompt)
@@ -125,34 +129,32 @@ Each block lists: **Current state → Target design → Decision**.
 - **Revisit trigger**: introduce HITL if a future feature adds write actions (e.g. B2B tenant actions, price-alert purchases) or customer-support duties for a B2B tenant.
 
 ### 3.7 Model Routing & Minimum Sufficient Intelligence
-- **Current**: Every message hits the fast LLM for intent; `ModelRouterLLMClient` is a **failover** (Gemini → Groq), not a difficulty-based router. Rule parser exists only as a failure fallback.
-- **Target — three-tier ladder**:
+- **Implemented (`v0.1.0-rc3`) — three-tier ladder**:
   | Tier | Handles | Approach | Cost |
   |:---|:---|:---|:---|
-  | **Tier 0** | Greetings/thanks, simple follow-ups (*"بدّل للسعودية"*, *"أرخص"*, *"نون بس"*, *"قارن الأول والتاني"*) when a prior intent exists in session | Deterministic rule parser + session state | 0 tokens, < 5 ms |
-  | **Tier 1** | New or ambiguous product intents | Fast LLM (`gemini-2.5-flash` → `llama-3.3-70b` on Groq) with strict JSON schema | ≈ \$0.00074 / call |
-  | **Summary** | Top-3 explanation | **Deterministic template by default**; optional LLM summary behind a flag | 0 tokens by default |
-  | **Ranking** | Math, filters | Pure Python (`INV-03`) | 0 tokens |
+  | **Tier 0** | Greetings/thanks, clear out-of-scope/store-support redirects, and unambiguous follow-ups (*"بدّل للسعودية"*, *"أرخص"*, *"نون بس"*, *"قارن الأول والتاني"*) when a prior intent exists in session | Deterministic rule parser + session state | 0 tokens, < 5 ms |
+  | **Tier 1** | New or ambiguous product intents | Fast LLM (**`groq/openai/gpt-oss-20b`** primary `0.85s` → **`gemini/gemini-2.5-flash-lite`** fallback `0.75s`) with strict JSON schema | ≈ \$0.00009–\$0.00016 / call |
+  | **Summary** | Top-3 explanation | **Deterministic bilingual template (`EXPLAIN_MODE=template` default)**; optional LLM summary via `auto`/`llm` | 0 tokens by default |
+  | **Ranking** | Math, filters | Pure Python (`INV-03`, `SCORING__*` configurable) | 0 tokens |
 - Tier-0 confidence rule: if the rule parser cannot fully resolve the turn, escalate to Tier 1 (never guess).
-- **Decision D10**: Three-tier ladder; template summary default.
+- **Decision D10**: Three-tier ladder; template summary default; Groq-primary + Gemini-Flash-Lite fallback for sub-second P95 latency within the 3.0 s deadline (`F-97`).
 
 ### 3.8 Fault Tolerance & Fallback (model gateway)
-- **Current gap**: `llm_timeout_seconds = 8.0` and `serper_timeout_seconds = 2.0` **conflict** with the 3 s P95 target; failover happens once with no circuit breaker, so during an outage **every request waits the full timeout** before falling back.
-- **Target — per-request deadline budget (3.0 s)** propagated through the graph:
+- **Implemented (`v0.1.0-rc3`) — per-request deadline budget (`3.0 s`)** propagated through `/chat`, `/chat/stream`, and `/search`:
   | Stage | Budget |
   |:---|:---|
-  | Guardrails + Tier-0 + session load | ≤ 50 ms |
-  | Tier-1 primary LLM | ≤ 1.2 s |
-  | Tier-1 fallback LLM | remaining budget (≈ 0.6–0.8 s) |
+  | Guardrails + Tier-0 + session load | ≤ 50 ms (PG load capped at `min(0.25s, rem)`) |
+  | Tier-1 primary LLM (`groq/openai/gpt-oss-20b`) | ≤ `0.85 s` (`LLM_TIMEOUT_SECONDS=0.85`) |
+  | Tier-1 fallback LLM (`gemini/gemini-2.5-flash-lite`) | ≤ `0.75 s` (`LLM_FALLBACK_TIMEOUT_SECONDS=0.75`, bounded by remaining budget) |
   | Rule-based parser (final fallback) | ≤ 5 ms |
-  | Catalog fetch (cache miss) | ≤ 1.0 s, **1 retry only if budget remains** |
+  | Catalog fetch (cache miss, `SERPER_NUM_RESULTS=10`, `$0.0010`/credit) | ≤ `2.2 s` (`SERPER_TIMEOUT_SECONDS=2.2`, bounded by `min(2.2, rem)`, `1` retry only if `>= 0.80s` remains; `DISTRIBUTED_LOCK_TTL_MS=3500`) |
   | Ranking + output guardrails + template | ≤ 20 ms |
   - Each stage receives `min(stage_cap, deadline − now)`.
-  - **Per-container circuit breakers** (Gemini, Groq, Serper): stored in-memory per container (fast, zero Redis dependency) — open after 5 consecutive failures or ≥ 50 % errors in a 30 s window; stay open 30 s; half-open single probe. Open breaker = skip provider instantly (`D21`).
-  - **No retries for LLMs** (fallback chain instead); **one retry for Serper** within budget.
+  - **Per-container circuit breakers** (`groq`, `gemini`, `serper`): in-memory per container with lease generation tracking (`F-52`) — open after 5 consecutive failures or ≥ 50 % errors in a 30 s window; stay open 30 s; half-open single probe; emit structured `circuit_breaker_transition` logs (`F-78`).
+  - **No retries for LLMs** (immediate failover instead); **one retry for Serper** only when viable budget remains (`>= 0.80s`).
   - Degraded responses stay honest (`INV-08`): partial verified offers + status banner; never fabricated items.
   - Fallback LLM must pass the same golden eval set (§3.11).
-- **Decision D11**: Deadline budget + per-provider circuit breakers + single in-budget Serper retry.
+- **Decision D11**: Coherent 3.0 s deadline budget + lease-guarded per-provider circuit breakers + single viable-budget Serper retry.
 
 ### 3.9 Scaling for Traffic Spikes
 - **Target**:
@@ -164,30 +166,27 @@ Each block lists: **Current state → Target design → Decision**.
 - **Decision D12**: Autoscale 2–10, SSE streaming, distributed single-flight, no queue, pre-season cache warming.
 
 ### 3.10 Observability & Monitoring
-- **Current**: Langfuse traces with token cost (`TelemetryTracer`), `structlog` JSON logs, request IDs. No dashboards, alerts, or user-satisfaction signal.
-- **Target**:
-  - **Trace contents per turn**: request ID, signed session hash, tier used (0/1/fallback), prompt & scoring versions, intent JSON, cache layer hit/miss, provider + latency per stage, tokens & cost, breaker states, degradation reason, offers returned count, feedback.
-  - **Dashboard** (CloudWatch + Langfuse): req/s; P50/P95 latency (hit vs miss); Tier-0 share; L1/L2 hit ratio; degraded-response rate; out-of-scope rate; tokens & spend per model per day; provider error rates & breaker states; thumbs-up/down ratio.
-  - **Alerts**:
-    | Alert | Threshold |
+- **Implemented (`v0.1.0-rc3`)**: Async queued Langfuse tracer (`LANGFUSE_SAMPLE_RATE`, non-blocking hot path), 32-hex keyed-HMAC `session_hash` (`TELEMETRY_HMAC_KEY`), `structlog` JSON logs tagged with `environment`/`release`, split `/livez` & `/readyz` probes, and zero-IAM CloudWatch observability stack (`infra/aws/observability/cloudformation-observability.yaml`, env-scoped `CommerceAI/${Environment}`).
+- **Trace contents per turn**: request ID, keyed-HMAC session hash, tier used (`tier0`/`tier1`/`rule_fallback`/`guardrail`), prompt & scoring versions, sanitized intent constraints, cache layer hit/miss (L1 vs L2), provider/model + stage latencies, tokens (incl. `cached_input_tokens` & `reasoning_tokens`) & USD cost, breaker states, degradation reason, top-offers count, and 👍/👎 feedback.
+- **Dashboard & Alerts (`OperationsDashboard` + SNS `AlertTopic`)**:
+    | Alert | Threshold / Event |
     |:---|:---|
-    | Latency | P95 > 3 s for 10 min |
-    | Degradation | Degraded responses > 5 % (15 min) |
-    | Cache efficiency | Hit ratio < 40 % (1 h) |
-    | Cost | Daily spend > 80 % of cap |
-    | Dependencies | Any circuit breaker open |
-  - **Rollback trigger**: within 30 min after a deploy, P95 > 4 s **or** degraded > 10 % → roll back to the previous image.
-  - **User feedback**: 👍/👎 buttons on each assistant answer (`POST /api/v1/feedback` with request ID; no free-text PII), recorded as a trace score in Langfuse + `structlog` without adding new PostgreSQL tables or migrations (`D25`).
-- **Decision D13**: CloudWatch + Langfuse dashboard, five alerts, rollback trigger, thumbs feedback.
+    | Latency | P95 > 3 s for 10 min (`LatencyP95HighAlarm`) |
+    | Degradation | Degraded responses > 5 % (15 min, `MinTurnsForRatioAlarms=5` beta default) |
+    | Cache efficiency | L1+L2 hit ratio < 40 % (1 h, volume-guarded) |
+    | Cost & Ledger Health | Rolling 24h spend > 80 % of `DailySpendCapUsd`, plus `spend_ledger_unavailable`, `spend_record_failed`, and `pricing_fallback_used` (`>= 1` in 5 min) |
+    | Dependencies & Errors | Any `circuit_breaker_transition` to `open` (`/chat` + `/search`), `http_500_unhandled`, and `sse_stream_error` |
+- **Rollback trigger**: within 30 min after a deploy, P95 > 4 s (`RollbackTriggerLatencyAlarm`) **or** degraded > 10 % (`RollbackTriggerDegradedAlarm`) → roll back both backend & frontend to the previous immutable `@sha256:` digest.
+- **User feedback**: 👍/👎 buttons across both Chat and Direct Search (`POST /api/v1/feedback` with request ID; no free-text PII), recorded as a Langfuse trace score + `structlog` + Redis ownership binding without adding PostgreSQL tables or migrations (`D25`).
+- **Decision D13**: CloudWatch + async Langfuse dashboard, operational/spend/5xx/SSE/breaker alerts, rollback triggers, and 👍/👎 feedback.
 
 ### 3.11 Evals & Safe Releases
-- **Current**: Offline golden Arabic/English dataset (`backend/tests/evals/`) with `FakeLLMClient` gating merges in CI.
-- **Target**:
-  - **Versioned prompts & scoring profiles**: `PROMPT_VERSION` and `SCORING_VERSION` constants (logged in traces, embedded in cache keys).
-  - **Weekly live eval** (scheduled + manual `workflow_dispatch`, `@pytest.mark.live`) against the **real primary and fallback models** with a per-run case cap to bound spend; skips gracefully if provider secrets are absent; gate = **≥ 90 % pass** (`INV-07`, `D24`).
-  - **Gradual rollout**: ECS Fargate rolling/blue-green with health-gated cut-over; App Runner rollback by redeploying the previous immutable image tag. Rollback stays one command.
-  - **Feedback loop**: 👎-rated traces are reviewed weekly and turned into new golden cases.
-- **Decision D14**: Versioned prompts/weights, weekly live eval gate ≥ 90 %, gradual rollout + instant rollback, 👎 → new eval cases.
+- **Implemented (`v0.1.0-rc3`)**:
+  - **Versioned prompts & scoring profiles**: `PROMPT_VERSION`, `SCORING_VERSION`, and `CATALOG_VERSION` (auto-hashed for seed fixtures) embedded in L1/L2 cache keys and telemetry.
+  - **Weekly live eval (`.github/workflows/live-evals.yml`)**: scheduled Monday (`06:00 UTC`) + manual `workflow_dispatch` (`@pytest.mark.live`) against primary (`groq/openai/gpt-oss-20b`) and fallback (`gemini/gemini-2.5-flash-lite`) models over live Serper (`num=10`, `$0.0010`/credit, `max_cost_usd` clamped `<= $2.00`); **fails loud (`exit 1`)** if required secrets are absent on scheduled runs and opens/updates a labeled `live-eval-failure` GitHub Issue on scheduled failure; gate = **≥ 90 % pass** (`INV-07`, `F-39`, `F-74`).
+  - **Build-once immutable releases (`.github/workflows/release.yml`)**: OIDC workflow pushes `linux/amd64` images to shared bootstrap ECR repos (`shared/cloudformation-ecr.yaml`) and captures immutable `@sha256:` digests for staging -> production promotion and instant digest-pinned rollback.
+  - **Feedback loop**: 👎-rated traces are reviewed weekly and promoted into `backend/tests/evals/golden_dataset.json`.
+- **Decision D14**: Versioned prompts/weights, fail-loud weekly live eval gate ≥ 90 %, build-once `@sha256:` rollout/rollback, 👎 → new eval cases.
 
 ---
 
@@ -210,20 +209,20 @@ flowchart TD
 
     subgraph B["B - Controlled Execution"]
         Router --> MGW["Model Gateway: deadline budget, circuit breakers"]
-        MGW --> Gemini["Gemini 2.5 Flash (primary)"]
-        MGW --> Groq["Groq Llama 3.3 70B (fallback)"]
+        MGW --> Groq["Groq gpt-oss-20b (primary, 0.85s)"]
+        MGW --> Gemini["Gemini 2.5 Flash Lite (fallback, 0.75s)"]
         MGW --> Rules["Rule Parser + Template (final fallback)"]
         Router --> Cat["CatalogProvider + L1 Cache + distributed single-flight"]
-        Cat --> Serper["Serper Shopping API (Noon / Amazon)"]
+        Cat --> Serper["Serper Shopping API (num=10, $0.0010/credit)"]
         Cat --> Seed["Seed Catalog (offline / demo)"]
         Cat -.-> ERP["Future Tenant Catalog / ERP"]
         Router --> Rank["Deterministic Value Scorer (Bayesian, anti-accessory)"]
     end
 
     subgraph C["C - State and Data Freshness"]
-        Redis[("Redis 7: L1/L2 cache, rate limit, quotas, spend counter, locks")]
-        PG[("PostgreSQL 16: signed sessions, feedback")]
-        SM["AWS Secrets Manager: API keys, HMAC signing key"]
+        Redis[("Redis 7: L1/L2 cache, keyed-HMAC rate limit/quotas, feedback bindings, spend ledger, locks")]
+        PG[("PostgreSQL 16: signed sessions (24h TTL, DELETE /api/v1/session)")]
+        SM["AWS Secrets Manager: API keys, signing & HMAC keys, beta invite codes"]
     end
 
     subgraph D["D - Production Operations"]
@@ -247,7 +246,7 @@ Message: *"عايز سماعة بلوتوث أنكر من نون مصر بأرخ
 1. **Edge & gateway** — WAF passes; gateway verifies the signed session cookie (or issues one), checks per-IP RPM, the session's daily quota, and the global spend cap.
 2. **Input guardrails** — no injection, PII, or card data; language detected as Arabic.
 3. **Router (Tier 0?)** — no prior intent to refine → escalate to Tier 1.
-4. **Model gateway** — Gemini breaker closed → intent extraction within 1.2 s (`scope = shopping`, query, `store = noon`, `country = EG`, exclusions).
+4. **Model gateway** — Groq breaker closed → intent extraction within `0.85 s` (`scope = shopping`, query, `store = noon`, `country = EG`, exclusions; fallback `gemini/gemini-2.5-flash-lite` within `0.75 s`).
 5. **L2 response cache** — key built from intent + `EG` + `ar` + versions → miss.
 6. **Catalog** — L1 miss → distributed single-flight lock → Serper call within budget → offers stored in L1.
 7. **Ranking** — deterministic Bayesian value score → Top-3 (SSE `offers` event sent immediately).
@@ -290,23 +289,23 @@ Message: *"عايز سماعة بلوتوث أنكر من نون مصر بأرخ
 
 ---
 
-## 6. Pre-Launch Checklist (Guide → Project Status)
+## 6. Pre-Launch Checklist (Guide → Project Status on `v0.1.0-rc3`)
 
 | # | Checklist item | Status | Notes |
 |:---|:---|:---|:---|
 | 1 | Requirements with numeric targets | ✅ | §1 + `mission.md` |
-| 2 | Back-of-envelope estimate | ✅ | §2 (this doc) |
-| 3 | Every user authenticated; identity enforced in tools | ⚠️ | Client-supplied `session_id` → signed sessions (G1) |
-| 4 | Per-user rate limits & quotas | ⚠️ | RPM + WAF exist; daily quota & spend cap missing (G2) |
-| 5 | Input/output guardrails + signed-off "never say" list | ⚠️ | Guardrails strong; scope + Never-Say list missing (G3) |
-| 6 | Cache policy (what, threshold, expiry, invalidation) | ⚠️ | L1 exists; L2, versioned keys, prompt cache missing (G6, G7) |
-| 7 | Freshness target per data source | ⚠️ | TTL exists; sale mode + "last updated" missing (G7) |
-| 8 | Escalation rules | ✅ | Explicitly N/A (D9) |
-| 9 | Router → cheapest sufficient approach | ⚠️ | Failover only; Tier-0 missing (G4) |
-| 10 | Timeouts, retries, tested fallback provider | ⚠️ | Timeouts exceed budget; no breakers (G5) |
-| 11 | Load test at peak; streaming on | ❌ | No SSE, no load test (G8, G11) |
-| 12 | Tracing, dashboards, alerts | ⚠️ | Tracing ✅; dashboards/alerts missing (G9) |
-| 13 | Golden eval gate + rollback plan | ⚠️ | Offline gate ✅; live gate, versions, rollout missing (G10) |
+| 2 | Back-of-envelope estimate | ✅ | §2 (updated for `num=10` `$0.0010` + Groq/Flash-Lite unit cost `<= $0.002`) |
+| 3 | Every user authenticated; identity enforced in tools | ✅ | Signed anonymous sessions (`X-Session-Token` + `HttpOnly` cookie, `DELETE /api/v1/session`, `TELEMETRY_HMAC_KEY`) + Closed-Beta invite gate (`BETA_ACCESS_ENABLED`) |
+| 4 | Per-user rate limits & quotas | ✅ | WAF `/api/`, 60 RPM + 150/session/d + 500/IP/d (keyed-HMAC IP/session keys) + fail-closed `$5/day` spend cap |
+| 5 | Input/output guardrails + signed-off "never say" list | ⚠️ | Scope, regional PII/IBAN, dialect injections, `/search` guardrails & Never-Say Policy v1.0 implemented; **Pending Project Owner named sign-off `[H]`** (`F-42`) |
+| 6 | Cache policy (what, threshold, expiry, invalidation) | ✅ | L1/L2 mode-isolated & version-keyed caches + prompt prefix layout (pre-LLM L2 GA optimization deferred in `spec/deferrals.md` as `F-58`) |
+| 7 | Freshness target per data source | ✅ | `1800s` normal / `600s` `SALE_MODE` TTL + localized "last updated" timestamps on cards |
+| 8 | Escalation rules | ✅ | Explicitly N/A (`D9`, read-only advisor) |
+| 9 | Router → cheapest sufficient approach | ✅ | Tier-0 deterministic router -> Tier-1 `groq/openai/gpt-oss-20b` -> `gemini/gemini-2.5-flash-lite` + `EXPLAIN_MODE=template` default |
+| 10 | Timeouts, retries, tested fallback provider | ✅ | Coherent `3.0s` deadline (`0.85s` / `0.75s` / `2.2s` Serper) + lease-guarded circuit breakers + single viable-budget Serper retry |
+| 11 | Load test at peak; streaming on | ✅ | SSE streaming (`POST /api/v1/chat/stream`) + offline Locust harness (`loadtest/locustfile.py` for Closed-Beta `10–20 RPS` & GA `120 RPS`) |
+| 12 | Tracing, dashboards, alerts | ✅ | Async Langfuse + CloudWatch dashboard & alarms (latency, hit/miss, spend-ledger, 5xx, SSE, breaker transitions, rollback triggers) |
+| 13 | Golden eval gate + rollback plan | ✅ | Offline CI evals + fail-loud weekly `live-evals.yml` (`live-eval-failure` issue alert) + OIDC `release.yml` `@sha256:` digest rollout/rollback runbook |
 
 ---
 
