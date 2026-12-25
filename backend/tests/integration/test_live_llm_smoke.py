@@ -29,6 +29,8 @@ async def test_live_llm_intent_extraction_smoke() -> None:
                 settings.gemini_api_key,
                 settings.groq_api_key,
                 settings.openai_api_key,
+                settings.openrouter_api_key,
+                settings.llm_custom_api_key,
             )
         )
         if not has_any_key:

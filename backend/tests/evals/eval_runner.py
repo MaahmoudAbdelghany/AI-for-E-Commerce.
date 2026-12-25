@@ -98,6 +98,8 @@ _PROVIDER_API_KEY_ENV_VARS: dict[str, str] = {
     "gemini": "GEMINI_API_KEY",
     "groq": "GROQ_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "custom": "LLM_CUSTOM_API_KEY",
 }
 # Verbatim English PII refusal template contains the phrase "national ID numbers", which trips
 # guardrails._PII_PAYMENT_PATTERNS's [a-z0-9-]{6,} suffix check; exact-match allowlist only.

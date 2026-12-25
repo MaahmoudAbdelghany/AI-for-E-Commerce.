@@ -38,6 +38,7 @@ _KV_SECRET_KEY_PATTERN = (
     r"session[_-]?token|session_signing_secret|session_signing_previous_secret|"
     r"telemetry_hmac_key|beta_invite_codes|x[_-]session[_-]token|x[_-]beta[_-]access[_-]token|"
     r"serper_api_key|gemini_api_key|groq_api_key|openai_api_key|"
+    r"openrouter_api_key|llm_custom_api_key|"
     r"langfuse_public_key|langfuse_secret_key|x[_-]amz[_-]signature)"
 )
 _QUOTED_KV_SECRET_KEY_PATTERN = rf"(?:{_KV_SECRET_KEY_PATTERN}|authorization)"
@@ -78,7 +79,7 @@ _STANDALONE_BASIC_RE = re.compile(
 )
 API_KEY_PREFIX_RE = re.compile(
     r"\b(?:AIza[0-9A-Za-z_-]{10,}|pk-lf-[0-9A-Za-z_-]{3,}|sk-lf-[0-9A-Za-z_-]{3,}"
-    r"|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,})\b"
+    r"|sk-[0-9A-Za-z_-]{10,}|gsk_[0-9A-Za-z_-]{10,}|csk-[0-9A-Za-z_-]{10,})\b"
 )
 _CATALOG_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 MIN_EXACT_SECRET_LENGTH = 8
@@ -89,6 +90,8 @@ _ENV_SECRET_KEYS = (
     "GEMINI_API_KEY",
     "GROQ_API_KEY",
     "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "LLM_CUSTOM_API_KEY",
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "SESSION_SIGNING_SECRET",
@@ -96,7 +99,7 @@ _ENV_SECRET_KEYS = (
     "TELEMETRY_HMAC_KEY",
     "BETA_INVITE_CODES",
 )
-_ENV_URL_KEYS = ("REDIS_URL", "DATABASE_URL", "LANGFUSE_HOST")
+_ENV_URL_KEYS = ("REDIS_URL", "DATABASE_URL", "LANGFUSE_HOST", "LLM_CUSTOM_BASE_URL")
 
 
 def _parse_string_list_setting(value: Any, *, field_name: str) -> Any:
@@ -320,6 +323,8 @@ def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
         "gemini_api_key",
         "groq_api_key",
         "openai_api_key",
+        "openrouter_api_key",
+        "llm_custom_api_key",
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
@@ -334,7 +339,7 @@ def collect_settings_secrets(settings: "AppSettings | None") -> tuple[str, ...]:
                 secrets.append(raw)
                 if attr == "beta_invite_codes":
                     secrets.extend(part.strip() for part in raw.split(",") if part.strip())
-    for url_attr in ("redis_url", "database_url", "langfuse_host"):
+    for url_attr in ("redis_url", "database_url", "langfuse_host", "llm_custom_base_url"):
         raw_url = getattr(settings, url_attr, None)
         if isinstance(raw_url, str) and raw_url:
             secrets.extend(_extract_url_secrets(raw_url))
@@ -357,7 +362,7 @@ def scrub_sensitive_text(
         return redact_url_password(raw_url) or "***"
 
     sanitized = text
-    for url_attr in ("redis_url", "database_url", "langfuse_host"):
+    for url_attr in ("redis_url", "database_url", "langfuse_host", "llm_custom_base_url"):
         raw_url = getattr(settings, url_attr, None) if settings is not None else None
         if isinstance(raw_url, str) and raw_url:
             redacted = redact_url_password(raw_url)
@@ -417,6 +422,9 @@ class AppSettings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    llm_custom_base_url: str | None = None
+    llm_custom_api_key: SecretStr | None = None
     llm_mode: Literal["auto", "fake", "live"] = "auto"
     explain_mode: Literal["auto", "llm", "template"] = "template"
     llm_primary_model: str = "groq/openai/gpt-oss-20b"
@@ -493,6 +501,8 @@ class AppSettings(BaseSettings):
         "gemini_api_key",
         "groq_api_key",
         "openai_api_key",
+        "openrouter_api_key",
+        "llm_custom_api_key",
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",
@@ -579,6 +589,31 @@ class AppSettings(BaseSettings):
             raise ValueError("langfuse_host must not contain embedded credentials")
         if parsed.query or parsed.fragment:
             raise ValueError("langfuse_host must not contain query parameters or fragments")
+        return cleaned.rstrip("/")
+
+    @field_validator("llm_custom_base_url", mode="before")
+    @classmethod
+    def _clean_and_validate_llm_custom_base_url(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, str):
+            return value
+        cleaned = _strip_inline_comment(value)
+        if not cleaned:
+            return None
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise ValueError(
+                "llm_custom_base_url must not contain whitespace or control characters"
+            )
+        try:
+            parsed = urlsplit(cleaned)
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError("llm_custom_base_url must be a valid HTTP(S) URL") from exc
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("llm_custom_base_url must be a valid http:// or https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("llm_custom_base_url must not contain embedded credentials")
+        if parsed.query or parsed.fragment:
+            raise ValueError("llm_custom_base_url must not contain query parameters or fragments")
         return cleaned.rstrip("/")
 
     @field_validator("catalog_version")
@@ -717,6 +752,8 @@ class AppSettings(BaseSettings):
                 "gemini": ("gemini_api_key", self.gemini_api_key),
                 "groq": ("groq_api_key", self.groq_api_key),
                 "openai": ("openai_api_key", self.openai_api_key),
+                "openrouter": ("openrouter_api_key", self.openrouter_api_key),
+                "custom": ("llm_custom_api_key", self.llm_custom_api_key),
             }
             if primary_provider in provider_keys:
                 key_name, key_val = provider_keys[primary_provider]
@@ -729,8 +766,24 @@ class AppSettings(BaseSettings):
                 self.gemini_api_key is None
                 and self.groq_api_key is None
                 and self.openai_api_key is None
+                and self.openrouter_api_key is None
+                and self.llm_custom_api_key is None
             ):
                 raise ValueError("An LLM API key must be configured when app_env is 'production'")
+            if primary_provider == "custom" and self.llm_custom_base_url is None:
+                raise ValueError(
+                    "llm_custom_base_url must be configured for custom llm_primary_model "
+                    "when app_env is 'production'"
+                )
+            if self.llm_custom_base_url is not None:
+                parsed_custom = urlsplit(self.llm_custom_base_url)
+                if parsed_custom.scheme.lower() != "https" or _is_disallowed_production_cors_origin(
+                    self.llm_custom_base_url
+                ):
+                    raise ValueError(
+                        "llm_custom_base_url must be a non-loopback https:// URL "
+                        "when app_env is 'production'"
+                    )
             if self.observability_mode == "langfuse" and (
                 self.langfuse_public_key is None or self.langfuse_secret_key is None
             ):
@@ -758,13 +811,15 @@ class AppSettings(BaseSettings):
                 )
         return self
 
-    @field_serializer("redis_url", "database_url", when_used="always")
+    @field_serializer("redis_url", "database_url", "llm_custom_base_url", when_used="always")
     def _serialize_redacted_url(self, value: str | None) -> str | None:
         return redact_url_password(value)
 
     def __repr_args__(self) -> Iterator[tuple[str | None, Any]]:
         for name, value in super().__repr_args__():
-            if name in {"redis_url", "database_url"} and isinstance(value, str):
+            if name in {"redis_url", "database_url", "llm_custom_base_url"} and isinstance(
+                value, str
+            ):
                 yield name, redact_url_password(value)
             else:
                 yield name, value
@@ -801,6 +856,9 @@ class AppSettings(BaseSettings):
             "gemini_api_key": "***" if self.gemini_api_key is not None else None,
             "groq_api_key": "***" if self.groq_api_key is not None else None,
             "openai_api_key": "***" if self.openai_api_key is not None else None,
+            "openrouter_api_key": "***" if self.openrouter_api_key is not None else None,
+            "llm_custom_base_url": redact_url_password(self.llm_custom_base_url),
+            "llm_custom_api_key": "***" if self.llm_custom_api_key is not None else None,
             "redis_url": redact_url_password(self.redis_url),
             "database_url": redact_url_password(self.database_url),
             "catalog_mode": self.catalog_mode,

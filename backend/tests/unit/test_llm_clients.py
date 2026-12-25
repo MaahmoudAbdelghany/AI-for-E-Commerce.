@@ -1340,3 +1340,215 @@ async def test_f52_intent_schema_parity_with_pydantic_payload() -> None:
         assert res_null_excl.llm_usage is not None
         assert res_null_excl.llm_usage.used_fallback_model is True
         assert fallback_calls == 2
+
+
+async def test_openrouter_client_routing_headers_reasoning_and_secret_redaction() -> None:
+    """OpenRouter uses /api/v1, X-OpenRouter-Title, unified reasoning config, and redacts keys."""
+    captured: list[httpx.Request] = []
+    or_secret = "sk-or-v1-test-openrouter-secret-123456"
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"content": '{"action":"search","query":"earbuds"}'}}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 60,
+                    "completion_tokens_details": {"reasoning_tokens": 25},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as hc:
+        cases = [
+            ("openrouter/free", None, "openrouter/free", {"enabled": False}),
+            ("openrouter/openrouter/free", None, "openrouter/free", {"enabled": False}),
+            ("free", "openrouter", "openrouter/free", {"enabled": False}),
+            (
+                "openrouter/google/gemma-4-26b-a4b-it:free",
+                None,
+                "google/gemma-4-26b-a4b-it:free",
+                {"enabled": False},
+            ),
+            ("openai/gpt-4o-mini", "openrouter", "openai/gpt-4o-mini", {"enabled": False}),
+            (
+                "openrouter/openai/o3-mini",
+                None,
+                "openai/o3-mini",
+                {"effort": "low", "exclude": True},
+            ),
+        ]
+        for raw_model, explicit_provider, expected_wire_model, _ in cases:
+            client = OpenAICompatibleLLMClient(
+                api_key=SecretStr(or_secret),
+                model=raw_model,
+                provider=explicit_provider,
+                http_client=hc,
+            )
+            resp = await client.complete(_sample_request(json_mode=True))
+            assert resp.provider == "openrouter"
+            assert resp.model == expected_wire_model
+            assert resp.input_tokens == 120
+            assert resp.output_tokens == 60
+            assert resp.reasoning_tokens == 25
+
+    assert len(captured) == len(cases)
+    for req, (_, _, expected_wire_model, expected_reasoning) in zip(captured, cases, strict=True):
+        assert str(req.url) == "https://openrouter.ai/api/v1/chat/completions"
+        assert req.headers["authorization"] == f"Bearer {or_secret}"
+        assert req.headers["x-openrouter-title"] == "AI for E-Commerce"
+        payload = json.loads(req.content.decode("utf-8"))
+        assert payload["model"] == expected_wire_model
+        assert payload["reasoning"] == expected_reasoning
+        assert "reasoning_effort" not in payload
+        assert payload["response_format"] == {"type": "json_object"}
+
+    # Error path never leaks OpenRouter API key.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: (_ for _ in ()).throw(httpx.ReadTimeout(f"timeout for {or_secret}"))
+        )
+    ) as err_hc:
+        err_client = OpenAICompatibleLLMClient(
+            api_key=SecretStr(or_secret),
+            model="openrouter/free",
+            http_client=err_hc,
+        )
+        with pytest.raises(LLMProviderError) as exc_info:
+            await err_client.complete(_sample_request(json_mode=True))
+        assert exc_info.value.provider == "openrouter"
+        assert exc_info.value.retriable is True
+        assert or_secret not in str(exc_info.value)
+
+
+async def test_create_llm_client_openrouter_and_custom_provider() -> None:
+    """create_llm_client wires openrouter and custom providers with circuit breakers & URLs."""
+    registry = CircuitBreakerRegistry.from_settings(AppSettings(_env_file=None))
+
+    # 1. OpenRouter primary (short form openrouter/free) + Groq fallback
+    or_routed = create_llm_client(
+        AppSettings(
+            _env_file=None,
+            llm_mode="live",
+            openrouter_api_key=SecretStr("sk-or-v1-factory-test-0001"),
+            groq_api_key=SecretStr("gsk_factory_test_0002"),
+            llm_primary_model="openrouter/free",
+            llm_fallback_model="groq/openai/gpt-oss-20b",
+        ),
+        circuit_breakers=registry,
+    )
+    assert isinstance(or_routed, ModelRouterLLMClient)
+    assert isinstance(or_routed.primary, OpenAICompatibleLLMClient)
+    assert isinstance(or_routed.fallback, OpenAICompatibleLLMClient)
+    assert or_routed.primary._provider == "openrouter"
+    assert or_routed.primary._model_id == "openrouter/free"
+    assert or_routed.primary._base_url == "https://openrouter.ai/api/v1"
+    assert or_routed.primary._circuit_breaker is registry.get("openrouter")
+    assert or_routed.fallback._provider == "groq"
+    assert or_routed.fallback._circuit_breaker is registry.get("groq")
+
+    # 2. Explicit double-prefixed openrouter/openrouter/free and vendor-prefixed model
+    or_double = create_llm_client(
+        AppSettings(
+            _env_file=None,
+            llm_mode="live",
+            openrouter_api_key=SecretStr("sk-or-v1-factory-test-0003"),
+            llm_primary_model="openrouter/openrouter/free",
+            llm_fallback_model="openrouter/nvidia/nemotron-3.5-super-vl:free",
+        ),
+    )
+    assert isinstance(or_double, ModelRouterLLMClient)
+    assert isinstance(or_double.primary, OpenAICompatibleLLMClient)
+    assert isinstance(or_double.fallback, OpenAICompatibleLLMClient)
+    assert or_double.primary._model_id == "openrouter/free"
+    assert or_double.fallback._model_id == "nvidia/nemotron-3.5-super-vl:free"
+
+    # 3. Custom OpenAI-compatible provider (e.g. Cerebras, Colab tunnel, Ollama)
+    captured_custom: list[httpx.Request] = []
+
+    def custom_handler(request: httpx.Request) -> httpx.Response:
+        captured_custom.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-120b",
+                "choices": [{"message": {"content": '{"action":"search","query":"mouse"}'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(custom_handler)) as custom_hc:
+        custom_routed = create_llm_client(
+            AppSettings(
+                _env_file=None,
+                llm_mode="live",
+                llm_custom_base_url="https://api.cerebras.ai/v1/",
+                llm_custom_api_key=SecretStr("csk-cerebras-test-secret-01"),
+                llm_primary_model="custom/openai/gpt-oss-120b",
+                llm_fallback_model=None,
+            ),
+            http_client=custom_hc,
+            circuit_breakers=registry,
+        )
+        assert isinstance(custom_routed, ModelRouterLLMClient)
+        assert isinstance(custom_routed.primary, OpenAICompatibleLLMClient)
+        assert custom_routed.primary._provider == "custom"
+        assert custom_routed.primary._model_id == "openai/gpt-oss-120b"
+        assert custom_routed.primary._base_url == "https://api.cerebras.ai/v1"
+        assert custom_routed.primary._circuit_breaker is registry.get("custom")
+
+        resp = await custom_routed.complete(_sample_request(json_mode=True))
+        assert resp.provider == "custom"
+        assert resp.model == "openai/gpt-oss-120b"
+
+    assert len(captured_custom) == 1
+    assert str(captured_custom[0].url) == "https://api.cerebras.ai/v1/chat/completions"
+    assert "x-openrouter-title" not in captured_custom[0].headers
+    custom_body = json.loads(captured_custom[0].content.decode("utf-8"))
+    assert custom_body["model"] == "openai/gpt-oss-120b"
+    assert custom_body["reasoning_effort"] == "low"
+    assert "reasoning" not in custom_body
+
+    # 4. Custom provider with key set but missing LLM_CUSTOM_BASE_URL fails fast clearly
+    with pytest.raises(LLMProviderError, match="LLM_CUSTOM_BASE_URL") as missing_url_exc:
+        create_llm_client(
+            AppSettings(
+                _env_file=None,
+                llm_mode="live",
+                llm_custom_api_key=SecretStr("csk-cerebras-test-secret-02"),
+                llm_custom_base_url=None,
+                llm_primary_model="custom/llama-3.3-70b",
+                llm_fallback_model=None,
+            )
+        )
+    assert missing_url_exc.value.provider == "custom"
+    assert missing_url_exc.value.retriable is False
+
+    # 5. Auto mode without custom key gracefully returns None
+    auto_custom_none = create_llm_client(
+        AppSettings(
+            _env_file=None,
+            llm_mode="auto",
+            llm_primary_model="custom/llama-3.3-70b",
+            llm_fallback_model=None,
+        )
+    )
+    assert auto_custom_none is None
+
+    # 6. Malformed empty OpenRouter model spec fails fast
+    with pytest.raises(LLMProviderError) as empty_or_exc:
+        create_llm_client(
+            AppSettings(
+                _env_file=None,
+                llm_mode="live",
+                openrouter_api_key=SecretStr("sk-or-v1-factory-test-0004"),
+                llm_primary_model="openrouter/",
+                llm_fallback_model=None,
+            )
+        )
+    assert empty_or_exc.value.provider == "llm"
+    assert empty_or_exc.value.retriable is False

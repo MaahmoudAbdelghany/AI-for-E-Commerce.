@@ -32,6 +32,8 @@ _SENSITIVE_KEY_NAMES = frozenset(
         "gemini_api_key",
         "groq_api_key",
         "openai_api_key",
+        "openrouter_api_key",
+        "llm_custom_api_key",
         "langfuse_public_key",
         "langfuse_secret_key",
         "session_signing_secret",

@@ -12,7 +12,7 @@ from commerce_ai.domain.errors import LLMProviderError
 from commerce_ai.domain.ports import LLMClient
 from commerce_ai.domain.resilience import CircuitBreakerRegistry
 
-_SUPPORTED_PROVIDERS = frozenset({"gemini", "groq", "openai"})
+_SUPPORTED_PROVIDERS = frozenset({"gemini", "groq", "openai", "openrouter", "custom"})
 
 
 def _parse_model_spec(model_spec: str) -> tuple[str, str]:
@@ -32,6 +32,8 @@ def _parse_model_spec(model_spec: str) -> tuple[str, str]:
             retriable=False,
             reason=f"Unsupported LLM provider in model spec: {model_spec!r}",
         )
+    if provider == "openrouter" and "/" not in model_name:
+        model_name = f"openrouter/{model_name}"
     return provider, model_name
 
 
@@ -42,6 +44,10 @@ def _api_key_for_provider(settings: AppSettings, provider: str) -> SecretStr | N
         key = settings.groq_api_key
     elif provider == "openai":
         key = settings.openai_api_key
+    elif provider == "openrouter":
+        key = settings.openrouter_api_key
+    elif provider == "custom":
+        key = settings.llm_custom_api_key
     else:
         return None
     if key is None or not key.get_secret_value().strip():
@@ -71,10 +77,20 @@ def _build_single_client(
             http_client=http_client,
             circuit_breaker=breaker,
         )
+    base_url: str | None = None
+    if provider == "custom":
+        base_url = settings.llm_custom_base_url
+        if base_url is None:
+            raise LLMProviderError(
+                provider="custom",
+                retriable=False,
+                reason="LLM_CUSTOM_BASE_URL is required when using the 'custom' LLM provider",
+            )
     return OpenAICompatibleLLMClient(
         api_key=api_key,
         model=model_id,
         provider=provider,
+        base_url=base_url,
         timeout_seconds=timeout_seconds,
         http_client=http_client,
         circuit_breaker=breaker,

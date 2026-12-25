@@ -90,6 +90,13 @@ def resolve_model_rate(
     ):
         return DEFAULT_MODEL_RATES["fake"], False
 
+    if (
+        pricing_table is None
+        and norm_provider == "openrouter"
+        and (norm_model in {"openrouter/free", "free"} or norm_model.endswith(":free"))
+    ):
+        return DEFAULT_MODEL_RATES["fake"], False
+
     candidates: list[str] = []
     if norm_provider and norm_model and not norm_model.startswith(f"{norm_provider}/"):
         candidates.append(f"{norm_provider}/{norm_model}")

@@ -324,3 +324,44 @@ def test_domain_pricing_models_errors_obey_inv02_no_vendor_imports() -> None:
                     assert alias.name.split(".")[0] not in forbidden
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in forbidden
+
+
+def test_openrouter_free_models_resolve_zero_cost_without_fallback() -> None:
+    """OpenRouter :free models and openrouter/free bill $0 without pricing_fallback."""
+    for free_model in (
+        "openrouter/free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-26b-a4b-it:free",
+    ):
+        rate, is_fb = resolve_model_rate("openrouter", free_model)
+        assert is_fb is False
+        assert rate.input_usd_per_1m == Decimal("0")
+        assert rate.output_usd_per_1m == Decimal("0")
+        assert rate.cached_input_usd_per_1m == Decimal("0")
+
+        usage = LLMCallUsage(
+            task_name="intent_extraction",
+            provider="openrouter",
+            model=free_model,
+            input_tokens=800,
+            output_tokens=200,
+            reasoning_tokens=100,
+        )
+        in_cost, out_cost, total_cost, call_fb = calculate_llm_call_cost(usage)
+        assert (in_cost, out_cost, total_cost, call_fb) == (
+            Decimal("0"),
+            Decimal("0"),
+            Decimal("0"),
+            False,
+        )
+
+    # Paid OpenRouter models match known rates or safely fall back for spend-cap protection.
+    known_paid_rate, known_paid_fb = resolve_model_rate("openrouter", "openai/gpt-4o-mini")
+    assert known_paid_fb is False
+    assert known_paid_rate == DEFAULT_MODEL_RATES["openai/gpt-4o-mini"]
+
+    unknown_paid_rate, unknown_paid_fb = resolve_model_rate(
+        "openrouter", "anthropic/claude-unlisted"
+    )
+    assert unknown_paid_fb is True
+    assert unknown_paid_rate == FALLBACK_MODEL_RATE

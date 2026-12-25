@@ -214,6 +214,9 @@ def test_app_settings_defaults_and_env_loading(
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
         "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LLM_CUSTOM_BASE_URL",
+        "LLM_CUSTOM_API_KEY",
         "LLM_MODE",
         "EXPLAIN_MODE",
         "LLM_PRIMARY_MODEL",
@@ -271,6 +274,9 @@ def test_app_settings_defaults_and_env_loading(
     assert defaults.gemini_api_key is None
     assert defaults.groq_api_key is None
     assert defaults.openai_api_key is None
+    assert defaults.openrouter_api_key is None
+    assert defaults.llm_custom_base_url is None
+    assert defaults.llm_custom_api_key is None
     assert defaults.llm_mode == "auto"
     assert defaults.explain_mode == "template"
     assert defaults.llm_primary_model == "groq/openai/gpt-oss-20b"
@@ -1293,6 +1299,9 @@ def test_env_example_and_pii_exclusion() -> None:
         "REDIS_URL",
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LLM_CUSTOM_API_KEY",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
     ):
@@ -2067,3 +2076,159 @@ def test_f64_distributed_lock_ttl_autoscale_and_explicit_rejection(
     monkeypatch.setenv("DISTRIBUTED_LOCK_TTL_MS", "3500")
     with pytest.raises(ValidationError, match="distributed_lock_ttl_ms"):
         AppSettings(_env_file=None)
+
+
+def test_openrouter_and_custom_llm_settings_validation_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenRouter and custom LLM settings validate URLs, scrub secrets, and enforce prod rules."""
+    import logging
+
+    from commerce_ai.adapters.observability.logging import configure_logging
+    from commerce_ai.config.settings import collect_env_secrets
+
+    or_key = "sk-or-v1-synth-openrouter-key-9988776655"
+    custom_key = "csk-synth-cerebras-key-4433221100"
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", f"{or_key}  # inline note")
+    monkeypatch.setenv("LLM_CUSTOM_API_KEY", f"{custom_key}  # cerebras")
+    monkeypatch.setenv("LLM_CUSTOM_BASE_URL", "http://localhost:11434/v1/  # local ollama")
+
+    env_secrets = collect_env_secrets()
+    assert or_key in env_secrets
+    assert custom_key in env_secrets
+
+    loaded = AppSettings(_env_file=None)
+    assert loaded.openrouter_api_key is not None
+    assert loaded.openrouter_api_key.get_secret_value() == or_key
+    assert loaded.llm_custom_api_key is not None
+    assert loaded.llm_custom_api_key.get_secret_value() == custom_key
+    assert loaded.llm_custom_base_url == "http://localhost:11434/v1"
+
+    summary = loaded.safe_summary()
+    assert summary["openrouter_api_key"] == "***"
+    assert summary["llm_custom_api_key"] == "***"
+    assert summary["llm_custom_base_url"] == "http://localhost:11434/v1"
+
+    # Secrets must never leak via repr, str, dump, scrub, or JSON logs.
+    for secret in (or_key, custom_key):
+        assert secret in collect_settings_secrets(loaded)
+        assert secret not in repr(loaded)
+        assert secret not in str(loaded)
+        assert secret not in loaded.model_dump_json()
+        assert secret not in json.dumps(summary)
+        # Prefix-based & KV scrubbing works even without passing settings.
+        scrubbed_bare = scrub_sensitive_text(
+            f"openrouter_api_key={or_key} llm_custom_api_key={custom_key} raw={secret}"
+        )
+        assert secret not in scrubbed_bare
+
+    stream = io.StringIO()
+    configure_logging(loaded, stream=stream)
+    try:
+        logging.getLogger("test.openrouter.scrub").info(
+            "config dump",
+            extra={
+                "openrouter_api_key": or_key,
+                "llm_custom_api_key": custom_key,
+                "raw": f"leaked {or_key} and {custom_key}",
+            },
+        )
+    finally:
+        logging.getLogger().handlers = [
+            h
+            for h in logging.getLogger().handlers
+            if getattr(h, "_commerce_ai_managed", False) is not True
+        ]
+    log_output = stream.getvalue()
+    assert or_key not in log_output
+    assert custom_key not in log_output
+
+    # Blank / comment-only values normalize to None.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "  # blank")
+    monkeypatch.setenv("LLM_CUSTOM_API_KEY", "")
+    monkeypatch.setenv("LLM_CUSTOM_BASE_URL", "   # empty")
+    blank = AppSettings(_env_file=None)
+    assert blank.openrouter_api_key is None
+    assert blank.llm_custom_api_key is None
+    assert blank.llm_custom_base_url is None
+
+    # Invalid llm_custom_base_url rejected without leaking embedded passwords.
+    for bad_url in (
+        "ftp://api.example.com/v1",
+        "https://api.example.com/v1?api_key=secret123",
+        "https://api.example.com/v1#frag",
+        "https://user:embedPass99@api.example.com/v1",
+        "https://api.example.com/v1\nbad",
+        "not-a-url",
+    ):
+        with pytest.raises(ValidationError) as exc_info:
+            AppSettings(_env_file=None, llm_custom_base_url=bad_url)
+        assert "embedPass99" not in str(exc_info.value)
+        assert "secret123" not in str(exc_info.value)
+
+    # Production rules for openrouter and custom providers.
+    prod_base: dict[str, Any] = {
+        "_env_file": None,
+        "app_env": "production",
+        "catalog_mode": "serper",
+        "llm_mode": "live",
+        "observability_mode": "noop",
+        "serper_api_key": SecretStr("prod-serper-key-01"),
+        "session_signing_secret": SecretStr("prod-valid-signing-secret-32-bytes!!"),
+        "database_url": "postgresql+asyncpg://commerce:pgsecret@db.internal:5432/commerce_ai",
+        "redis_url": "redis://:redissecret@redis.internal:6379/0",
+        "cors_allowed_origins": ["https://shop.example.com"],
+    }
+
+    with pytest.raises(ValidationError, match="openrouter_api_key"):
+        AppSettings(**{**prod_base, "llm_primary_model": "openrouter/openai/gpt-4o-mini"})
+
+    prod_or = AppSettings(
+        **{
+            **prod_base,
+            "llm_primary_model": "openrouter/openai/gpt-4o-mini",
+            "openrouter_api_key": SecretStr(or_key),
+        }
+    )
+    assert prod_or.openrouter_api_key is not None
+
+    with pytest.raises(ValidationError, match="llm_custom_api_key"):
+        AppSettings(
+            **{
+                **prod_base,
+                "llm_primary_model": "custom/llama-3.3-70b",
+                "llm_custom_base_url": "https://api.cerebras.ai/v1",
+            }
+        )
+    with pytest.raises(ValidationError, match="llm_custom_base_url"):
+        AppSettings(
+            **{
+                **prod_base,
+                "llm_primary_model": "custom/llama-3.3-70b",
+                "llm_custom_api_key": SecretStr(custom_key),
+            }
+        )
+    for bad_prod_url in (
+        "http://api.cerebras.ai/v1",
+        "https://localhost:8080/v1",
+        "https://127.0.0.1:8080/v1",
+    ):
+        with pytest.raises(ValidationError, match="llm_custom_base_url"):
+            AppSettings(
+                **{
+                    **prod_base,
+                    "llm_primary_model": "custom/llama-3.3-70b",
+                    "llm_custom_api_key": SecretStr(custom_key),
+                    "llm_custom_base_url": bad_prod_url,
+                }
+            )
+    prod_custom = AppSettings(
+        **{
+            **prod_base,
+            "llm_primary_model": "custom/llama-3.3-70b",
+            "llm_custom_api_key": SecretStr(custom_key),
+            "llm_custom_base_url": "https://api.cerebras.ai/v1",
+        }
+    )
+    assert prod_custom.llm_custom_base_url == "https://api.cerebras.ai/v1"

@@ -1,4 +1,4 @@
-"""Async httpx adapter for OpenAI-compatible chat completions (Groq, OpenAI, vLLM/Ollama)."""
+"""Async httpx adapter for OpenAI-compatible chat completions (Groq, OpenAI, OpenRouter, custom)."""
 
 import logging
 import time
@@ -19,7 +19,9 @@ from commerce_ai.domain.resilience import CircuitBreaker
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
 }
+_OPENROUTER_APP_TITLE = "AI for E-Commerce"
 _REASONING_MODEL_PREFIXES: tuple[str, ...] = (
     "openai/gpt-oss",
     "gpt-oss",
@@ -27,6 +29,13 @@ _REASONING_MODEL_PREFIXES: tuple[str, ...] = (
     "o1",
     "o3",
     "o4",
+)
+_OPENROUTER_MANDATORY_REASONING_PREFIXES: tuple[str, ...] = (
+    "o1",
+    "o3",
+    "o4",
+    "deepseek-r1",
+    "qwq",
 )
 
 logger = logging.getLogger(__name__)
@@ -52,13 +61,19 @@ def _resolve_provider_and_model(
     if "/" in cleaned_model:
         prefix, remainder = cleaned_model.split("/", 1)
         norm_prefix = prefix.strip().lower()
+        stripped_remainder = remainder.strip()
         if norm_prefix in _PROVIDER_DEFAULT_BASE_URLS and (
             explicit_provider is None or explicit_provider == norm_prefix
         ):
             resolved_provider = norm_prefix
-            model_id = remainder.strip()
+            # OpenRouter meta-routers (e.g. "openrouter/free", "openrouter/auto") are single-slash
+            # model IDs whose leading "openrouter/" must remain part of the wire model ID.
+            if norm_prefix == "openrouter" and "/" not in stripped_remainder:
+                model_id = f"openrouter/{stripped_remainder}" if stripped_remainder else ""
+            else:
+                model_id = stripped_remainder
         elif explicit_provider is not None and norm_prefix == explicit_provider:
-            model_id = remainder.strip()
+            model_id = stripped_remainder
 
     if not model_id:
         raise LLMProviderError(
@@ -69,6 +84,8 @@ def _resolve_provider_and_model(
 
     if resolved_provider is None:
         resolved_provider = "openai"
+    elif resolved_provider == "openrouter" and "/" not in model_id:
+        model_id = f"openrouter/{model_id}"
 
     if base_url is not None:
         resolved_base_url = base_url.strip().rstrip("/")
@@ -104,14 +121,18 @@ def _matches_model_prefix(candidate: str, prefix: str) -> bool:
     )
 
 
-def _supports_reasoning_effort(model_id: str) -> bool:
-    """Return True only for reasoning-capable models accepting reasoning_effort."""
+def _matches_any_prefix(model_id: str, prefixes: tuple[str, ...]) -> bool:
     normalized = model_id.strip().lower()
     leaf = normalized.rsplit("/", 1)[-1]
     return any(
         _matches_model_prefix(normalized, prefix) or _matches_model_prefix(leaf, prefix)
-        for prefix in _REASONING_MODEL_PREFIXES
+        for prefix in prefixes
     )
+
+
+def _supports_reasoning_effort(model_id: str) -> bool:
+    """Return True only for reasoning-capable models accepting reasoning_effort."""
+    return _matches_any_prefix(model_id, _REASONING_MODEL_PREFIXES)
 
 
 class OpenAICompatibleLLMClient:
@@ -173,6 +194,8 @@ class OpenAICompatibleLLMClient:
             "Authorization": f"Bearer {self._api_key.get_secret_value()}",
             "Content-Type": "application/json",
         }
+        if self._provider == "openrouter":
+            headers["X-OpenRouter-Title"] = _OPENROUTER_APP_TITLE
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=effective_timeout)
             self._owns_client = True
@@ -201,7 +224,12 @@ class OpenAICompatibleLLMClient:
         }
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if _supports_reasoning_effort(self._model_id):
+        if self._provider == "openrouter":
+            if _matches_any_prefix(self._model_id, _OPENROUTER_MANDATORY_REASONING_PREFIXES):
+                payload["reasoning"] = {"effort": "low", "exclude": True}
+            else:
+                payload["reasoning"] = {"enabled": False}
+        elif _supports_reasoning_effort(self._model_id):
             payload["reasoning_effort"] = "low"
 
         async def _send(effective_timeout: float) -> LLMResponse:
